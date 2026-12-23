@@ -1,321 +1,215 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
 from loguru import logger
 
 import torch
+import ttnn
 import pytest
 import math
 
-from models.utility_functions import is_wormhole_b0, is_grayskull, is_x2_harvested
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from ttnn.operations.pool import golden_maxpool2d
+from tests.sweep_framework.sweep_utils.pool2d_common import (
+    randomize_tensor,
+    parse_padding,
+    compute_output_shape,
+)
 
-import ttnn
+HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+BS = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+WS = ttnn.TensorMemoryLayout.WIDTH_SHARDED
 
 
 # Cache map used for torch tensor reuse - the tensor will not be generated if a tensor of the same dimensions has already been generated
 @pytest.fixture(scope="module")
-def torch_tensor_map(request):
-    torch_tensor_map = {}
+def tensor_map(request):
+    tensor_map = {}
 
-    return torch_tensor_map
-
-
-def randomize_torch_tensor(torch_tensor_map, tensor_shape):
-    tensor_shape = tuple(tensor_shape)
-    if tensor_shape in torch_tensor_map.keys():
-        torch_tensor = torch_tensor_map[tensor_shape]
-    else:
-        torch_tensor = torch.randn(tensor_shape, dtype=torch.bfloat16)
-        torch_tensor_map[tensor_shape] = torch_tensor
-
-    return torch_tensor
+    return tensor_map
 
 
-def run_max_pool(
-    act_shape,
+def run_max_pool2d(
+    input_shape,
     kernel_size,
     padding,
     stride,
     dilation,
     device,
-    torch_tensor_map,
-    dtype,
-    memory_config=None,
+    tensor_map,
+    in_dtype,
+    in_memory_config=None,
+    out_memory_config=None,
     shard_scheme=None,
     ceil_mode=False,
+    nightly_skips=True,
+    out_dtype=ttnn.bfloat16,
+    output_layout=ttnn.ROW_MAJOR_LAYOUT,
+    use_reshaped_tensor=True,
+    dram_slice_config=None,
+    config_tensor_in_dram=False,
 ):
-    in_n, in_c, in_h, in_w = act_shape
+    in_n, in_c, in_h, in_w = input_shape
     kernel_h, kernel_w = kernel_size
-    pad_h, pad_w = padding
     stride_h, stride_w = stride
     dilation_h, dilation_w = dilation
 
-    if shard_scheme != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        if 2 * pad_h > kernel_h or 2 * pad_w > kernel_w:
-            pytest.skip("Invalid case")
+    pad_t, pad_b, pad_l, pad_r, pad_h, pad_w, padding_is_4d = parse_padding(padding)
 
-    if pad_h > (kernel_h / 2):
-        pytest.skip("kernel size and padding combination not supported")
+    if (out_dtype == ttnn.bfloat8_b or out_dtype == ttnn.bfloat4_b) and output_layout == ttnn.ROW_MAJOR_LAYOUT:
+        pytest.skip("BFLOAT8_B/BFLOAT4_B output data format is not supported with ROW_MAJOR layout")
+
+    if dilation_h > 1 or dilation_w > 1:
+        effective_kernel_h = dilation_h * (kernel_h - 1) + 1
+        effective_kernel_w = dilation_w * (kernel_w - 1) + 1
+        padded_input_h = in_h + pad_t + pad_b
+        padded_input_w = in_w + pad_l + pad_r
+        if effective_kernel_h > padded_input_h or effective_kernel_w > padded_input_w:
+            pytest.skip("Effective kernel size cannot exceed padded input size")
+    if nightly_skips:
+        if in_dtype == ttnn.bfloat8_b:
+            if stride == (2, 2) or padding == (1, 1):
+                pytest.skip("Skip for stride (2, 2) and padding (1, 1) for BF8!")
+            if kernel_size == (9, 9):
+                pytest.skip("Skip for kernel size (9, 9) for BF8!")
+        if ceil_mode:
+            if stride == (1, 1):
+                pytest.skip("ceiling mode with stride (1, 1) is trivial and not useful to test")
+            if kernel_size == (3, 3) or kernel_size == (9, 9):
+                pytest.skip("Skip for kernel size (3, 3) and (9, 9) for ceil mode!")
+        if dilation != (1, 1) and stride != (1, 1):
+            pytest.skip("Skip for dilation with stride != (1, 1), also skips ceil mode for dilation!")
+
+    if pad_t > kernel_h / 2 or pad_b > kernel_h / 2 or pad_l > kernel_w / 2 or pad_r > kernel_w / 2:
+        pytest.skip("padding is too large for the kernel size")
 
     if (in_h + pad_h) < kernel_h or (in_w + pad_w) < kernel_w:
         pytest.skip("kernel is too large for the padded tensor")
 
-    if ceil_mode:
-        out_h = math.ceil((in_h + 2 * pad_h - (dilation_h * kernel_h - 1) - 1) / stride_h) + 1
-        out_w = math.ceil((in_w + 2 * pad_w - (dilation_w * kernel_w - 1) - 1) / stride_w) + 1
-    else:
-        out_h = math.floor((in_h + 2 * pad_h - (dilation_h * kernel_h - 1) - 1) / stride_h) + 1
-        out_w = math.floor((in_w + 2 * pad_w - (dilation_w * kernel_w - 1) - 1) / stride_w) + 1
-    cores_x = device.core_grid.x
-    cores_y = device.core_grid.y
-    max_cores = cores_x * cores_y
-
-    # Skip tests for BF8 and ceil_mode in HEIGHT/WIDTH/BLOCK shardings
-    if shard_scheme in (
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-    ):
-        if dtype == ttnn.bfloat8_b:
-            if stride == (2, 2):
-                pytest.skip("Skip for stride (2, 2) for BF8!")
-            if kernel_size == (9, 9):
-                pytest.skip("Skip for kernel size (9, 9) for BF8!")
-            if ceil_mode:
-                pytest.skip("Skip for ceil mode for BF8!")
-
-        if ceil_mode:
-            if stride == (1, 1):
-                pytest.skip("Skip for stride (1, 1) for ceil mode!")
-            if kernel_size == (9, 9):
-                pytest.skip("Skip for kernel size (9, 9) for ceil mode!")
-
-    if shard_scheme == ttnn.TensorMemoryLayout.HEIGHT_SHARDED or shard_scheme is None:
-        if in_c % 16 != 0:
-            pytest.skip("Current maxpool writer needs nchannels to be multiple of 16!")
-        if in_c == 16 and dtype == ttnn.bfloat8_b and in_n * in_h * in_w > 600000:
-            pytest.skip("This case runs out of memory")
-        if in_n > 16 and in_c > 64 and dtype == ttnn.bfloat8_b and is_wormhole_b0():
-            pytest.skip("This case runs out of memory on Wormhole b0")
-        if (
-            stride == (1, 1)
-            and (act_shape == [16, 64, 112, 112] or act_shape == [4, 16, 1056, 160] or act_shape == [16, 16, 528, 80])
-            and is_wormhole_b0()
-        ):
-            pytest.skip("This case runs out of memory on Wormhole b0")
-        if ceil_mode and act_shape == [16, 64, 112, 112] and kernel_size == (13, 13):
-            pytest.skip("This case runs out of memory on Wormhole b0")
-        if stride == (1, 1) and act_shape == [8, 16, 528, 80] and is_grayskull():
-            pytest.skip("This case runs out of memory on Grayskull")
-        if kernel_h > 3 and kernel_w > 3 and act_shape == [16, 64, 112, 112] and is_grayskull():
-            pytest.skip("This case runs out of memory on Grayskull")
-        if (
-            stride == (2, 2)
-            and kernel_size == (13, 13)
-            and act_shape == [1, 800, 32, 32]
-            and not is_x2_harvested(device)
-            and not is_grayskull()
-        ):
-            pytest.skip("This case runs out of memory on Wormhole b0")
-        if kernel_size == (13, 13) and (act_shape == [128, 32, 132, 20] or in_c > 512) and is_grayskull():
-            pytest.skip("This case runs out of memory on Grayskull")
-        if kernel_size == (13, 13) and in_c > 768 and is_x2_harvested(device):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-        if kernel_h > 5 and kernel_w > 5 and act_shape == [16, 64, 112, 112] and is_x2_harvested(device):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-        if stride == (1, 1) and act_shape == [128, 32, 132, 20] and is_x2_harvested(device):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-        if stride == (1, 1) and kernel_size == (13, 13) and act_shape == [32, 32, 264, 40] and is_x2_harvested(device):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-        if (
-            dtype == ttnn.bfloat8_b
-            and (act_shape == [4, 16, 1056, 160] or act_shape == [16, 16, 528, 80])
-            and is_x2_harvested(device)
-        ):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-
-    if shard_scheme == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        if in_c < max_cores:
-            pytest.skip("Width sharding requires channles >= cores")
-        if in_c / max_cores < 16:
-            pytest.skip("Width sharding requires large enough channels to shard (at least 16 per core)")
-        if (
-            kernel_size == (13, 13)
-            and (act_shape == [8, 4096, 10, 16] or act_shape == [1, 32768, 10, 10])
-            and is_grayskull()
-        ):
-            pytest.skip("This case runs out of memory on Grayskull")
-        if (
-            stride == (1, 1)
-            and kernel_h > 5
-            and kernel_w > 5
-            and (act_shape == [4, 1024, 40, 40] or act_shape == [2, 2048, 40, 40] or act_shape == [8, 4096, 10, 16])
-            and is_x2_harvested(device)
-        ):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-        if kernel_h > 5 and kernel_w > 5 and act_shape == [8, 4096, 10, 16] and is_x2_harvested(device):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-        if kernel_size == (13, 13) and in_c >= 32768 and is_x2_harvested(device):
-            pytest.skip("This case runs out of memory on Wormhole X2")
-
-    if shard_scheme == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
-        if in_c < cores_x:
-            pytest.skip("Block sharding requires channles >= cores")
-        if in_c / cores_x < 16:
-            pytest.skip("Block sharding requires large enough channels to shard (at least 16 per core)")
+    out_n = in_n
+    out_c = in_c
+    out_h, out_w, ceil_mode_out_shape_adj = compute_output_shape(
+        in_h,
+        in_w,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        dilation_h,
+        dilation_w,
+        pad_h,
+        pad_w,
+        pad_t,
+        pad_l,
+        ceil_mode,
+    )
 
     torch.manual_seed(0)
-    torch.set_printoptions(precision=3, sci_mode=False, linewidth=500, threshold=10000, edgeitems=32)
+    ttnn_input_shape = (1, 1, in_n * in_h * in_w, in_c)
+    torch_input = randomize_tensor(tensor_map, ttnn_input_shape)
 
-    ## construct the tensor in NCHW shape
-    act = randomize_torch_tensor(torch_tensor_map, act_shape)
-    # act = torch.zeros(act_shape, dtype=torch.bfloat16)
-    # for n in range(act_shape[0]):
-    #     for c in range(act_shape[1]):
-    #         for h in range(act_shape[2]):
-    #             for w in range(act_shape[3]):
-    #                 act[n, c, h, w] = h * in_w + w
-    # torch.save(act, "act.pt")
-    # act = torch.load("act.pt")
-
-    ## this op expects input tensor as { N, 1, H * W, C }, so rearrange and reshape tensor
-    ## but before that, make sure in_c is multiple of tile width
-    act_shape = (1, 1, in_n * in_h * in_w, in_c)
-    act_permuted = torch.permute(act, (0, 2, 3, 1))
-    act_reshaped = act_permuted.reshape(act_shape)
-
-    if dtype == ttnn.bfloat8_b:
-        ttact = ttnn.from_torch(act_reshaped, dtype, layout=ttnn.TILE_LAYOUT)
+    if in_dtype == ttnn.bfloat8_b:
+        assert use_reshaped_tensor == True
+        ttnn_input = ttnn.from_torch(
+            torch_input, in_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_memory_config
+        )
     else:
-        ttact = ttnn.from_torch(act_reshaped, dtype)
-
-    pre_shard = shard_scheme == None
-
-    ttact_device = ttnn.to_device(ttact, device)
-    if pre_shard:
-        parallel_config = ttnn._ttnn.operations.conv.determine_parallel_config(
-            shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            batch_size=in_n,
-            input_channels=in_c,
-            output_height=out_h,
-            output_width=out_w,
-            output_channels=in_c,
-            compute_grid_size=device.compute_with_storage_grid_size(),
-            block_shard_orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            enable_channels_padding=False,
-            is_shard_height_tile_multiple=False,
-            is_shard_width_tile_multiple=False,
-        )
-        sharded_memory_config = ttnn._ttnn.operations.conv.create_sharded_memory_config_from_parallel_config(
-            tensor_shape=ttact_device.shape,
-            parallel_config=parallel_config,
-            tile_size=32 if dtype == ttnn.bfloat8_b else 1,
-        )
-        ttact_device = ttnn.to_memory_config(ttact_device, sharded_memory_config)
-    output = ttnn.max_pool2d(
-        input_tensor=ttact_device,
+        if use_reshaped_tensor:
+            ttnn_input = ttnn.from_torch(
+                torch_input,
+                in_dtype,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=in_memory_config,
+            )
+        else:
+            # For non-reshaped tensor path, reshape to NHWC (N, H, W, C)
+            torch_input_nhwc = torch_input.reshape(in_n, in_h, in_w, in_c)
+            ttnn_input = ttnn.from_torch(
+                torch_input_nhwc,
+                in_dtype,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=in_memory_config,
+            )
+    # run ttnn maxpool2d
+    ttnn_output = ttnn.max_pool2d(
+        input_tensor=ttnn_input,
         batch_size=in_n,
         input_h=in_h,
         input_w=in_w,
         channels=in_c,
-        kernel_size=[kernel_h, kernel_w],
-        stride=[stride_h, stride_w],
-        padding=[pad_h, pad_w],
-        dilation=[dilation_h, dilation_w],
-        memory_config=memory_config,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=[pad_t, pad_b, pad_l, pad_r],  # ttnn is padding in the order (top, bottom, left, right)
+        dilation=dilation,
+        memory_config=out_memory_config,
         applied_shard_scheme=shard_scheme,
+        ceil_mode=ceil_mode,
+        deallocate_input=True,
+        reallocate_halo_output=True,
+        dtype=out_dtype,
+        output_layout=output_layout,
+        dram_slice_config=dram_slice_config,
+        config_tensor_in_dram=config_tensor_in_dram,
+    )
+
+    if padding_is_4d:
+        assert (
+            not ceil_mode_out_shape_adj
+        ), "current test infrastructure does not support ceil mode output shape adjustments with 4D padding"
+
+    torch_output = golden_maxpool2d(
+        input_tensor=torch_input,
+        batch_size=in_n,
+        input_h=in_h,
+        input_w=in_w,
+        channels=in_c,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=[pad_t, pad_b, pad_l, pad_r],
+        dilation=dilation,
         ceil_mode=ceil_mode,
     )
 
-    output_host = output.cpu()
-    output_pytorch_padded = torch.Tensor(ttnn.to_torch(output_host))
-    output_pytorch = output_pytorch_padded[:, :, :, :in_c]
+    ttnn_output = ttnn.to_torch(ttnn_output)
 
-    ## reference
-    golden_pytorch = torch.nn.MaxPool2d(
-        kernel_size,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-        return_indices=False,
-        ceil_mode=ceil_mode,
-    )(act)
+    # DRAM slicing returns (N, H, W, C) while golden returns (1, 1, NHW, C) - normalize shape
+    if ttnn_output.shape != torch_output.shape:
+        ttnn_output = ttnn_output.reshape(1, 1, -1, in_c)
 
-    ## test for equivalance
-    golden_shape = golden_pytorch.shape
-    output_pytorch = output_pytorch.reshape(golden_shape[0], golden_shape[2], golden_shape[3], golden_shape[1])
-
-    output_pytorch = torch.permute(output_pytorch, (0, 3, 1, 2))  ## N, C, H, W
-
-    pcc_thresh = 1.0
-    if dtype == ttnn.bfloat8_b:
-        pcc_thresh = 0.9994
-
-    passing, pcc = assert_with_pcc(output_pytorch, golden_pytorch, pcc_thresh)
-
-    logger.debug(f"Passing: {passing}, PCC: {pcc}")
-
-    ## do more rigorous comparision for each element
+    # test for equivalance
     atol, rtol = torch.testing._comparison.default_tolerances(torch.bfloat16)
-    if dtype == ttnn.bfloat8_b:
+    if in_dtype == ttnn.bfloat8_b or out_dtype == ttnn.bfloat8_b:
         atol = 0.35
-
-    allclose = torch.allclose(output_pytorch, golden_pytorch, atol=atol)
-    isclose = torch.all(torch.isclose(output_pytorch, golden_pytorch, atol=atol))
-    isequal = torch.equal(output_pytorch, golden_pytorch)
-
-    assert allclose
-    assert isclose
-    if dtype == ttnn.bfloat16:
+    if out_dtype == ttnn.bfloat4_b:
+        atol = 0.5
+        rtol = 1.0
+    if out_dtype != ttnn.bfloat16:
+        ttnn_output = ttnn_output.to(torch.bfloat16)
+    if in_dtype == ttnn.bfloat16 and out_dtype == ttnn.bfloat16:
+        isequal = torch.equal(ttnn_output, torch_output)
         assert isequal
-
-    if memory_config:
-        logger.debug(f"Output memory config: {memory_config}")
-        assert ttnn.get_memory_config(output) == memory_config
+    else:
+        allclose = torch.allclose(ttnn_output, torch_output, atol=atol, rtol=rtol)
+        assert allclose
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
-    "act_shape",  ## NCHW
+    "input_shape",  ## NCHW
     (
-        (  ## resnet shapes
+        (  # resnet shapes
             [1, 64, 112, 112],
-            # [4, 64, 112, 112],
-            # [8, 64, 112, 112],
             [16, 64, 112, 112],
-            # [20, 64, 112, 112],   ## oom
-            ## hpr shapes
+            # hpr shapes
             [8, 32, 132, 20],
-            # [16, 32, 132, 20],
-            # [32, 32, 132, 20],
-            # [64, 32, 132, 20],
-            [128, 32, 132, 20],
-            # [256, 32, 132, 20],   ## oom
-            [8, 32, 264, 40],
-            # [16, 32, 264, 40],
             [32, 32, 264, 40],
-            # [64, 32, 264, 40],    ## oom
-            # [128, 32, 264, 40],   ## oom
-            # [256, 32, 264, 40],   ## oom
             [4, 16, 1056, 160],
-            # [8, 16, 1056, 160],     ## oom
-            # [16, 16, 1056, 160],    ## oom
-            # [32, 16, 1056, 160],    ## oom
-            # [64, 16, 1056, 160],    ## oom
-            # [128, 16, 1056, 160],   ## oom
-            # [256, 16, 1056, 160],   ## oom
-            [8, 16, 528, 80],
             [16, 16, 528, 80],
-            # [32, 16, 528, 80],  ## oom
-            # [64, 16, 528, 80],  ## oom
-            # [128, 16, 528, 80], ## oom
-            # [256, 16, 528, 80], ## oom
-            ## wide for vgg
+            # wide for vgg
             [1, 256, 56, 56],
             [1, 512, 28, 28],
-            [1, 512, 14, 14],
             # wide yolo kernel
             [1, 512, 10, 10],
             [1, 96, 112, 112],
@@ -325,8 +219,11 @@ def run_max_pool(
             [1, 640, 32, 32],
             [1, 576, 32, 32],
             [1, 384, 32, 32],
-            # C=16 test
+            # C partial tile test
             [1, 16, 12, 12],
+            [1, 1, 56, 56],
+            [2, 290, 10, 10],
+            [1, 280, 10, 10],
             # partial grid tests
             [1, 32, 10, 10],  # BH
             [1, 32, 6, 6],  # WH
@@ -336,11 +233,10 @@ def run_max_pool(
 @pytest.mark.parametrize(
     "kernel_size",
     (
-        (2, 2),
-        (3, 3),
-        (5, 5),
-        (9, 9),
-        # (13, 13),
+        (3, 3),  # 1 face 1 chunk
+        (5, 5),  # 2 faces 1 chunk
+        (7, 7),  # 2 chunks
+        (9, 9),  # 3 chunks
     ),
 )
 @pytest.mark.parametrize(
@@ -348,9 +244,7 @@ def run_max_pool(
     (
         (0, 0),
         (1, 1),
-        (2, 2),
-        (4, 4),
-        # (6, 6),
+        (1, 4, 3, 2),
     ),
 )
 @pytest.mark.parametrize(
@@ -360,9 +254,15 @@ def run_max_pool(
         (2, 2),
     ),
 )
-@pytest.mark.parametrize("dilation", ((1, 1),))  ## default
 @pytest.mark.parametrize(
-    "dtype",
+    "dilation",
+    (
+        (1, 1),
+        (2, 2),
+    ),
+)
+@pytest.mark.parametrize(
+    "in_dtype",
     [
         ttnn.bfloat16,
         ttnn.bfloat8_b,
@@ -375,226 +275,179 @@ def run_max_pool(
         True,
     ],
 )
-def test_run_max_pool(act_shape, kernel_size, padding, stride, dilation, device, torch_tensor_map, dtype, ceil_mode):
-    run_max_pool(
-        act_shape,
+def test_run_max_pool_height_shard(
+    input_shape, kernel_size, padding, stride, dilation, device, tensor_map, in_dtype, ceil_mode
+):
+    run_max_pool2d(
+        input_shape,
         kernel_size,
         padding,
         stride,
         dilation,
         device,
-        torch_tensor_map,
-        dtype,
+        tensor_map,
+        in_dtype,
         shard_scheme=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ceil_mode=ceil_mode,
+        config_tensor_in_dram=False,
     )
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
-    "act_shape",  ## NCHW
+    "input_shape",  ## NCHW
     (
         (
-            [1, 512, 28, 28],
-            [1, 512, 14, 14],
+            [1, 2048, 28, 28],
             [1, 1024, 6, 6],
-            [1, 2048, 6, 6],
-            [1, 4096, 6, 6],
-            [4, 1024, 40, 40],
-            [2, 2048, 40, 40],
-            [8, 4096, 10, 16],
-            # wide yolo kernel
+            [1, 2048, 132, 20],
+            [2, 4096, 10, 16],
             [1, 32768, 10, 10],
-            [1, 6144, 6, 6],
-            # wide non-8 multiple tests
-            [1, 800 * 64, 8, 8],
-            [1, 640 * 64, 8, 8],
-            [1, 576 * 64, 8, 8],
-            [1, 384 * 64, 8, 8],
         )
     ),
 )
 @pytest.mark.parametrize(
     "kernel_size",
     (
-        (2, 2),
-        (3, 3),
         (5, 5),
         (9, 9),
-        # (13, 13),
     ),
 )
 @pytest.mark.parametrize(
     "padding",
     (
-        (0, 0),
-        (1, 1),
-        (2, 2),
-        (4, 4),
-        # (6, 6),
+        (1, 2),
+        (4, 2),
     ),
 )
 @pytest.mark.parametrize(
     "stride",
+    ((1, 1),),
+)
+@pytest.mark.parametrize(
+    "dilation",
     (
         (1, 1),
-        (2, 2),
+        (3, 1),
     ),
 )
-@pytest.mark.parametrize("dilation", ((1, 1),))  ## default
 @pytest.mark.parametrize(
-    "dtype",
+    "in_dtype",
     [
         ttnn.bfloat16,
-        ttnn.bfloat8_b,
     ],
 )
 @pytest.mark.parametrize(
     "ceil_mode",
     [
         False,
-        True,
     ],
 )
 def test_run_max_pool_width_shard(
-    act_shape,
+    input_shape,
     kernel_size,
     padding,
     stride,
     dilation,
     device,
-    torch_tensor_map,
-    dtype,
+    tensor_map,
+    in_dtype,
     ceil_mode,
 ):
-    run_max_pool(
-        act_shape,
+    run_max_pool2d(
+        input_shape,
         kernel_size,
         padding,
         stride,
         dilation,
         device,
-        torch_tensor_map,
-        dtype,
+        tensor_map,
+        in_dtype,
         shard_scheme=ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ceil_mode=ceil_mode,
+        config_tensor_in_dram=False,
     )
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
-    "act_shape",  ## NCHW
+    "input_shape",  ## NCHW
     (
         (
             [1, 256, 56, 56],
-            [1, 256, 28, 28],
-            [1, 256, 14, 14],
-            [1, 256, 10, 14],
+            [1, 128, 10, 14],
             [1, 512, 8, 6],
-            [1, 1024, 6, 6],
-            [1, 2048, 4, 6],
-            [4, 512, 40, 40],
-            [2, 1024, 40, 40],
-            [8, 2048, 10, 16],
-            ## resnet shapes
-            [1, 64, 112, 112],
-            # [4, 64, 112, 112],
-            # [8, 64, 112, 112],
-            [16, 64, 112, 112],
-            ## hpr shapes
-            [8, 32, 132, 20],
-            # [16, 32, 132, 20],
-            # [32, 32, 132, 20],
-            # [64, 32, 132, 20],
-            [128, 32, 132, 20],
-            [8, 32, 264, 40],
-            # [16, 32, 264, 40],
-            [32, 32, 264, 40],
-            [4, 16, 1056, 160],
-            [8, 16, 528, 80],
-            [16, 16, 528, 80],
-            # wide yolo kernel
+            [1, 256, 132, 20],
             [1, 4096, 10, 10],
-            [1, 768, 56, 56],
-            [1, 1280, 8, 6],
-            # wide non-8 multiple tests
-            [1, 800 * 8, 16, 16],
-            [1, 640 * 8, 16, 16],
-            [1, 576 * 8, 16, 16],
-            [1, 384 * 8, 16, 16],
         )
     ),
 )
 @pytest.mark.parametrize(
     "kernel_size",
     (
-        (2, 2),
-        (3, 3),
-        (5, 5),
-        (9, 9),
-        # (13, 13),
+        (6, 6),
+        (10, 10),
     ),
 )
 @pytest.mark.parametrize(
     "padding",
     (
-        (0, 0),
-        (1, 1),
-        (2, 2),
-        (4, 4),
-        # (6, 6),
+        (3, 2),
+        (4, 5),
     ),
 )
 @pytest.mark.parametrize(
     "stride",
+    ((1, 1),),
+)
+@pytest.mark.parametrize(
+    "dilation",
     (
         (1, 1),
-        (2, 2),
+        (4, 3),
     ),
 )
-@pytest.mark.parametrize("dilation", ((1, 1),))  ## default
 @pytest.mark.parametrize(
-    "dtype",
+    "in_dtype",
     [
         ttnn.bfloat16,
-        ttnn.bfloat8_b,
     ],
 )
 @pytest.mark.parametrize(
     "ceil_mode",
     [
         False,
-        True,
     ],
 )
 def test_run_max_pool_block_shard(
-    act_shape,
+    input_shape,
     kernel_size,
     padding,
     stride,
     dilation,
     device,
-    torch_tensor_map,
-    dtype,
+    tensor_map,
+    in_dtype,
     ceil_mode,
 ):
-    run_max_pool(
-        act_shape,
+    run_max_pool2d(
+        input_shape,
         kernel_size,
         padding,
         stride,
         dilation,
         device,
-        torch_tensor_map,
-        dtype,
+        tensor_map,
+        in_dtype,
         shard_scheme=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ceil_mode=ceil_mode,
+        config_tensor_in_dram=False,
     )
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
-    "act_shape",  ## NCHW
+    "input_shape",  ## NCHW
     (
         (
             [8, 64, 112, 112],
@@ -602,21 +455,30 @@ def test_run_max_pool_block_shard(
         )
     ),
 )
-@pytest.mark.parametrize("memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
+@pytest.mark.parametrize("out_memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
 def test_run_max_pool_mem_config(
-    act_shape,
+    input_shape,
     device,
-    torch_tensor_map,
-    memory_config,
+    tensor_map,
+    out_memory_config,
 ):
-    run_max_pool(
-        act_shape, (3, 3), (1, 1), (2, 2), (1, 1), device, torch_tensor_map, ttnn.bfloat16, memory_config=memory_config
+    run_max_pool2d(
+        input_shape,
+        (3, 3),
+        (1, 1),
+        (2, 2),
+        (1, 1),
+        device,
+        tensor_map,
+        ttnn.bfloat16,
+        out_memory_config=out_memory_config,
+        config_tensor_in_dram=False,
     )
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
-    "act_shape",  ## NCHW
+    "input_shape",  ## NCHW
     (([1, 512, 10, 10],)),  ## yolov4 shapes
 )
 @pytest.mark.parametrize(
@@ -625,7 +487,6 @@ def test_run_max_pool_mem_config(
         (5, 5),
         (9, 9),
         (13, 13),
-        # (3, 3),
     ),
 )
 @pytest.mark.parametrize(
@@ -640,276 +501,27 @@ def test_run_max_pool_mem_config(
     "stride",
     ((1, 1),),
 )
-@pytest.mark.parametrize("dilation", ((1, 1),))  ## default
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
+@pytest.mark.parametrize(
+    "dilation",
+    ((1, 1),),
+)
+@pytest.mark.parametrize("in_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
 def test_run_max_pool_yolov4(
-    act_shape,
+    input_shape,
     kernel_size,
     padding,
     stride,
     dilation,
     device,
-    torch_tensor_map,
-    dtype,
+    tensor_map,
+    in_dtype,
 ):
-    run_max_pool(act_shape, kernel_size, padding, stride, dilation, device, torch_tensor_map, dtype)
-
-
-@pytest.mark.skip("See GH issue #12285")
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-@pytest.mark.parametrize(
-    "batch_size, input_channels, input_height, input_width, filter_height, filter_width, stride_h, stride_w, pad_h, pad_w, config_override, xfail",
-    (
-        (
-            1,
-            32,
-            9,
-            9,
-            3,
-            3,
-            1,
-            1,
-            1,
-            1,
-            {
-                "num_cores_nhw": 2,
-            },
-            False,
-        ),
-        (
-            1,
-            32,
-            17,
-            17,
-            3,
-            3,
-            1,
-            1,
-            1,
-            1,
-            {
-                "num_cores_nhw": 4,
-            },
-            False,
-        ),
-        (
-            1,
-            32,
-            17,
-            17,
-            3,
-            3,
-            2,
-            2,
-            1,
-            1,
-            {
-                "num_cores_nhw": 2,
-            },
-            False,
-        ),
-        (
-            2,
-            32,
-            16,
-            16,
-            3,
-            3,
-            1,
-            1,
-            1,
-            1,
-            {
-                "num_cores_nhw": 3,
-            },
-            False,
-        ),
-        (
-            2,
-            32,
-            23,
-            23,
-            3,
-            3,
-            2,
-            2,
-            1,
-            1,
-            {
-                "num_cores_nhw": 3,
-            },
-            False,
-        ),
-        (
-            1,
-            32,
-            23,
-            23,
-            3,
-            3,
-            1,
-            1,
-            1,
-            1,
-            {
-                "num_cores_nhw": 10,
-            },
-            True,
-        ),
-    ),
-)
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
-def test_pool_core_nondivis(
-    device,
-    torch_tensor_map,
-    batch_size,
-    input_channels,
-    input_height,
-    input_width,
-    filter_height,
-    filter_width,
-    stride_h,
-    stride_w,
-    pad_h,
-    pad_w,
-    config_override,
-    xfail,
-    dtype,
-):
-    if xfail:
-        pytest.xfail()
-
-    act_shape = (batch_size, input_channels, input_height, input_width)
-    in_n, in_c, in_h, in_w = batch_size, input_channels, input_height, input_width
-    kernel_h, kernel_w = filter_height, filter_width
-    dilation_h, dilation_w = 1, 1
-
-    if 2 * pad_h > kernel_h or 2 * pad_w > kernel_w:
-        pytest.skip("Invalid case")
-
-    if (kernel_h == 3 and pad_h != 1) or (kernel_h == 2 and pad_h != 0):
-        pytest.skip("kernel size and padding combination not supported")
-
-    out_h = math.floor((in_h + 2 * pad_h - (dilation_h * kernel_h - 1) - 1) / stride_h) + 1
-    out_w = math.floor((in_w + 2 * pad_w - (dilation_w * kernel_w - 1) - 1) / stride_w) + 1
-    if in_c % 16 != 0:
-        pytest.skip("Current maxpool writer needs nchannels to be multiple of 16!")
-
-    if in_c == 16 and dtype == ttnn.bfloat8_b and in_n * in_h * in_w > 600000:
-        pytest.skip("This case runs out of memory on Grayskull")
-
-    if in_n > 16 and in_c > 64 and dtype == ttnn.bfloat8_b and is_wormhole_b0():
-        pytest.skip("This case runs out of memory on Wormhole b0")
-
-    torch.manual_seed(0)
-    torch.set_printoptions(precision=3, sci_mode=False, linewidth=500, threshold=10000, edgeitems=32)
-
-    ## construct the tensor in NCHW shape
-    act = randomize_torch_tensor(torch_tensor_map, act_shape)
-    # act = torch.zeros(act_shape, dtype=torch.bfloat16)
-    # act = torch.ones(act_shape, dtype=torch.bfloat16)
-    # act = torch.arange(0, volume(act_shape), dtype=torch.bfloat16).reshape(act_shape)
-    # for n in range(act_shape[0]):
-    #     for c in range(act_shape[1]):
-    #         for h in range(act_shape[2]):
-    #             for w in range(act_shape[3]):
-    #                 act[n, c, h, w] = 1 + n + h + w + c # + torch.rand(1) * 0.15
-    # torch.save(act, "act.pt")
-    # act = torch.load("act.pt")
-
-    ## this op expects input tensor as { N, 1, H * W, C }, so rearrange and reshape tensor
-    ## but before that, make sure in_c is multiple of tile width
-    act_shape = (1, 1, in_n * in_h * in_w, in_c)
-    act_permuted = torch.permute(act, (0, 2, 3, 1))
-    act_reshaped = act_permuted.reshape(act_shape)
-
-    if dtype == ttnn.bfloat8_b:
-        if (in_h * in_w) % 32 != 0:
-            pytest.skip("For BFP8_B datatype, input height * width should be multiple of 32")
-        ttact = ttnn.from_torch(act_reshaped, dtype, layout=ttnn.TILE_LAYOUT)
-    else:
-        ttact = ttnn.from_torch(act_reshaped, dtype)
-
-    pre_shard = True
-    # pre_shard = False
-
-    ttact_device = ttnn.to_device(ttact, device)
-    if pre_shard:
-        parallel_config = ttnn._ttnn.operations.conv.determine_parallel_config(
-            shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            batch_size=in_n,
-            input_channels=in_c,
-            output_height=out_h,
-            output_width=out_w,
-            output_channels=in_c,
-            compute_grid_size=device.compute_with_storage_grid_size(),
-            block_shard_orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            enable_channels_padding=False,
-            is_shard_height_tile_multiple=True,
-            is_shard_width_tile_multiple=True,
-        )
-        sharded_memory_config = ttnn._ttnn.operations.conv.create_sharded_memory_config_from_parallel_config(
-            tensor_shape=ttact_device.shape,
-            parallel_config=parallel_config,
-            tile_size=32 if dtype == ttnn.bfloat8_b else 1,
-        )
-        ttact_device = ttnn.to_memory_config(ttact_device, sharded_memory_config)
-    output = ttnn.max_pool2d(
-        input_tensor=ttact_device,
-        batch_size=in_n,
-        input_h=in_h,
-        input_w=in_w,
-        channels=in_c,
-        kernel_size=[kernel_h, kernel_w],
-        stride=[stride_h, stride_w],
-        padding=[pad_h, pad_w],
-        dilation=[dilation_h, dilation_w],
-    )
-
-    # interleaved_mem_config = ttnn.L1_MEMORY_CONFIG
-    # output = ttnn.to_memory_config(output, interleaved_mem_config)
-    output_host = output.cpu()
-    output_pytorch_padded = ttnn.to_torch(output_host)
-    output_pytorch = output_pytorch_padded[:, :, :, :in_c]
-
-    ## reference
-    golden_pytorch = torch.nn.MaxPool2d(
-        (kernel_h, kernel_w),
-        stride=(stride_h, stride_w),
-        padding=(pad_h, pad_w),
-        dilation=(dilation_h, dilation_w),
-        return_indices=False,
-        ceil_mode=False,
-    )(act)
-
-    ## test for equivalance
-    golden_shape = golden_pytorch.shape
-    output_pytorch = output_pytorch.reshape(golden_shape[0], golden_shape[2], golden_shape[3], golden_shape[1])
-    output_pytorch = torch.permute(output_pytorch, (0, 3, 1, 2))  ## N, C, H, W
-    # torch.save(output_pytorch, "output_pytorch.pt")
-    # torch.save(golden_pytorch, "golden_pytorch.pt")
-    passing, pcc = assert_with_pcc(output_pytorch, golden_pytorch)
-
-    logger.debug(f"Passing: {passing}, PCC: {pcc}")
-
-    ## do more rigorous comparision for each element
-    atol, rtol = torch.testing._comparison.default_tolerances(torch.bfloat16)
-    if dtype == ttnn.bfloat8_b:
-        atol = 0.35
-
-    allclose = torch.allclose(output_pytorch, golden_pytorch, atol=atol)
-    isclose = torch.all(torch.isclose(output_pytorch, golden_pytorch, atol=atol))
-    isequal = torch.equal(output_pytorch, golden_pytorch)
-
-    assert allclose
-    assert isclose
-    if dtype == ttnn.bfloat16:
-        assert isequal
+    run_max_pool2d(input_shape, kernel_size, padding, stride, dilation, device, tensor_map, in_dtype)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
-    "act_shape",
+    "input_shape",
     (([1, 256, 54, 54],)),
 )
 @pytest.mark.parametrize(
@@ -921,28 +533,396 @@ def test_pool_core_nondivis(
     ((0, 0),),
 )
 @pytest.mark.parametrize("stride", ((2, 2),))
-@pytest.mark.parametrize("dilation", ((1, 1),))
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize(
+    "dilation",
+    ((1, 1),),
+)
+@pytest.mark.parametrize("in_dtype", [ttnn.bfloat16])
 @pytest.mark.parametrize("ceil_mode", [False, True])
 def test_run_max_pool_squeeze_net_model(
-    act_shape,
+    input_shape,
     kernel_size,
     padding,
     stride,
     dilation,
     device,
-    torch_tensor_map,
-    dtype,
+    tensor_map,
+    in_dtype,
     ceil_mode,
 ):
-    run_max_pool(
-        act_shape,
+    run_max_pool2d(
+        input_shape,
         kernel_size,
         padding,
         stride,
         dilation,
         device,
-        torch_tensor_map,
-        dtype,
+        tensor_map,
+        in_dtype,
+        ceil_mode=ceil_mode,
+        config_tensor_in_dram=False,
+    )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize("use_reshaped_tensor", [True, False])
+@pytest.mark.parametrize("out_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("output_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize(
+    "input_shape, shard_startegy",
+    (
+        (
+            ([1, 64, 112, 112], HS),
+            ([1, 280, 10, 10], HS),
+            ([1, 384, 32, 32], HS),
+            ([1, 256, 132, 20], BS),
+            ([1, 512, 8, 6], BS),
+            ([2, 4096, 10, 16], WS),
+            ([1, 32768, 10, 10], WS),
+        )
+    ),
+)
+@pytest.mark.parametrize(
+    "kernel_size",
+    (
+        (3, 3),
+        (5, 5),
+        (9, 9),
+    ),
+)
+@pytest.mark.parametrize(
+    "in_dtype",
+    [
+        ttnn.bfloat16,
+        ttnn.bfloat8_b,
+    ],
+)
+def test_max_pool2d_output_formats_and_layouts(
+    device,
+    tensor_map,
+    input_shape,
+    shard_startegy,
+    kernel_size,
+    use_reshaped_tensor,
+    out_dtype,
+    output_layout,
+    in_dtype,
+):
+    padding = (0, 0)
+    stride = (1, 1)
+    dilation = (1, 1)
+
+    if not use_reshaped_tensor:
+        if in_dtype == ttnn.bfloat8_b:
+            pytest.skip("BFLOAT8_B input data format is not supported without reshaped tensor")
+        if out_dtype == ttnn.bfloat8_b or out_dtype == ttnn.bfloat4_b:
+            pytest.skip("skip BFLOAT8_B/BFLOAT4_B output data format for non-reshaped tensor")
+        if output_layout == ttnn.TILE_LAYOUT:
+            pytest.skip("skip TILE_LAYOUT output layout for non-reshaped tensor")
+
+    run_max_pool2d(
+        input_shape,
+        kernel_size,
+        padding,
+        stride,
+        dilation,
+        device,
+        tensor_map,
+        in_dtype,
+        shard_scheme=shard_startegy,
+        out_dtype=out_dtype,
+        output_layout=output_layout,
+        nightly_skips=False,
+        config_tensor_in_dram=False,
+    )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 37888}], indirect=True)
+@pytest.mark.parametrize(
+    "input_shape_nchw",
+    (([1, 128, 256, 512],)),
+)
+@pytest.mark.parametrize(
+    "kernel_size",
+    ((3, 3),),
+)
+@pytest.mark.parametrize(
+    "padding",
+    ((1, 1),),
+)
+@pytest.mark.parametrize(
+    "dilation",
+    ((1, 1),),
+)
+@pytest.mark.parametrize(
+    "stride",
+    ((2, 2),),
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b])
+def test_panoptic_maxpool_sliced(device, input_shape_nchw, kernel_size, padding, dilation, stride, dtype, tensor_map):
+    num_slices = 2
+
+    batch_size, channels, input_h, input_w = input_shape_nchw
+    assert channels % num_slices == 0, "Channels must be divisible by num_slices"
+    slice_channels = channels // num_slices
+
+    logger.info(f"Running Panoptic MaxPool2D with Channel Slicing (slices={num_slices})")
+
+    kernel_h, kernel_w = kernel_size
+    stride_h, stride_w = stride
+    dilation_h, dilation_w = dilation
+    pad_h = padding[0] * 2
+    pad_w = padding[1] * 2
+
+    out_h, out_w, _ = compute_output_shape(
+        input_h,
+        input_w,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        dilation_h,
+        dilation_w,
+        pad_h,
+        pad_w,
+        padding[0],
+        padding[1],
+        False,
+    )
+
+    torch.manual_seed(0)
+    nhwc_shape = (1, 1, batch_size * input_h * input_w, channels)
+    torch_input = randomize_tensor(tensor_map, nhwc_shape)
+
+    # Golden reference on full tensor
+    torch_output = golden_maxpool2d(
+        input_tensor=torch_input,
+        batch_size=batch_size,
+        input_h=input_h,
+        input_w=input_w,
+        channels=channels,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=list(padding),
+        dilation=dilation,
+        ceil_mode=False,
+    )
+
+    # TTNN path with channel slicing
+    torch_input_nhwc = torch_input.reshape(batch_size, input_h, input_w, channels)
+    ttnn_input_nhwc = ttnn.from_torch(torch_input_nhwc, device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype)
+
+    output_slices = []
+    for i in range(num_slices):
+        start_idx = i * slice_channels
+        end_idx = (i + 1) * slice_channels
+
+        x_slice = ttnn.slice(ttnn_input_nhwc, [0, 0, 0, start_idx], [batch_size, input_h, input_w, end_idx])
+
+        x_slice_reshaped = ttnn.reshape(x_slice, (1, 1, batch_size * input_h * input_w, slice_channels))
+        ttnn.deallocate(x_slice)
+
+        x_slice_pooled = ttnn.max_pool2d(
+            x_slice_reshaped,
+            batch_size=batch_size,
+            input_h=input_h,
+            input_w=input_w,
+            channels=slice_channels,
+            kernel_size=list(kernel_size),
+            stride=list(stride),
+            padding=list(padding),
+            dilation=list(dilation),
+            ceil_mode=False,
+            dtype=ttnn.bfloat8_b,
+            output_layout=ttnn.TILE_LAYOUT,
+        )
+        ttnn.deallocate(x_slice_reshaped)
+
+        x_slice_output_nhwc = ttnn.reshape(x_slice_pooled, (batch_size, out_h, out_w, slice_channels))
+        ttnn.deallocate(x_slice_pooled)
+        x_slice_output_nhwc = ttnn.to_memory_config(x_slice_output_nhwc, ttnn.DRAM_MEMORY_CONFIG)
+        output_slices.append(x_slice_output_nhwc)
+
+    ttnn.deallocate(ttnn_input_nhwc)
+    ttnn_output_nhwc = ttnn.concat(output_slices, dim=3)
+    for s in output_slices:
+        ttnn.deallocate(s)
+
+    ttnn_output_torch = ttnn.to_torch(ttnn_output_nhwc).to(torch.bfloat16)
+    torch_output = torch_output.reshape(ttnn_output_torch.shape)
+
+    atol = 0.35
+    allclose = torch.allclose(ttnn_output_torch, torch_output, atol=atol)
+    assert allclose
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize("padding", [(0, 0), [0, 0, 0, 0]])
+def test_golden_maxpool2d_with_vovnet_params(device, padding):
+    """
+    Test that golden_maxpool2d function correctly handles VoVNet parameters,
+    specifically the 4D padding format that caused issue #27576.
+
+    This test directly compares the golden function output with torch reference
+    to ensure the golden implementation is correct.
+    """
+    from ttnn.operations.pool import golden_maxpool2d
+
+    # VoVNet test parameters from the original issue
+    batch_size, in_h, in_w, in_c = 1, 56, 56, 256
+    kernel_size = (3, 3)
+    stride = (2, 2)
+    dilation = (1, 1)
+    ceil_mode = True
+
+    # Create input tensor
+    torch.manual_seed(0)
+    torch_input = torch.randn(batch_size, in_c, in_h, in_w, dtype=torch.bfloat16)
+
+    # Convert to ttnn format for golden function (1, 1, NHW, C)
+    ttnn_format_input = torch_input.permute(0, 2, 3, 1).reshape(1, 1, batch_size * in_h * in_w, in_c)
+    ttnn_input = ttnn.from_torch(ttnn_format_input, device=device)
+
+    # Golden function expects a torch tensor that will be converted internally
+    torch_input_for_golden = ttnn.to_torch(ttnn_input)
+
+    # Test golden function with the given padding format
+    golden_output = golden_maxpool2d(
+        input_tensor=torch_input_for_golden,
+        batch_size=batch_size,
+        input_h=in_h,
+        input_w=in_w,
+        channels=in_c,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
         ceil_mode=ceil_mode,
     )
+
+    # Run torch reference
+    torch_output = torch.nn.functional.max_pool2d(
+        torch_input,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=(0, 0),  # torch expects 2D
+        dilation=dilation,
+        ceil_mode=ceil_mode,
+    )
+
+    # Convert torch NCHW output to (1, 1, NHW, C) to match golden output format
+    torch_output_flat = torch_output.permute(0, 2, 3, 1).reshape(1, 1, -1, in_c)
+
+    # Verify golden function produces correct results
+    # For bfloat16 maxpool tests we use torch.equal since we don't expect any loss
+    assert torch.equal(
+        golden_output, torch_output_flat
+    ), f"Golden function produces incorrect output. Expected shape: {torch_output_flat.shape}, got: {golden_output.shape}"
+
+
+# quick test to verify the results of max pool are the same for tensors with the N or C dim squeezed
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize("rank", [4, 3, 2])
+def test_run_max_pool_low_rank(rank, device):
+    """Test max_pool2d with different tensor ranks: [1,112,112,1], [112,112,1], [112,112]"""
+    kernel_size = (3, 3)
+    stride = (2, 2)
+    padding = (0, 0)
+
+    # Create input directly in (1, 1, NHW, C) format
+    torch.manual_seed(0)
+    torch_input = torch.randn(1, 1, 112 * 112, 1, dtype=torch.bfloat16)
+
+    # Create input tensor based on rank
+    torch_input_nhwc = torch_input.reshape(1, 112, 112, 1)
+    if rank == 4:
+        torch_test_input = torch_input_nhwc
+    elif rank == 3:
+        torch_test_input = torch_input_nhwc.squeeze(0)  # Remove batch dim
+    else:  # rank == 2
+        torch_test_input = torch_input_nhwc.squeeze(0).squeeze(-1)  # Remove batch and channel dims
+
+    # Convert to ttnn tensor
+    ttnn_input = ttnn.from_torch(
+        torch_test_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+
+    # Run ttnn max_pool2d
+    ttnn_output = ttnn.max_pool2d(
+        input_tensor=ttnn_input,
+        batch_size=1,
+        input_h=112,
+        input_w=112,
+        channels=1,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=(1, 1),
+    )
+
+    # Run golden reference
+    torch_output = golden_maxpool2d(
+        input_tensor=torch_input,
+        batch_size=1,
+        input_h=112,
+        input_w=112,
+        channels=1,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=(1, 1),
+    )
+
+    # Compare directly in (1, 1, NHW, C) format
+    ttnn_output_torch = ttnn.to_torch(ttnn_output).reshape(torch_output.shape)
+
+    assert torch.equal(ttnn_output_torch, torch_output)
+
+
+@pytest.mark.requires_grid_size((2, 8))
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize("input_hw, kernel, stride", [((6, 6), 3, 2), ((7, 7), 3, 3), ((11, 11), 3, 3)])
+def test_max_pool2d_return_indices_block_shard_empty_core_rows(device, input_hw, kernel, stride):
+    """Block-sharded input whose trailing core rows produce no output must still get one start index per core."""
+    torch.manual_seed(0)
+    in_h, in_w = input_hw
+    channels, num_core_rows = 64, 8
+    nhw = in_h * in_w
+    torch_input = torch.randn(1, channels, in_h, in_w, dtype=torch.bfloat16)
+
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, num_core_rows - 1))})
+    shard_spec = ttnn.ShardSpec(grid, (math.ceil(nhw / num_core_rows), channels // 2), ttnn.ShardOrientation.ROW_MAJOR)
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(1, 1, nhw, channels),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(BS, ttnn.BufferType.L1, shard_spec),
+    )
+
+    tt_output, tt_indices = ttnn.max_pool2d(
+        tt_input,
+        1,
+        in_h,
+        in_w,
+        channels,
+        [kernel, kernel],
+        [stride, stride],
+        [0, 0],
+        [1, 1],
+        return_indices=True,
+    )
+
+    torch_output = torch.nn.functional.max_pool2d(torch_input, kernel, stride)
+    out_h, out_w = torch_output.shape[-2:]
+    output = ttnn.to_torch(tt_output).reshape(1, out_h, out_w, channels).permute(0, 3, 1, 2)
+    indices = ttnn.to_torch(tt_indices).reshape(1, out_h, out_w, channels).permute(0, 3, 1, 2).to(torch.int64)
+
+    assert torch.equal(output, torch_output), f"max values differ at {(output != torch_output).sum()} positions"
+    gathered = torch_input.flatten(2).gather(2, indices.flatten(2)).reshape(indices.shape)
+    assert torch.equal(
+        gathered, torch_output
+    ), f"{(gathered != torch_output).sum()} returned indices do not point at the max input value"

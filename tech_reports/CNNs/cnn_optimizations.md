@@ -129,29 +129,19 @@ Converts HWC-ordered tensor to CHW tensor.
 def postprocess_unet_output_tensor(x):
     # Convert the output tensor (in TILE layout) to RM to prevent transferring padding back to host.
     assert x.is_sharded(), "Expected output tensor to be sharded"
-    input_shard_spec = x.memory_config().shard_spec
-    output_shard_shape = (x.shape[-1], input_shard_spec.shape[0])
-    output_shard_spec = ttnn.ShardSpec(
-        input_shard_spec.grid,
-        output_shard_shape,
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-    output_memory_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, output_shard_spec
-    )
-    return ttnn.experimental.convert_to_chw(x, memory_config=output_memory_config)  # fuses permute+reshard
+    return ttnn.experimental.convert_to_chw(x)  # fuses permute+reshard, automatically infers memory config
 ````
 
 
 The sliding window ops support HEIGHT, BLOCK, and WIDTH sharding, which have different benefits depending on the types of convolutions present in your specific model architecture.
 
-An overview of the sliding window TT-NN operations (such as `ttnn.conv2d`, `ttnn.maxpool2d`) can be found here: [link](./ttcnn.md).
+An overview of the sliding window TT-NN operations (such as `ttnn.conv2d`, `ttnn.max_pool2d`) can be found here: [link](./ttcnn.md).
 
 ## Optimizations
 
 ### Grouped Convolutions
 
-The most impactful model-level optimization for CNNs is achieved by using grouped convolutions. This is done by moving the batch dimension into the channel dimension (`BxHxWxC -> 1xHxWxBC`) and then setting the `groups` parameter equal to `B`. This is beneficial because the sliding window operations (`conv2d`, `maxpool2d`) give a perfect linear speedup because they are entirely bound by the tall shard size. Since these operations make up most of the FLOPs in CNNs, this optimization is a net-performance gain despite the additional overhead incurred when concatenating residual connections.
+The most impactful model-level optimization for CNNs is achieved by using grouped convolutions. This is done by moving the batch dimension into the channel dimension (`BxHxWxC -> 1xHxWxBC`) and then setting the `groups` parameter equal to `B`. This is beneficial because the sliding window operations (`conv2d`, `max_pool2d`) give a perfect linear speedup because they are entirely bound by the tall shard size. Since these operations make up most of the FLOPs in CNNs, this optimization is a net-performance gain despite the additional overhead incurred when concatenating residual connections.
 
 To preserve the correctness of our grouped convolutions, we must properly concatenate the activations with residual connections. The following figure shows the non-grouped convolution concatenation vs. the grouped convolution:
 
@@ -176,23 +166,23 @@ Maximizing group size will give the best possible performance for a model. Ensur
 
 There are several parameters in `ttnn.conv2d` that can meaningfully affect performance:
 - `act_block_w_div`: Increasing output activation block size increases L1 usage but can also improve performance
-- `enable_weights_double_buffer`, `enable_act_double_buffer`, `enable_split_reader`: Enabling can improve performance but also increases total L1 usage.
+- `enable_weights_double_buffer`, `enable_act_double_buffer`: Enabling can improve performance but also increases total L1 usage.
 
-Determining the combination of these parameters that is the most performant but does not exceed the availible L1 is done iteratively. More details on these parameters are found here: [link](./ttcnn.md).
+Determining the combination of these parameters that is the most performant but does not exceed the available L1 is done iteratively. More details on these parameters are found here: [link](./ttcnn.md).
 
 ### Tracing and Multiple CQs
 
 Tracing is a feature that allows you to reduce the op-to-op latency (i.e. the time between operations, sometimes called dispatch time) of your model. This is achieved by running the model and "recording" the sequence of ops, storing them on device DRAM so that they can be replayed at a later time. CNNs are well suited for tracing because they typically have statically known input and output sizes.
 
-TT-Metal/TT-NN also supports multiple command queues so that commands can be dispatched to the device in parallel. Each command queue supports writing/reading buffers and launching programs (i.e. operations). Ultamitely the goal of this feature is to "pipeline" subsequent model invocations together by overlapping data transfers and op execution. There are several configurations that can be used for a model, depending on whether the model is I/O bound or operation bound.
+TT-Metal/TT-NN also supports multiple command queues so that commands can be dispatched to the device in parallel. Each command queue supports writing/reading buffers and launching programs (i.e. operations). Ultimately the goal of this feature is to "pipeline" subsequent model invocations together by overlapping data transfers and op execution. There are several configurations that can be used for a model, depending on whether the model is I/O bound or operation bound.
 
-For our UNet model, we find that a configuration where one queue is responsible for doing I/O, and one queue is responsible for enqueuing op execution is best. This is because the input and output tensors for this model are large and have more host overhead and long data transfer times. This is described in detail [here](../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md#232-ops-on-cq-0-input-writes-and-output-readback-on-cq-1).
+For our UNet model, we find that a configuration where one queue is responsible for doing I/O, and one queue is responsible for enqueuing op execution is best. This is because the input and output tensors for this model are large and have more host overhead and long data transfer times. This is described in detail [here](../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md#233-ops-on-cq0-input-writes-and-output-readback-on-cq1).
 
-Combining these two features should For more details on tracing and multi-CQs, check out the [Advanced Performance Optimizations for Models](./../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md) guide.
+For more details on tracing and multi-CQs, check out the [Advanced Performance Optimizations for Models](./../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md) guide.
 
 ### Data Parallel
 
-Throughput can be improved if multiple chips are availible by replicating the CNN across each chip. For our UNet model, we replicate across the outermost dimension:
+Throughput can be improved if multiple chips are available by replicating the CNN across each chip. For our UNet model, we replicate across the outermost dimension:
 
 ```python
 inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0) # Shard input tensor on dimension 0 across each device

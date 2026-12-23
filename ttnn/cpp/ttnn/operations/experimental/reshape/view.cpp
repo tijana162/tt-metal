@@ -1,139 +1,126 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "view.hpp"
-
-#include "ttnn/common/queue_id.hpp"
-#include "ttnn/run_operation.hpp"
-#include <tt-metalium/constants.hpp>
-#include <ttnn/operations/functions.hpp>
-#include "ttnn/operations/experimental/auto_format/auto_format.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape_common.hpp"
 #include "ttnn/tensor/storage.hpp"
-#include "ttnn/tensor/tensor_utils.hpp"
+#include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/utils/math.hpp>
 
-#include <tracy/Tracy.hpp>
+namespace ttnn::experimental {
 
-namespace ttnn::operations::experimental::reshape {
-
-static MemoryConfig infer_output_memory_config(
-    const MemoryConfig& input_memory_config, const ttnn::Shape& output_padded_shape) {
-    if (input_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
-        auto shard_spec = input_memory_config.shard_spec().value();
-        shard_spec.shape[1] = output_padded_shape[-1];  // update output shard to match new shard width
-        return MemoryConfig{input_memory_config.memory_layout(), input_memory_config.buffer_type(), shard_spec};
-    } else {
-        return input_memory_config;
-    }
-}
-
-Tensor tensor_reshape(
-    const Tensor& input_tensor, const ttnn::Shape& new_logical_shape, const ttnn::Shape& new_padded_shape) {
-    ZoneScoped;
-    tt::tt_metal::GraphTracker::instance().track_function_start(
-        "Tensor::reshape", input_tensor, new_logical_shape, new_padded_shape);
-
-    const auto output_memory_config = infer_output_memory_config(input_tensor.memory_config(), new_padded_shape);
-    auto new_spec = ttnn::TensorSpec(
-        new_logical_shape,
-        TensorLayout::fromPaddedShape(
-            input_tensor.dtype(),
-            input_tensor.tensor_spec().page_config(),
-            output_memory_config,
-            new_logical_shape,
-            new_padded_shape));
-
-    // TODO (#25340): Review tensor topology logic for reshape
-    auto output = std::visit(
-        [&input_tensor, &new_spec, &new_logical_shape, &new_padded_shape](auto&& storage) -> Tensor {
-            using T = std::decay_t<decltype(storage)>;
-            const auto& tensor = input_tensor;
-
-            if constexpr (std::is_same_v<T, tt::tt_metal::DeviceStorage>) {
-                auto device_storage = std::get<tt::tt_metal::DeviceStorage>(tensor.storage());
-                if (input_tensor.layout() == Layout::ROW_MAJOR) {
-                    if (tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
-                        auto device_buffer = device_storage.get_buffer();
-                        const auto& tensor_spec = tensor.tensor_spec();
-                        auto page_size_bytes = tensor_spec.compute_page_size_bytes();
-                        device_buffer->set_page_size(page_size_bytes);
-                        return Tensor(
-                            std::move(device_storage),
-                            new_spec,
-                            tensor.distributed_tensor_config(),
-                            tensor.tensor_topology());
-                    } else {
-                        auto device_buffer = device_storage.get_buffer();
-                        tt::tt_metal::ShardSpecBuffer shard_spec_buffer = device_buffer->shard_spec();
-
-                        auto shard_spec = shard_spec_buffer.tensor_shard_spec;
-                        auto shard_shape = shard_spec.shape;
-
-                        uint32_t mul_div;
-                        if (new_logical_shape[-1] == 0 || shard_shape[1] == 0) {
-                            mul_div = 0;
-                        } else {
-                            mul_div = new_logical_shape[-1] > shard_shape[1] ? (new_logical_shape[-1] / shard_shape[1])
-                                                                             : (shard_shape[1] / new_logical_shape[-1]);
-                        }
-
-                        shard_spec.shape[0] = new_logical_shape[-1] > shard_shape[1] ? shard_shape[0] / mul_div
-                                                                                     : shard_shape[0] * mul_div;
-                        shard_spec.shape[1] = new_logical_shape[-1];
-
-                        MemoryConfig mem_config = input_tensor.memory_config().with_shard_spec(shard_spec);
-
-                        auto upd_spec = ttnn::TensorSpec(
-                            new_logical_shape,
-                            TensorLayout::fromPaddedShape(
-                                input_tensor.dtype(),
-                                input_tensor.tensor_spec().page_config(),
-                                mem_config,
-                                new_logical_shape,
-                                new_padded_shape));
-
-                        shard_spec_buffer.page_shape = {1, new_logical_shape[-1]};
-                        shard_spec_buffer.tensor2d_shape_in_pages = {
-                            upd_spec.physical_shape().height() / shard_spec_buffer.page_shape[0],
-                            upd_spec.physical_shape().width() / shard_spec_buffer.page_shape[1]};
-                        shard_spec_buffer.set_shard_spec(shard_spec);
-                        device_buffer->set_shard_spec(shard_spec_buffer);
-
-                        auto page_size_bytes = upd_spec.compute_page_size_bytes();
-                        device_buffer->set_page_size(page_size_bytes);
-
-                        return Tensor(
-                            std::move(device_storage),
-                            upd_spec,
-                            tensor.distributed_tensor_config(),
-                            tensor.tensor_topology());
-                    }
-                } else {
-                    return Tensor(
-                        std::move(device_storage),
-                        new_spec,
-                        tensor.distributed_tensor_config(),
-                        tensor.tensor_topology());
-                }
-            } else if constexpr (std::is_same_v<T, tt::tt_metal::HostStorage>) {
-                return Tensor(tensor.storage(), new_spec, tensor.distributed_tensor_config(), tensor.tensor_topology());
-            } else {
-                static_assert(tt::stl::concepts::always_false_v<T>, "Unsupported storage type");
-            }
-        },
-        input_tensor.storage());
-    output = tt::tt_metal::set_tensor_id(output);
-    tt::tt_metal::GraphTracker::instance().track_function_end(output);
-    return output;
-}
-
-ttnn::Tensor ViewOperation::invoke(
+ttnn::Tensor view(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const ttnn::Shape& padded_shape) {
-    return tensor_reshape(tensor, logical_shape, padded_shape);
+    return tt::tt_metal::view(tensor, logical_shape, padded_shape);
 }
 
-ttnn::Tensor ViewOperation::invoke(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
-    return tensor_reshape(tensor, shape, shape);
+ttnn::Tensor view(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
+    return tt::tt_metal::view(tensor, shape, shape);
 }
 
-}  // namespace ttnn::operations::experimental::reshape
+ttnn::Tensor view(const ttnn::Tensor& tensor, ttsl::Span<const int32_t> shape_vector) {
+    auto shape = ttnn::operations::data_movement::detail::infer_dims_for_reshape(tensor, shape_vector);
+    return tt::tt_metal::view(tensor, shape, shape);
+}
+
+ttnn::Tensor view(const ttnn::Tensor& tensor, const ttsl::SmallVector<int32_t>& shape_vector) {
+    return ttnn::experimental::view(tensor, ttsl::Span<const int32_t>(shape_vector.data(), shape_vector.size()));
+}
+
+ttnn::Tensor alias_view(
+    const ttnn::Tensor& tensor, const ttnn::Shape& shape, tt::tt_metal::DataType dtype, bool check_slices) {
+    using namespace tt::tt_metal;
+    TT_FATAL(
+        tensor.storage_type() == StorageType::DEVICE && tensor.is_allocated(),
+        "alias_view: input must be an allocated device tensor");
+    TT_FATAL(tensor.layout() == Layout::TILE, "alias_view: input must be TILE layout, got {}", tensor.layout());
+    const MemoryConfig& memory_config = tensor.memory_config();
+    TT_FATAL(
+        memory_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "alias_view: input must be interleaved, got {}",
+        memory_config.memory_layout());
+    TT_FATAL(
+        tensor.padded_shape().rank() >= 3,
+        "alias_view: input rank must be at least 3 so that dim 0 is outside the tiled dims, got {}",
+        tensor.padded_shape().rank());
+    // the slice checks below divide by the input's dim 0 and by the view's page counts
+    TT_FATAL(tensor.logical_volume() > 0, "alias_view: input shape {} has no elements", tensor.logical_shape());
+    TT_FATAL(shape.volume() > 0, "alias_view: view shape {} has no elements", shape);
+
+    const TensorSpec view_spec(
+        shape, TensorLayout(dtype, PageConfig(Layout::TILE, tensor.tensor_spec().tile()), memory_config));
+    const auto& owner = tensor.device_storage().get_mesh_buffer();
+    const uint32_t banks = owner.device()->allocator()->get_num_banks(memory_config.buffer_type());
+    const DeviceAddr owner_page = owner.aligned_page_size();
+    const DeviceAddr view_page = view_spec.compute_page_size_bytes();
+    const DeviceAddr view_aligned_page = tt::round_up(view_page, owner.alignment());
+
+    // Interleaved page p sits on bank p % banks at offset (p / banks) * aligned page size. A dim-0 slice of the input
+    // (one block of a paged cache) owns the same byte range on every bank only when its page count is a multiple of
+    // the bank count. When that range also holds a whole number of view pages, view pages
+    // [i * per_slice, (i + 1) * per_slice) cover exactly slice i, with per_slice = banks * range / view page. A dim-0
+    // slice of the view must then nest inside one input slice or cover whole input slices.
+    //
+    // With check_slices false, only the first rule is kept: input slice i still owns bytes [i * range, (i + 1) * range)
+    // on every bank, but a view page may straddle two slices. The caller then writes only the view pages that lie
+    // wholly inside the slice it owns.
+    // Slices come from the input's own shape: an input that is itself a smaller view keeps its source buffer, so
+    // owner.num_pages() can exceed the input's pages. The buffer only bounds the view's size, below.
+    const uint32_t slices = tensor.padded_shape()[0];
+    const TensorSpec& input_spec = tensor.tensor_spec();
+    const uint64_t pages_per_slice =
+        input_spec.compute_packed_buffer_size_bytes() / input_spec.compute_page_size_bytes() / slices;
+    TT_FATAL(
+        pages_per_slice % banks == 0,
+        "alias_view: a dim-0 slice of the input has {} pages, not a multiple of the {} banks, so slices of the input "
+        "and of the view would not cover the same bytes",
+        pages_per_slice,
+        banks);
+    const DeviceAddr slice_bytes_per_bank = pages_per_slice / banks * owner_page;
+    const uint64_t view_pages = view_spec.compute_packed_buffer_size_bytes() / view_page;
+    if (check_slices) {
+        TT_FATAL(
+            slice_bytes_per_bank % view_aligned_page == 0,
+            "alias_view: a dim-0 slice of the input holds {} bytes per bank, not a multiple of the view's {} byte "
+            "page",
+            slice_bytes_per_bank,
+            view_aligned_page);
+
+        TT_FATAL(shape.rank() >= 3, "alias_view: view rank must be at least 3, got {}", shape.rank());
+        const uint64_t per_input_slice = banks * (slice_bytes_per_bank / view_aligned_page);
+        const uint64_t per_view_slice = view_pages / view_spec.padded_shape()[0];
+        TT_FATAL(
+            per_input_slice % per_view_slice == 0 || per_view_slice % per_input_slice == 0,
+            "alias_view: a dim-0 slice of the view ({} pages) would straddle dim-0 slices of the input ({} view pages "
+            "each)",
+            per_view_slice,
+            per_input_slice);
+    }
+    const DeviceAddr view_bytes_per_bank = tt::div_up(view_pages, banks) * view_aligned_page;
+    TT_FATAL(
+        view_bytes_per_bank <= owner.aligned_size_per_bank(),
+        "alias_view: the view needs {} bytes per bank, the input owns {}",
+        view_bytes_per_bank,
+        owner.aligned_size_per_bank());
+
+    auto device_config = owner.device_local_config();
+    device_config.page_size = view_page;
+    namespace distributed = tt::tt_metal::distributed;
+    const distributed::ReplicatedBufferConfig global_config{.size = view_spec.compute_packed_buffer_size_bytes()};
+    auto view_buffer = distributed::MeshBuffer::create(global_config, device_config, owner.device(), owner.address());
+    MeshTensor view_mesh_tensor =
+        mesh_tensor_from_buffer_with_topology(std::move(*view_buffer), view_spec, tensor.tensor_topology());
+    DeviceStorage view_storage(tensor.device_storage(), std::move(view_mesh_tensor));
+    return ttnn::Tensor(std::move(view_storage));
+}
+
+ttnn::Tensor view(const ttnn::Tensor& tensor, int32_t N, int32_t C, int32_t H, int32_t W) {
+    ttsl::SmallVector<int32_t> shape_vec{N, C, H, W};
+    return ttnn::experimental::view(tensor, ttsl::Span<const int32_t>(shape_vec.data(), shape_vec.size()));
+}
+
+}  // namespace ttnn::experimental

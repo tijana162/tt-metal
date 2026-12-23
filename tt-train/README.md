@@ -3,76 +3,80 @@
 ## Overview
 This repository contains a high-performance training framework developed in C++ designed to efficiently leverage the computational capabilities of Tenstorrent hardware. The framework is optimized to accelerate model training tasks, providing a seamless interface for training deep learning models on Tenstorrent's advanced hardware architecture.
 
-# Install
-1. Initialize and update submodules
-```
+## Supported hardware
+tt-train supports Blackhole only: P100, P150 and P300 cards, LoudBox, QuietBox and Galaxy. Wormhole is not supported. tt-train's CI runs on Blackhole only, and some of its kernels, such as the fused SwiGLU backward, build only for Blackhole.
+
+# Prerequisites
+
+tt-train is built as part of tt-metal. Before building, ensure you have:
+
+1. Cloned the tt-metal repository with submodules:
+```bash
 git submodule update --init --recursive
 ```
-2. Install CMake 3.30
-3. Run setup script to configure env variables, direnv, clang-tidy and clang-format.
-```
-source ./init_repo.sh
-```
-4. Navigate to `tt-metal` folder and follow repository instructions to build it
 
+2. Followed the tt-metal setup instructions in the main repository README.
 
-# Building the project:
-You have two options for building the project:
+# Building the project
 
-## 1. VSCode
-* Install the [CMake](https://marketplace.visualstudio.com/items?itemName=twxs.cmake) and [direnv](https://marketplace.visualstudio.com/items?itemName=mkhl.direnv) extensions for VSCode.
-* Use UI to build all targets.
+tt-train is built using the `build_metal.sh` script from the tt-metal root directory.
 
-## 2. Terminal
-### Debug
+## Terminal
+
+```bash
+# Release build (default)
+./build_metal.sh --build-tt-train
+
+# Debug build
+./build_metal.sh --build-tt-train --debug
+
+# Development build (RelWithDebInfo)
+./build_metal.sh --build-tt-train --development
 ```
-cmake -DCMAKE_BUILD_TYPE=Debug -B build -GNinja
-cmake --build build --config Debug --clean-first
-```
-### Release
-```
-cmake -DCMAKE_BUILD_TYPE=Release -B build -GNinja
-cmake --build build --config Release --clean-first
-```
+
+## VSCode
+
+1. Open the tt-metal root directory in VSCode
+2. Install the [CMake](https://marketplace.visualstudio.com/items?itemName=twxs.cmake) extension
+3. Set `BUILD_TT_TRAIN=ON` in your CMake configure settings
+4. Build all targets using the CMake extension
 
 
 # Run
 ## MNIST
-### Training
-```
-# Navigate to the root directory of the repository
-./build/sources/examples/mnist_mlp/mnist_mlp --model_path mnist_mlp.msgpack --num_epochs 10
-```
-### Evaluation
-```
-# Navigate to the root directory of the repository
-./build/sources/examples/mnist_mlp/mnist_mlp --model_path mnist_mlp.msgpack -e 1
-```
+The MNIST example is a Python notebook: [`sources/examples/mnist_mlp/mnist_example.ipynb`](sources/examples/mnist_mlp/mnist_example.ipynb).
 
 ## NanoGPT Shakespeare
 ### Training
 ```
 # Navigate to the root directory of the repository
-TT_LOGGER_LEVEL=FATAL ./build/sources/examples/nano_gpt/nano_gpt
+export TT_METAL_RUNTIME_ROOT="$PWD"
+TT_LOGGER_LEVEL=FATAL python tt-train/sources/examples/train/train.py \
+    --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
+
+This character-level config uses `data/shakespeare.txt`, downloaded by the
+TT-Train CMake configuration, without a separate tokenization step.
 
 Training loss example from [wandb project](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt):
 ![NanoGPT training wandb chart](./images/nano-gpt-training-example.png)
 
+More information on available configuration options can be found in the [configs directory](configs/README.md).
 
-### Evaluation
-```
-# Navigate to the root directory of the repository
-TT_LOGGER_LEVEL=FATAL ./build/sources/examples/nano_gpt/nano_gpt --model_path nano_gpt.msgpack -e 1 --data_path sources/examples/nano_gpt/data/shakespeare.txt
+### Nightly only tests
+TT-Train nightly tests are gtests whose names contain `NIGHTLY_` (for example
+SDPA, MoE, and optimizer tests). They run in the Blackhole nightly legs via
+`--gtest_filter=*NIGHTLY_*` in `tests/pipeline_reorg/train_unit_tests.yaml`.
 
-```
-
-### CI only tests
-If CI fails, but local tests pass as expected, please consider changing ENABLE_CI_ONLY_TT_TRAIN_TESTS definition in tests/CMakeLists.txt
+If CI fails but local runs pass, confirm the gtest filter and SKU before changing
+expected values or thresholds. To run them in GitHub Actions, search for
+`Nightly tt-metal L2 tests`.
 
 ### wandb support
-If you don't have an account to wandb (or don't want to use it), use `-w 0` argument or run `wandb offline` beforehand (creates `wandb/settings` file)
+The NanoGPT example (Python `train.py`) does not log to wandb and has no wandb flag. Built-in wandb logging is available only in the GRPO trainer (`report_to="wandb"`); see [GRPO_TRAINER.md](docs/GRPO_TRAINER.md).
 
+### GPU baseline
+[This repository](https://github.com/philei-tt/tt-train_nanoGPT-gpu-baseline) can be used to compare speed and accuracy to GPU implementation of nanoGPT and gpt2s
 
 # Profiler
 Use of profiler requires additional setup. Follow instructions [here](./docs/PROFILER.md).
@@ -80,6 +84,7 @@ Use of profiler requires additional setup. Follow instructions [here](./docs/PRO
 # Contributing
 * Create a new branch.
 * Make your changes and commit them.
-* Add new tests and run existing ones
+* Add new tests and run existing ones. Test each behaviour once, in C++ or in Python; see
+  [Where a test goes](docs/TTML_ONBOARDING.md#where-a-test-goes).
 * Open a pull request (PR).
 * Ensure the PR is approved by at least one code owner before merging.

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,70 +6,107 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "cmath_common.h"
 #include "ckernel_sfpu_sigmoid_appx.h"
-
-using namespace sfpi;
+#include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_recip.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// sigmoid is anti-symmetric and offset by 1
-// sigmoid[-x] = 1 - sigmoid[x]
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+// sigmoid(x) = 1 / (1 + exp(-x)) with the exp's constants supplied by the caller. Each is a float (materialised
+// by SFPLOADI where used, exactly as a literal is), an sfpi::vFloat built once before a row loop, or a
+// vConstFloatPrgmN: one_ln2 is read by both exp arms, (c0, c1, c2) by the bf16 exp_21f arm and
+// (neg_ln2_hi, p0, p1) by the fp32 Juffa arm. Hoisting matters because sfpi (through 7.89.0) never lifts a
+// literal out of a loop by itself, so each fp32 literal otherwise costs an SFPLOADI pair per row.
+// _sfpu_sigmoid_prgm_ and _sfpu_sigmoid_ below are thin wrappers over this one body.
+template <
+    bool is_fp32_acc_to_dest_mode,
+    typename K,
+    typename C0,
+    typename C1,
+    typename C2,
+    typename H,
+    typename P0,
+    typename P1>
+sfpi_inline sfpi::vFloat _sfpu_sigmoid_core_(
+    sfpi::vFloat x, K one_ln2, C0 c0, C1 c1, C2 c2, H neg_ln2_hi, P0 p0, P1 p1) {
+    sfpi::vFloat exp_neg_x;
+    // If fp32 then use higher accuracy exp function
+    // Otherwise, use exp_21f (~1 ULP on bfloat16)
+    if constexpr (is_fp32_acc_to_dest_mode) {
+        exp_neg_x = _sfpu_exp_fp32_accurate_<false /*unsafe*/>(-x, one_ln2, neg_ln2_hi, p0, p1);
+    } else {
+        exp_neg_x = _sfpu_exp_21f_bf16_<true /*is_fp32_dest_acc_en*/>(-x, one_ln2, c0, c1, c2);
+    }
+
+    sfpi::vFloat denominator = 1.0f + exp_neg_x;
+
+    sfpi::vFloat result;
+    if constexpr (is_fp32_acc_to_dest_mode) {
+        result = sfpu_reciprocal_iter<2 /*max_iter*/>(denominator);
+    } else {
+        result = sfpu_reciprocal_iter<1 /*max_iter*/>(denominator);
+    }
+
+    return result;
+}
+
+// Row-loop form: 1/ln2 from vConstFloatPrgm1 (programmed by sigmoid_init<false>, which the caller's init
+// must have run), the other exp constants from the caller (see _sfpu_sigmoid_core_).
+template <bool is_fp32_acc_to_dest_mode, typename C0, typename C1, typename C2, typename H, typename P0, typename P1>
+sfpi_inline sfpi::vFloat _sfpu_sigmoid_prgm_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2, H neg_ln2_hi, P0 p0, P1 p1) {
+    return _sfpu_sigmoid_core_<is_fp32_acc_to_dest_mode>(x, sfpi::vConstFloatPrgm1, c0, c1, c2, neg_ln2_hi, p0, p1);
+}
+
+// Self-contained form: every constant is a literal, so it needs only sfpu_reciprocal_init's Prgm0 = 2.0f.
+// Not yet migrated to the row-loop form: calculate_clamped_silu_glu and the experimental clamped_silu /
+// silu_scaled kernels (they need only Prgm0).
+template <bool is_fp32_acc_to_dest_mode = true>
+sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
+    return _sfpu_sigmoid_core_<is_fp32_acc_to_dest_mode>(
+        x, EXP_21F_ONE_LN2, EXP_21F_C0, EXP_21F_C1, EXP_21F_C2, EXP_FP32_NEG_LN2_HI, EXP_FP32_P0, EXP_FP32_P1);
+}
+
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sigmoid() {
-    if constexpr (APPROXIMATION_MODE == false) {
+    if constexpr (!APPROXIMATION_MODE) {
+        // The exp's constants, loaded once and kept in LRegs for the whole loop; only the arm's own set is
+        // hoisted (the other stays a float). Nothing but the row is live, so every constant fits.
+        HoistedIf<!is_fp32_dest_acc_en> c0 = EXP_21F_C0, c1 = EXP_21F_C1, c2 = EXP_21F_C2;
+        HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, p0 = EXP_FP32_P0, p1 = EXP_FP32_P1;
+#pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            vFloat val = dst_reg[0];
-            vFloat result = 0.0f;
+            sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::vFloat result = _sfpu_sigmoid_prgm_<is_fp32_dest_acc_en>(val, c0, c1, c2, neg_ln2_hi, p0, p1);
+            if constexpr (!is_fp32_dest_acc_en) {
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            }
 
-            v_if(val < 0.0f) { val = -val; }
-            v_endif;
-
-            result = _sigmoid_piecewise_linear_positive_(val);
-
-            val = dst_reg[0];
-            v_if(val < 0.0f) { result = 1.0f - result; }
-            v_endif;
-
-            dst_reg[0] = result;
-            dst_reg++;
+            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
         }
     } else {
         calculate_sigmoid_appx<ITERATIONS>();
     }
 }
 
+// The exact path's init contract for calculate_sigmoid, and for calculate_silu (silu_init forwards here):
+//   Prgm0 = 2.0f    (sfpu_reciprocal_init; the Newton step in sfpu_reciprocal_iter and in both arms of calculate_silu)
+//   Prgm1 = 1/ln2   (both exps read it; 0x3FB8AA3B)
+// Both must survive from this init to the calculate_* call. (clamped_silu_glu_init also forwards here, but
+// calculate_clamped_silu_glu uses the literal _sfpu_sigmoid_(x) and reads only Prgm0.)
+// Fused kernels (deepseek_prefill fused_swiglu, the MoE gates, minimal_matmul) run one sigmoid/silu init
+// before a loop that interleaves other SFPU code; they already keep Prgm0 intact for the reciprocal, and
+// nothing they run writes LREG13 = Prgm1.
+// Prgm2 is deliberately not part of the contract: the MoE gate topk code writes LREG14 between init and
+// sigmoid (see _init_exp_hoisted_prgm_consts_). The approx path programs none of these.
 template <bool APPROXIMATION_MODE>
 inline void sigmoid_init() {
-    if constexpr (APPROXIMATION_MODE == false) {
-        // imm0 = 0x3DFF;
-        // imm1 = 0x21D8;
-        // imm2 = 0xFF10;
-        // TTI_SFPLOADI(0, 2, imm0);
-        // TTI_SFPLOADI(1, 2, imm1);
-        // TTI_SFPLOADI(2, 2, imm2);
-        // Using a 6 piece LUT to calculate and model sigmoid  directly
-        // x <= 0.5 --> 0.2452x + (-0.0004997)
-        // x <= 1.0 --> 0.2173x + 0.0152
-        // x <= 1.5 --> 0.1731x + 0.05988
-        // x <= 2.0 --> 0.1262x + 0.1298
-        // x <= 4.0 --> 0.0485x + 0.2998
-        // x >  4.0 --> 0.4998
-
-        // imm0[15:0] = A0=0.2452 = 0x33D9 -- imm0[31:16] = A1=0.2173 = 0x32F4
-        _sfpu_load_imm32_(0, 0x32F433D9);
-        // imm4[15:0] = B0= -0.0004997  = 0x9018 -- imm4[31:16] = B1= 0.0152 = 0x23c8
-        _sfpu_load_imm32_(4, 0x23C89018);
-
-        // imm1[15:0] = A2=0.1731 = 0x318a -- imm1[31:16] = A3=0.1262 = 0x300a
-        _sfpu_load_imm32_(1, 0x300A318A);
-        // imm5[15:0] = B2=0.05988 = 0x2BAA -- imm5[31:16] = B3=0.1298 = 0x3027
-        _sfpu_load_imm32_(5, 0x30272BAA);
-
-        // imm2[15:0] = A4=0.0485 = 0x2A35 -- imm2[31:16] = A5=0.0 = 0x7C00
-        _sfpu_load_imm32_(2, 0x7C002A35);
-        // imm6[15:0] = B4=0.2998 = 0x34CC -- imm6[31:16] = B5=0.4998 = 0x37ff
-        _sfpu_load_imm32_(6, 0x37ff34CC);
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    if constexpr (!APPROXIMATION_MODE) {
+        sfpu_reciprocal_init<false>();
+        _init_exp_hoisted_prgm_consts_();
     } else {
         sigmoid_appx_init();
     }

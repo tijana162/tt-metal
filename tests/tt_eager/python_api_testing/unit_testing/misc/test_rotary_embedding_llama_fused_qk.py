@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -6,26 +6,25 @@ import pytest
 from loguru import logger
 import torch
 import ttnn
-from models.utility_functions import skip_for_grayskull, skip_for_blackhole
-from tests.tt_eager.python_api_testing.unit_testing.misc.test_rotary_embedding_llama import (
+from tests.ttnn.nightly.unit_tests.operations.experimental.test_rotary_embedding_llama import (
     run_test_rotary_embedding_llama,
 )
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
-@skip_for_grayskull("Requires eth connected devices to run")
 @pytest.mark.parametrize(
     "batch, seq_len",
     (
         (32, 1),
         (16, 1),
         (8, 1),
+        (6, 1),
         (1, 1),
     ),
     ids=(
         "decode_32",
         "decode_16",
         "decode_8",
+        "decode_6",
         "decode_1",
     ),
 )
@@ -60,19 +59,10 @@ def test_rotary_embedding_llama_fused_qk(
     # shift input/output tensor by creating very small tensor between loop
     inp = torch.randn(1, 1, 32, 32)
     test_tensor = (
-        ttnn.Tensor(
-            inp.reshape(-1).tolist(),
-            inp.shape,
-            ttnn.bfloat16,
-            ttnn.ROW_MAJOR_LAYOUT,
-        )
-        .to(ttnn.TILE_LAYOUT)
-        .to(device)
+        ttnn.from_torch(inp, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(ttnn.TILE_LAYOUT).to(device)
     )
 
 
-@skip_for_blackhole("Requires eth connected devices to run, only single chip BH available. See #12349")
-@skip_for_grayskull("Requires eth connected devices to run")
 @pytest.mark.parametrize(
     "batch, seq_len",
     (
@@ -119,21 +109,16 @@ def test_rotary_embedding_llama_fused_qk_with_program_cache(
         # shift input/output tensor by creating very small tensor between loop
         inp = torch.randn(1, 1, 32, 32)
         test_tensor = (
-            ttnn.Tensor(
-                inp.reshape(-1).tolist(),
-                inp.shape,
-                ttnn.bfloat16,
-                ttnn.ROW_MAJOR_LAYOUT,
-            )
-            .to(ttnn.TILE_LAYOUT)
-            .to(device)
+            ttnn.from_torch(inp, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(ttnn.TILE_LAYOUT).to(device)
         )
 
         cache_tensors.append(test_tensor)
 
-    num_ops = 5  # untilize cos/sin + embedding + fused_qk_rope + transpose + interleaved_to_sharded
+    num_ops = 4  # cos/sin + embedding + fused_qk_rope + transpose + interleaved_to_sharded
 
     if (batch * 2) % ttnn.TILE_SIZE != 0:
         num_ops += 1  # slice
 
-    assert device.num_program_cache_entries() == num_ops
+    assert (
+        device.cache_entries_counter.total == num_ops
+    ), f"Expected {num_ops} program cache entries, but found {device.cache_entries_counter.total}"

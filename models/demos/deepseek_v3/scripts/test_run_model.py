@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC.
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -7,8 +7,8 @@ import torch
 
 from models.demos.deepseek_v3.utils.hf_model_utils import (
     add_dynamic_weight_loading_hooks,
+    index_model_weights,
     load_model_uninitialized,
-    load_model_weights,
     load_tokenizer,
 )
 
@@ -32,14 +32,14 @@ def main():
 
     with torch.no_grad():
         # Load the model with uninitialized weights
-        print("Loading uninitialized model")
-        model = load_model_uninitialized(args.local_model_path)
+        print("Loading uninitialized model from repo version")
+        model = load_model_uninitialized()
         model.eval()
         print("Model loaded successfully")
 
         # Load the model weights
-        print("Loading model weights")
-        weights_dict = load_model_weights(args.local_model_path)
+        print("Indexing model weights lazily")
+        weights_dict = index_model_weights(args.local_model_path)
         add_dynamic_weight_loading_hooks(model, weights_dict)
         print("Model weights loaded successfully")
 

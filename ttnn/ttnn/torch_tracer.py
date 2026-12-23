@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -19,6 +19,10 @@ import torch
 
 
 GRAPH_STACK = None
+
+TAG_TRACEDTENSOR = "TRACEDTENSOR"
+
+TracedTensor = Any
 
 
 def enable_tracing():
@@ -49,10 +53,23 @@ def is_tracing_enabled():
     return GRAPH_STACK is not None
 
 
+@contextmanager
+def pushed_graph():
+    """Run the block with a fresh graph on GRAPH_STACK, popped again even if the block raises."""
+    graph_stack = GRAPH_STACK
+    graph_stack.append(nx.MultiDiGraph())
+    try:
+        yield
+    finally:
+        # Pop from the list we pushed onto rather than the module global: disable_tracing() rebinds that to None,
+        # and the block may have called it before raising.
+        graph_stack.pop()
+
+
 TORCH_NN_MODULE_CALL = torch.nn.Module.__call__
 
 
-# The following functions are overriden to capture input tensors
+# The following functions are overridden to capture input tensors
 TORCH_CREATION_OPERATION_NAMES = [
     "as_tensor",
     "from_numpy",
@@ -315,7 +332,7 @@ def create_input_tensor(
 
 def preprocess_args_and_kwargs(*function_args, **function_kwargs) -> Any:
     def preprocess_arg(arg: Any) -> Any:
-        if isinstance(arg, TracedTensor):
+        if hasattr(arg, TAG_TRACEDTENSOR):
             return arg
         elif isinstance(arg, torch.Tensor):
             return create_input_tensor(arg)
@@ -333,7 +350,7 @@ def preprocess_args_and_kwargs(*function_args, **function_kwargs) -> Any:
 
 def get_input_tensors(object):
     input_tensors = []
-    if isinstance(object, TracedTensor):
+    if hasattr(object, TAG_TRACEDTENSOR):
         input_tensors.append(object)
     elif isinstance(object, (list, tuple)):
         for element in object:
@@ -380,7 +397,7 @@ def get_arg_name_value_pairs(function, *, function_args, function_kwargs):
 
     def process_arg_value(arg_value):
         nonlocal input_tensor_index
-        if isinstance(arg_value, TracedTensor):
+        if hasattr(arg_value, TAG_TRACEDTENSOR):
             output = InputTensorIndex(index=input_tensor_index)
             input_tensor_index += 1
             return output
@@ -432,7 +449,7 @@ def preprocess_return_value(return_value):
         ),
     ):
         pass
-    elif isinstance(return_value, TracedTensor):
+    elif hasattr(return_value, TAG_TRACEDTENSOR):
         output_tensors.append(return_value)
     elif isinstance(return_value, torch.Tensor):
         output_tensors.append(create_input_tensor(return_value))
@@ -457,7 +474,7 @@ def preprocess_return_value(return_value):
 
 
 def postprocess_return_value(return_value, output_tensors):
-    if isinstance(return_value, TracedTensor):
+    if hasattr(return_value, TAG_TRACEDTENSOR):
         output_tensor, *_ = output_tensors
         output_tensors.pop(0)
         return output_tensor
@@ -483,11 +500,15 @@ def postprocess_return_value(return_value, output_tensors):
         return return_value
 
 
-class TracedTensor:
-    ...
+# class TracedTensor:
+#    ...
 
 
-class TracedTorchTensor(torch.Tensor, TracedTensor):
+class TracedTorchTensor(torch.Tensor):
+    # Nanobind uses the concrete type's module to select PyTorch ndarray conversions.
+    __module__ = torch.Tensor.__module__
+    TRACEDTENSOR = None  # tag as an alternative to multiple inheritance
+
     @staticmethod
     def __new__(
         cls: Any,
@@ -498,6 +519,12 @@ class TracedTorchTensor(torch.Tensor, TracedTensor):
         *function_args: Any,
         **function_kwargs: Any,
     ) -> Any:
+        # For a leaf tensor with requires_grad=True, the default subclass constructor
+        # (torch.Tensor.__new__(cls, tensor)) returns an alias view with grad_fn=AliasBackward0,
+        # which is non-leaf and gets rejected by nn.Module.register_parameter. _make_subclass
+        # preserves leaf-ness so that nn.Parameter(torch.empty(...)) keeps working under tracing.
+        if isinstance(tensor, torch.Tensor) and tensor.is_leaf and not function_args and not function_kwargs:
+            return torch.Tensor._make_subclass(cls, tensor, tensor.requires_grad)
         return super().__new__(cls, tensor, *function_args, **function_kwargs)  # type: ignore[call-arg]
 
     def __init__(
@@ -618,7 +645,7 @@ def create_module_input(name, tensor: torch.Tensor) -> TracedTensor:
 
 def convert_to_module_args_and_kwargs(module, *function_args, **function_kwargs) -> Any:
     def preprocess_arg(name: str, arg: Any) -> Any:
-        if isinstance(arg, TracedTensor):
+        if hasattr(arg, TAG_TRACEDTENSOR):
             output = create_module_input(name, arg)
             return output
         elif isinstance(arg, torch.nn.Parameter):
@@ -676,25 +703,24 @@ def traced_module_forward(*function_args: Any, **function_kwargs: Any) -> Any:
 
     function_args, function_kwargs = preprocess_args_and_kwargs(*function_args, **function_kwargs)
 
-    GRAPH_STACK.append(nx.MultiDiGraph())
-    module_args, module_kwargs = convert_to_module_args_and_kwargs(module, *function_args, **function_kwargs)
+    with pushed_graph():
+        module_args, module_kwargs = convert_to_module_args_and_kwargs(module, *function_args, **function_kwargs)
 
-    start_time = time.time()
-    module_return_value = TORCH_NN_MODULE_CALL(*module_args, **module_kwargs)
-    end_time = time.time()
-    duration = end_time - start_time
+        start_time = time.time()
+        module_return_value = TORCH_NN_MODULE_CALL(*module_args, **module_kwargs)
+        end_time = time.time()
+        duration = end_time - start_time
 
-    module_input_tensors = get_input_tensors(module_args) + get_input_tensors(module_kwargs)
-    module_output_tensors = preprocess_return_value(module_return_value)
+        module_input_tensors = get_input_tensors(module_args) + get_input_tensors(module_kwargs)
+        module_output_tensors = preprocess_return_value(module_return_value)
 
-    shapes = tuple(tuple(tensor.shape) for tensor in module_output_tensors)
-    dtypes = tuple(tensor.dtype for tensor in module_output_tensors)
+        shapes = tuple(tuple(tensor.shape) for tensor in module_output_tensors)
+        dtypes = tuple(tensor.dtype for tensor in module_output_tensors)
 
-    arg_name_value_pairs = get_arg_name_value_pairs(
-        module.forward, function_args=function_args, function_kwargs=function_kwargs
-    )[1:]
-    operation = create_module(module, module_input_tensors, module_output_tensors, arg_name_value_pairs)
-    GRAPH_STACK.pop()
+        arg_name_value_pairs = get_arg_name_value_pairs(
+            module.forward, function_args=function_args, function_kwargs=function_kwargs
+        )[1:]
+        operation = create_module(module, module_input_tensors, module_output_tensors, arg_name_value_pairs)
 
     unique_id = get_unique_id()
     node_name = f"{module.__ttnn_tracer_name__}_{unique_id}"
@@ -1075,7 +1101,7 @@ def flatten_graph(graph) -> nx.MultiDiGraph:
 
 def process_output(output):
     output_tensors = []
-    if isinstance(output, TracedTensor):
+    if hasattr(output, TAG_TRACEDTENSOR):
         output_tensors.append(output)
     elif isinstance(output, (tuple, list)):
         for value in output:

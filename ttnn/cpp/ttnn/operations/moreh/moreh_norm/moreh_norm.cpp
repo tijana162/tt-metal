@@ -1,50 +1,42 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moreh_norm.hpp"
 
 #include "device/moreh_norm_device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 #include "ttnn/operations/moreh/moreh_abs_pow/moreh_abs_pow.hpp"
-#include "ttnn/operations/moreh/moreh_sum/moreh_sum.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 
-namespace ttnn::operations::moreh::moreh_norm {
-Tensor MorehNorm::invoke(
-    const Tensor& input,
+namespace ttnn {
+
+Tensor moreh_norm(
+    const Tensor& input_arg,
     float p,
-    std::optional<std::variant<int64_t, ttnn::SmallVector<int64_t>>> dim,
+    const std::optional<std::variant<int64_t, ttsl::SmallVector<int64_t>>>& dim,
     bool keepdim,
     const std::optional<Tensor>& output,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    if (!dim.has_value()) {
-        ttnn::SmallVector<int64_t> dims(input.padded_shape().rank());
-        std::iota(dims.begin(), dims.end(), 0);
-        dim = std::make_optional(dims);
-    }
+    // get_dim() normalizes dim into a concrete list of dims, handling every form uniformly:
+    // nullopt (Python dim=None) and an empty list both expand to the full dim range, a single
+    // int becomes {d}, and a list is taken as-is. Single-dim cases are then handled by the
+    // dims.size() == 1 branch below, so dim is never accessed via dim.value() directly.
+    // The norm kernels (moreh_abs_pow, prim::moreh_norm) compute in BFLOAT16. An INT32 input is converted
+    // by value first, so the norm runs on its values (the result is BFLOAT16, like every moreh_norm output).
+    const Tensor input =
+        input_arg.dtype() == DataType::INT32 ? ttnn::typecast(input_arg, DataType::BFLOAT16) : input_arg;
+    auto dims = operations::get_dim(dim, input.logical_shape().rank());
     auto INF = std::numeric_limits<float>::infinity();
-    if (auto single_dim = std::get_if<int64_t>(&dim.value())) {
-        if (p == 0.0 || p == INF || p == -INF) {
-            return ttnn::prim::moreh_norm(input, p, *single_dim, keepdim, output, memory_config, compute_kernel_config);
-        }
-        auto tmp_output = ttnn::moreh_abs_pow(input, p, std::nullopt, memory_config, compute_kernel_config);
-        tmp_output =
-            ttnn::moreh_sum(tmp_output, *single_dim, keepdim, std::nullopt, memory_config, compute_kernel_config);
-        return ttnn::moreh_abs_pow(tmp_output, 1.0f / p, output, memory_config, compute_kernel_config);
-    }
 
-    auto dims = std::get<ttnn::SmallVector<int64_t>>(dim.value());
-    if (dims.empty()) {
-        ttnn::SmallVector<int64_t> all_dims(input.padded_shape().rank());
-        std::iota(all_dims.begin(), all_dims.end(), 0);
-        dims = all_dims;
-    }
     if (dims.size() == 1) {
         if (p == 0.0 || p == INF || p == -INF) {
             return ttnn::prim::moreh_norm(input, p, dims[0], keepdim, output, memory_config, compute_kernel_config);
         }
         auto tmp_output = ttnn::moreh_abs_pow(input, p, std::nullopt, memory_config, compute_kernel_config);
-        tmp_output = ttnn::moreh_sum(tmp_output, dims[0], keepdim, std::nullopt, memory_config, compute_kernel_config);
+        tmp_output = operations::sum_with_moreh_shape(
+            tmp_output, {dims[0]}, keepdim, std::nullopt, memory_config, compute_kernel_config);
         return ttnn::moreh_abs_pow(tmp_output, 1.0f / p, output, memory_config, compute_kernel_config);
     }
     std::sort(dims.begin(), dims.end(), std::greater<int64_t>());
@@ -53,8 +45,10 @@ Tensor MorehNorm::invoke(
         auto tmp_output =
             ttnn::prim::moreh_norm(input, p, dims.front(), keepdim, std::nullopt, memory_config, compute_kernel_config);
         dims.erase(dims.begin());
-        return ttnn::moreh_sum(tmp_output, dims, keepdim, output, memory_config, compute_kernel_config);
-    } else if (p == INF || p == -INF) {
+        return operations::sum_with_moreh_shape(
+            tmp_output, dims, keepdim, output, memory_config, compute_kernel_config);
+    }
+    if (p == INF || p == -INF) {
         auto tmp_output =
             ttnn::prim::moreh_norm(input, p, dims.front(), keepdim, std::nullopt, memory_config, compute_kernel_config);
         using idx_t = decltype(dims.size());
@@ -64,10 +58,11 @@ Tensor MorehNorm::invoke(
         }
         return ttnn::prim::moreh_norm(
             tmp_output, p, dims.back(), keepdim, output, memory_config, compute_kernel_config);
-    } else {
-        auto tmp_output = ttnn::moreh_abs_pow(input, p, std::nullopt, memory_config, compute_kernel_config);
-        tmp_output = ttnn::moreh_sum(tmp_output, dims, keepdim, std::nullopt, memory_config, compute_kernel_config);
-        return ttnn::moreh_abs_pow(tmp_output, 1.0f / p, output, memory_config, compute_kernel_config);
     }
+    auto tmp_output = ttnn::moreh_abs_pow(input, p, std::nullopt, memory_config, compute_kernel_config);
+    tmp_output =
+        operations::sum_with_moreh_shape(tmp_output, dims, keepdim, std::nullopt, memory_config, compute_kernel_config);
+    return ttnn::moreh_abs_pow(tmp_output, 1.0f / p, output, memory_config, compute_kernel_config);
 }
-}  // namespace ttnn::operations::moreh::moreh_norm
+
+}  // namespace ttnn

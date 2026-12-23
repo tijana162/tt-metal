@@ -1,20 +1,22 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
-#include <errno.h>
+#include <cerrno>
 #include <fmt/base.h>
-#include <stdlib.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/bfloat8.hpp>
-#include <tt-metalium/global_circular_buffer.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/tt_metal_profiler.hpp>
-#include <tt-metalium/util.hpp>
+#include <cstdlib>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,31 +36,32 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/data_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "test_common.hpp"
-#include <tt-metalium/tilize_utils.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
-#include "umd/device/types/arch.h"
-#include "umd/device/types/xy_pair.h"
+#include <tt-umd/types/arch.hpp>
+#include <tt-umd/types/xy_pair.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include "tt_metal/test_utils/bfloat_utils.hpp"
 
 using std::vector;
 using namespace tt;
-using std::chrono::duration_cast;
 using std::chrono::microseconds;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -82,7 +85,7 @@ using std::chrono::microseconds;
 ////////////////////////////////////////////////////////////////////////////////
 
 template <typename T>
-std::vector<T> slice_vec(std::vector<T> const& v, int m, int n) {
+std::vector<T> slice_vec(const std::vector<T>& v, int m, int n) {
     auto first = v.cbegin() + m;
     auto last = v.cbegin() + n + 1;
 
@@ -109,24 +112,22 @@ std::tuple<uint32_t, uint32_t> get_out_subblock_params(
     }};
 
     uint32_t index = 0;
-    for (auto& subblock_hw : SUBBLOCK_HW_CHOICES) {
+    for (const auto& subblock_hw : SUBBLOCK_HW_CHOICES) {
         auto subblock_h = std::get<0>(subblock_hw);
         auto subblock_w = std::get<1>(subblock_hw);
         if (per_core_Mt % subblock_h == 0 and per_core_Nt % subblock_w == 0) {
             if (index >= choice) {
                 return {subblock_h, subblock_w};
-            } else {
-                index++;
             }
+            index++;
         }
     }
 
     return {1, 1};
 }
 
-std::tuple<std::vector<tt_metal::Program>, ::tt_metal::experimental::GlobalCircularBuffer>
-create_programs(
-    tt_metal::IDevice* device,
+std::tuple<std::vector<tt_metal::Program>, ::tt_metal::experimental::GlobalCircularBuffer> create_programs(
+    tt_metal::distributed::MeshDevice* device,
     const CoreRangeSet& dram_reader_core,
     const CoreRangeSet& l1_receiver_cores,
     const std::vector<std::pair<CoreCoord, CoreRangeSet>>& sender_receiver_core_mapping,
@@ -140,17 +141,17 @@ create_programs(
     uint32_t num_receivers,
     uint32_t num_layers,
     uint32_t cb_padding,
-    const std::shared_ptr<tt::tt_metal::Buffer>& in0_buffer,
-    const std::shared_ptr<tt::tt_metal::Buffer>& in1_buffer,
-    const std::shared_ptr<tt::tt_metal::Buffer>& output_buffer,
+    const tt_metal::MeshTensor& in0_buffer,
+    const tt_metal::MeshTensor& in1_buffer,
+    const tt_metal::MeshTensor& output_buffer,
     bool use_sub_devices) {
     log_info(tt::LogTest, "created program");
 
     std::vector<tt_metal::Program> programs;
-    programs.push_back(tt_metal::Program());
+    programs.push_back(tt_metal::CreateProgram(*device));
 
     if (use_sub_devices) {
-        programs.push_back(tt_metal::Program());
+        programs.push_back(tt_metal::CreateProgram(*device));
     }
     auto& sender_program = programs[0];
     auto& receiver_program = use_sub_devices ? programs[1] : programs[0];
@@ -186,29 +187,27 @@ create_programs(
     tt_metal::CircularBufferConfig in1_reader_cb_config =
         tt_metal::CircularBufferConfig(in1_reader_cb_size, {{in1_reader_cb_index, tile_format}})
             .set_page_size(in1_reader_cb_index, single_tile_size);
-    auto in1_reader_cb = tt_metal::CreateCircularBuffer(sender_program, dram_reader_core, in1_reader_cb_config);
+    tt_metal::CreateCircularBuffer(sender_program, dram_reader_core, in1_reader_cb_config);
 
     uint32_t in1_receiver_cb_size = in1_block_h * in1_block_w * single_tile_size * cb_num_blocks / num_receivers;
     uint32_t padded_global_cb_size = in1_receiver_cb_size + cb_padding;
 
-    auto global_cb = tt_metal::experimental::CreateGlobalCircularBuffer(
-        device, sender_receiver_core_mapping, padded_global_cb_size, tt_metal::BufferType::L1);
+    auto global_cb = tt_metal::experimental::GlobalCircularBuffer(
+        *device, sender_receiver_core_mapping, padded_global_cb_size, tt_metal::BufferType::L1);
 
     uint32_t in1_writer_cb_index = 31;
     tt_metal::CircularBufferConfig in1_writer_cb_config = tt_metal::CircularBufferConfig(in1_receiver_cb_size);
     in1_writer_cb_config.remote_index(in1_writer_cb_index).set_page_size(single_tile_size).set_data_format(tile_format);
-    auto writer_cb = tt_metal::experimental::CreateCircularBuffer(
-        sender_program, dram_reader_core, in1_writer_cb_config, global_cb);
+    tt_metal::experimental::CreateCircularBuffer(sender_program, dram_reader_core, in1_writer_cb_config, global_cb);
 
     // in0 reader CB
     uint32_t in0_reader_cb_index = 0;
     uint32_t in0_reader_cb_size = in0_block_h * in0_block_w * single_tile_size * num_blocks;
-    uint32_t in0_reader_cb_addr = in0_buffer->address();
     tt_metal::CircularBufferConfig in0_reader_cb_config =
         tt_metal::CircularBufferConfig(in0_reader_cb_size, {{in0_reader_cb_index, tile_format}})
             .set_page_size(in0_reader_cb_index, single_tile_size)
-            .set_globally_allocated_address(*in0_buffer);
-    auto in0_reader_cb = tt_metal::CreateCircularBuffer(receiver_program, l1_receiver_cores, in0_reader_cb_config);
+            .set_globally_allocated_address(in0_buffer);
+    tt_metal::CreateCircularBuffer(receiver_program, l1_receiver_cores, in0_reader_cb_config);
 
     // in1 receiver CB
     uint32_t in1_receiver_cb_index = 31;
@@ -218,18 +217,17 @@ create_programs(
         .set_page_size(single_tile_size)
         .set_data_format(tile_format);
     in1_receiver_cb_config.index(in1_pusher_cb_index).set_page_size(single_tile_size).set_data_format(tile_format);
-    auto in1_receiver_cb = tt_metal::experimental::CreateCircularBuffer(
+    tt_metal::experimental::CreateCircularBuffer(
         receiver_program, l1_receiver_cores, in1_receiver_cb_config, global_cb);
 
     // output CB
     uint32_t output_cb_index = 16;
     uint32_t output_cb_size = in0_block_h * in1_block_w * single_tile_size / num_receivers;
-    uint32_t output_cb_addr = output_buffer->address();
     tt_metal::CircularBufferConfig output_cb_config =
         tt_metal::CircularBufferConfig(output_cb_size, {{output_cb_index, tile_format}})
             .set_page_size(output_cb_index, single_tile_size)
-            .set_globally_allocated_address(*output_buffer);
-    auto output_cb = tt_metal::CreateCircularBuffer(receiver_program, l1_receiver_cores, output_cb_config);
+            .set_globally_allocated_address(output_buffer);
+    tt_metal::CreateCircularBuffer(receiver_program, l1_receiver_cores, output_cb_config);
 
     // sync CB
     uint32_t sync_cb_index = 2;
@@ -237,14 +235,14 @@ create_programs(
     tt_metal::CircularBufferConfig sync_cb_config =
         tt_metal::CircularBufferConfig(sync_cb_size, {{sync_cb_index, tile_format}})
             .set_page_size(sync_cb_index, sync_cb_size);
-    auto sync_cb = tt_metal::CreateCircularBuffer(receiver_program, l1_receiver_cores, sync_cb_config);
+    tt_metal::CreateCircularBuffer(receiver_program, l1_receiver_cores, sync_cb_config);
 
     log_info(tt::LogTest, "in1_reader_cb_size: {}", in1_reader_cb_size);
     log_info(tt::LogTest, "in1_receiver_cb_size: {}", in1_receiver_cb_size);
 
     // in1 reader
     std::vector<uint32_t> in1_reader_compile_time_args = {
-        (std::uint32_t)in1_buffer->address(),
+        (std::uint32_t)in1_buffer.address(),
         (std::uint32_t)start_tile_id,
         (std::uint32_t)tt_metal::NOC::RISCV_0_default,
         (std::uint32_t)num_layers};
@@ -316,13 +314,13 @@ create_programs(
         out_block_num_tiles,                  // out_block_num_tiles
         num_layers};
 
-    auto compute_kernel = tt_metal::CreateKernel(
+    tt_metal::CreateKernel(
         receiver_program,
         "tests/tt_metal/tt_metal/perf_microbenchmark/11_remote_cb_sync_matmul_single_core/kernels/"
         "bmm_large_block_zm_fused_bias_activation_copy.cpp",
         l1_receiver_cores,
         tt_metal::ComputeConfig{
-            .math_fidelity = tile_format == tt::DataFormat::Float16_b ? MathFidelity::HiFi2 : MathFidelity::LoFi,
+            .math_fidelity = tile_format == tt::DataFormat::Float16_b ? tt::tt_metal::MathFidelity::HiFi2 : tt::tt_metal::MathFidelity::LoFi,
             .fp32_dest_acc_en = true,
             .math_approx_mode = true,
             .compile_args = compute_kernel_compile_time_args});
@@ -382,7 +380,7 @@ create_programs(
     }
     tt_metal::SetRuntimeArgs(sender_program, in1_writer_kernel, dram_reader_core_coord, writer_rt_args);
 
-    // in1 reciever rt
+    // in1 receiver rt
     for (uint32_t i = 0; i < num_receivers; ++i) {
         std::vector<uint32_t> receiver_rt_args = {
             (std::uint32_t)vc & 0x3,
@@ -425,7 +423,7 @@ create_programs(
     return {std::move(programs), std::move(global_cb)};
 }
 
-float to_float(bfloat16 bfloat16_num) { return bfloat16_num.to_float(); }
+float to_float(bfloat16 bfloat16_num) { return static_cast<float>(bfloat16_num); }
 
 float pcc(const std::vector<float>& x, const std::vector<float>& y) {
     if (x.size() != y.size()) {
@@ -458,24 +456,34 @@ float pcc(const std::vector<float>& x, const std::vector<float>& y) {
     return numerator / denominator;
 }
 
+// Reads the tensor back and returns the contents of its shard on device (0, 0).
+template <typename T>
+std::vector<T> read_shard_as(tt_metal::distributed::MeshDevice& device, const tt_metal::MeshTensor& tensor) {
+    const auto host_tensor = device.mesh_command_queue(0).enqueue_read_tensor(tensor);
+    const auto shard = host_tensor.buffer().get_shard(tt_metal::distributed::MeshCoordinate(0, 0));
+    TT_FATAL(shard.has_value(), "Tensor has no shard on device (0, 0)");
+    const auto values = shard->view_as<T>();
+    return std::vector<T>(values.begin(), values.end());
+}
+
 bool validation_bfp8_b(
     const tt::deprecated::Tensor<float>& in0_tensor,
     const tt::deprecated::Tensor<float>& in1_tensor,
-    const tt::DataFormat& data_format,
-    uint32_t num_blocks,
-    uint32_t cb_num_blocks,
+    const tt::DataFormat& /*data_format*/,
+    uint32_t /*num_blocks*/,
+    uint32_t /*cb_num_blocks*/,
     uint32_t mt,
     uint32_t kt,
     uint32_t nt,
-    const std::shared_ptr<tt::tt_metal::Buffer>& out_buffer,
-    uint32_t num_receivers) {
+    const tt_metal::MeshTensor& out_buffer,
+    uint32_t num_receivers,
+    tt_metal::distributed::MeshDevice* device) {
     bool pass = true;
     std::vector<float> golden_vec(mt * nt * 32 * 32, 0);  // Initialize with zeros
     std::vector<float> result_vec(mt * nt * 32 * 32, 0);
 
     std::vector<float> result_untilized;
-    std::vector<uint32_t> result;
-    tt::tt_metal::detail::ReadFromBuffer(out_buffer, result);
+    const auto result = read_shard_as<uint32_t>(*device, out_buffer);
     auto result_bfp8 = unpack_bfp8_tiles_into_float_vec(result, true, false);
     result_untilized = untilize_swizzled(result_bfp8, mt * 32, nt * 32);
 
@@ -488,10 +496,10 @@ bool validation_bfp8_b(
             for (size_t j = 0; j < per_core_n; ++j) {
                 float sum = 0;
                 for (size_t k = 0; k < kt * 32; ++k) {
-                    sum += to_float(in0_values[n * kt * 32 + i * num_receivers * kt * 32 + k]) *
-                           to_float(in1_values[n * per_core_n + k * nt * 32 + j]);
+                    sum += to_float(in0_values[(n * kt * 32) + (i * num_receivers * kt * 32) + k]) *
+                           to_float(in1_values[(n * per_core_n) + (k * nt * 32) + j]);
                 }
-                golden_vec[i * nt * 32 + n * per_core_n + j] = sum;
+                golden_vec[(i * nt * 32) + (n * per_core_n) + j] = sum;
             }
         }
     }
@@ -511,22 +519,21 @@ bool validation_bfp8_b(
 bool validation_fp16(
     const tt::deprecated::Tensor<bfloat16>& in0_tensor,
     const tt::deprecated::Tensor<bfloat16>& in1_tensor,
-    const tt::DataFormat& data_format,
-    uint32_t num_blocks,
-    uint32_t cb_num_blocks,
+    const tt::DataFormat& /*data_format*/,
+    uint32_t /*num_blocks*/,
+    uint32_t /*cb_num_blocks*/,
     uint32_t mt,
     uint32_t kt,
     uint32_t nt,
-    const std::shared_ptr<tt::tt_metal::Buffer>& out_buffer,
-    uint32_t num_receivers) {
+    const tt_metal::MeshTensor& out_buffer,
+    uint32_t num_receivers,
+    tt_metal::distributed::MeshDevice* device) {
     bool pass = true;
     std::vector<float> golden_vec(mt * nt * 32 * 32, 0);  // Initialize with zeros
     std::vector<float> result_vec(mt * nt * 32 * 32, 0);
 
-    std::vector<uint32_t> result;
-    tt::tt_metal::detail::ReadFromBuffer(out_buffer, result);
-    auto result_bfp16 = unpack_uint32_vec_into_bfloat16_vec(result);
-    auto result_flat_layout = convert_layout_tile_nfaces_to_tile_swizzled(tt::stl::make_const_span(result_bfp16));
+    const auto result_bfp16 = read_shard_as<bfloat16>(*device, out_buffer);
+    auto result_flat_layout = convert_layout_tile_nfaces_to_tile_swizzled(ttsl::make_const_span(result_bfp16));
     auto result_untilized = untilize_swizzled(result_flat_layout, mt * 32, nt * 32);
 
     const auto& in0_values = in0_tensor.get_values();
@@ -538,10 +545,10 @@ bool validation_fp16(
             for (size_t j = 0; j < per_core_n; ++j) {
                 float sum = 0;
                 for (size_t k = 0; k < kt * 32; ++k) {
-                    sum += to_float(in0_values[n * kt * 32 + i * num_receivers * kt * 32 + k]) *
-                           to_float(in1_values[n * per_core_n + k * nt * 32 + j]);
+                    sum += to_float(in0_values[(n * kt * 32) + (i * num_receivers * kt * 32) + k]) *
+                           to_float(in1_values[(n * per_core_n) + (k * nt * 32) + j]);
                 }
-                golden_vec[i * nt * 32 + n * per_core_n + j] = sum;
+                golden_vec[(i * nt * 32) + (n * per_core_n) + j] = sum;
             }
         }
     }
@@ -558,58 +565,40 @@ bool validation_fp16(
     return pass;
 }
 
-std::shared_ptr<tt::tt_metal::Buffer> create_and_transfer_data_sharded_cb(
-    tt_metal::IDevice* device,
+// Allocates a width-sharded tile tensor of ht x wt tiles on `cores` and writes the packed tiles into it.
+tt_metal::MeshTensor create_and_transfer_data_sharded_cb(
+    tt_metal::distributed::MeshDevice& device,
     const vector<uint32_t>& input_vec,
     uint32_t ht,
     uint32_t wt,
     BufferType buffer_type,
     tt::DataFormat data_format,
-    CoreRangeSet cores,
-    uint32_t num_receivers,
-    std::optional<DeviceAddr> address = std::nullopt) {
-    uint32_t size_bytes;
-    uint32_t page_size_bytes;
-    if (data_format == tt::DataFormat::Bfp8_b) {
-        size_bytes = ht * wt * 1088;
-        page_size_bytes = 1088;
-    } else {
-        size_bytes = ht * tt::constants::TILE_HEIGHT * wt * tt::constants::TILE_WIDTH * 2;
-        page_size_bytes = tt::constants::TILE_HW * 2;
-    }
-
-    ShardSpecBuffer shard_spec = ShardSpecBuffer(
-        cores,
-        {ht * tt::constants::TILE_HEIGHT, wt * tt::constants::TILE_WIDTH / num_receivers},
-        ShardOrientation::ROW_MAJOR,
-        {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-        {ht, wt});
-
+    const CoreRangeSet& cores,
+    uint32_t num_receivers) {
+    const auto dtype =
+        data_format == tt::DataFormat::Bfp8_b ? tt_metal::DataType::BFLOAT8_B : tt_metal::DataType::BFLOAT16;
+    const tt_metal::MemoryConfig memory_config(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        buffer_type,
+        tt_metal::ShardSpec(
+            cores,
+            {ht * tt::constants::TILE_HEIGHT, wt * tt::constants::TILE_WIDTH / num_receivers},
+            ShardOrientation::ROW_MAJOR));
+    const tt_metal::TensorSpec spec(
+        tt_metal::Shape({ht * tt::constants::TILE_HEIGHT, wt * tt::constants::TILE_WIDTH}),
+        tt_metal::TensorLayout(dtype, tt_metal::PageConfig(tt_metal::Layout::TILE), memory_config));
     log_info(tt::LogTest, "cores: {}", cores);
-    log_info(tt::LogTest, "size_bytes: {}", size_bytes);
-    log_info(tt::LogTest, "page_size_bytes: {}", page_size_bytes);
+    log_info(tt::LogTest, "size_bytes: {}", spec.compute_packed_buffer_size_bytes());
+    log_info(tt::LogTest, "page_size_bytes: {}", spec.compute_page_size_bytes());
     log_info(tt::LogTest, "num_receivers: {}", num_receivers);
 
-    auto config = tt::tt_metal::ShardedBufferConfig{
-        .device = device,
-        .size = size_bytes,
-        .page_size = page_size_bytes,
-        .buffer_type = buffer_type,
-        .buffer_layout = TensorMemoryLayout::WIDTH_SHARDED,
-        .shard_parameters = shard_spec};
-
-    std::shared_ptr<Buffer> input_buffer;
-    if (address.has_value()) {
-        input_buffer = CreateBuffer(config, address.value());
-    } else {
-        input_buffer = CreateBuffer(config);
-    }
-    tt::tt_metal::detail::WriteToBuffer(input_buffer, input_vec);
-    tt::tt_metal::MetalContext::instance().get_cluster().l1_barrier(device->id());
+    auto tensor = tt_metal::MeshTensor::allocate_on_device(device, spec);
+    const auto host_tensor = tt_metal::HostTensor::from_buffer(tt_metal::HostBuffer(input_vec), spec);
+    device.mesh_command_queue(0).enqueue_write_tensor(host_tensor, tensor);
+    tt_metal::distributed::Finish(device.mesh_command_queue(0));
 
     log_info(tt::LogTest, "created sharded tensor");
-
-    return input_buffer;
+    return tensor;
 }
 
 int main(int argc, char** argv) {
@@ -661,7 +650,7 @@ int main(int argc, char** argv) {
             test_args::validate_remaining_args(input_args);
         } catch (const std::exception& e) {
             log_error(tt::LogTest, "Command line arguments found exception", e.what());
-            TT_ASSERT(false);
+            TT_FATAL(false, "Command line arguments found exception");
         }
 
         log_info(tt::LogTest, "num_layers: {} ", num_layers);
@@ -670,13 +659,7 @@ int main(int argc, char** argv) {
         TT_FATAL(cb_num_blocks >= num_blocks, "Global CB must contain more (or equal) blocks than a single layer");
 
         if (use_device_profiler) {
-#if !defined(TRACY_ENABLE)
-            log_error(
-                LogTest,
-                "Metal library and test code should be build with "
-                "profiler option using ./scripts/build_scripts/build_with_profiler_opt.sh");
-#endif
-            auto device_profiler = getenv("TT_METAL_DEVICE_PROFILER");
+            bool device_profiler = tt::tt_metal::MetalContext::instance().rtoptions().get_profiler_enabled();
             TT_FATAL(
                 device_profiler,
                 "Before running the program, do one of the following in a shell: "
@@ -702,34 +685,23 @@ int main(int argc, char** argv) {
         uint32_t mt = m / 32;
         uint32_t kt = k / 32;
         uint32_t nt = n / 32;
-        uint32_t block_ht = kt / num_blocks;
-        uint32_t block_wt = nt;
-        uint32_t num_datums_per_tile = 32 * 32;
 
-        uint32_t single_tile_size = tt_metal::detail::TileSize(tile_format);
-
-        uint32_t extra_cb_size = (cb_num_blocks - num_blocks) * (block_ht * block_wt) * single_tile_size;
-        uint32_t extra_kt = (cb_num_blocks - num_blocks) * block_ht;
+        uint32_t single_tile_size = tt::tile_size(tile_format);
 
         TT_FATAL(in1_size % single_tile_size == 0, "input size is not aligned to tile size");
         ////////////////////////////////////////////////////////////////////////////
         //                      Device Setup
         ////////////////////////////////////////////////////////////////////////////
         int device_id = 0;
-        tt_metal::IDevice* device = tt_metal::CreateDevice(device_id);
+        auto device = tt_metal::distributed::MeshDevice::create_unit_mesh(device_id);
 
-        CoreCoord dram_bank_coord = CoreCoord{0, 0};
+        [[maybe_unused]] CoreCoord dram_bank_coord = CoreCoord{0, 0};
         CoreCoord dram_reader_core_coord = CoreCoord{0, 0};
-        CoreRange dram_reader_core_coord_range = CoreRange(dram_reader_core_coord);
         CoreRangeSet dram_reader_core{std::set<CoreRange>{CoreRange{dram_reader_core_coord}}};
-        CoreRange l1_receiver_core_coord_range = CoreRange(CoreCoord{0, 0});
-        if (device->arch() == tt::ARCH::GRAYSKULL) {
-            l1_receiver_core_coord_range = CoreRange{CoreCoord{0, 1}, CoreCoord{0, num_receivers}};
-        } else {
-            l1_receiver_core_coord_range = CoreRange{CoreCoord{1, 0}, CoreCoord{num_receivers, 0}};
-        }
+        CoreRange l1_receiver_core_coord_range = CoreRange{CoreCoord{1, 0}, CoreCoord{num_receivers, 0}};
         CoreRangeSet l1_receiver_core{std::set<CoreRange>{l1_receiver_core_coord_range}};
-        std::vector<std::pair<CoreCoord, CoreRangeSet>> sender_receiver_core_mapping = { { dram_reader_core_coord, l1_receiver_core } };
+        std::vector<std::pair<CoreCoord, CoreRangeSet>> sender_receiver_core_mapping = {
+            {dram_reader_core_coord, l1_receiver_core}};
         std::vector<SubDeviceId> receiver_sub_device_ids = {};
         if (use_sub_devices) {
             SubDevice sender_sub_device = SubDevice(std::array{dram_reader_core});
@@ -742,10 +714,10 @@ int main(int argc, char** argv) {
         ////////////////////////////////////////////////////////////////////////////
         //                      Input Setup
         ////////////////////////////////////////////////////////////////////////////
-        std::shared_ptr<tt::tt_metal::Buffer> in0_buffer;
-        std::vector<std::shared_ptr<tt::tt_metal::Buffer>> in1_buffers(num_layers);
-        std::shared_ptr<tt::tt_metal::Buffer> in1_l1_buffer;
-        std::shared_ptr<tt::tt_metal::Buffer> output_buffer;
+        std::optional<tt_metal::MeshTensor> in0_buffer;
+        std::vector<tt_metal::MeshTensor> in1_buffers;
+        in1_buffers.reserve(num_layers);
+        std::optional<tt_metal::MeshTensor> output_buffer;
         SHAPE in0_shape = SHAPE{1, 1, m, k * num_receivers};
         tt::deprecated::Tensor<bfloat16> in0_tensor_fp16 = tt::deprecated::initialize_tensor<bfloat16>(
             in0_shape,
@@ -777,23 +749,24 @@ int main(int argc, char** argv) {
             for (uint32_t i = 0; i < num_layers; ++i) {
                 auto input_vec_tilized = tilize_swizzled(in1_tensor_fp8.get_values(), k, n);
                 std::vector<uint32_t> packed_input_vec_tile_layout =
-                    pack_fp32_vec_as_bfp8_tiles(input_vec_tilized, true, false);
-                in1_buffers[i] = create_and_transfer_data_sharded_cb(
-                    device,
+                    pack_as_bfp8_tiles(ttsl::make_const_span(input_vec_tilized), true, false);
+                in1_buffers.push_back(create_and_transfer_data_sharded_cb(
+                    *device,
                     packed_input_vec_tile_layout,
                     kt,
                     nt,
                     tt_metal::BufferType::DRAM,
                     tt::DataFormat::Bfp8_b,
                     dram_reader_core,
-                    num_banks);
+                    num_banks));
             }
 
             // in0
             auto activations_tilized = tilize_swizzled(in0_tensor_fp8.get_values(), m, k * num_receivers);
-            std::vector<uint32_t> activations = pack_fp32_vec_as_bfp8_tiles(activations_tilized, true, false);
+            std::vector<uint32_t> activations =
+                pack_as_bfp8_tiles(ttsl::make_const_span(activations_tilized), true, false);
             in0_buffer = create_and_transfer_data_sharded_cb(
-                device,
+                *device,
                 activations,
                 mt,
                 kt * num_receivers,
@@ -803,9 +776,9 @@ int main(int argc, char** argv) {
                 num_receivers);
 
             // output
-            vector<uint32_t> outputs = create_constant_vector_of_bfp8(mt * nt * single_tile_size, 0, false);
+            vector<uint32_t> outputs = test_utils::create_constant_vector_of_bfp8(mt * nt * single_tile_size, 0, false);
             output_buffer = create_and_transfer_data_sharded_cb(
-                device,
+                *device,
                 outputs,
                 mt,
                 nt,
@@ -818,26 +791,28 @@ int main(int argc, char** argv) {
             // in1
             for (uint32_t i = 0; i < num_layers; ++i) {
                 auto input_vec_tilized = tilize_swizzled(in1_tensor_fp16.get_values(), k, n);
-                auto input_vec_tile_layout = convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(input_vec_tilized));
+                auto input_vec_tile_layout =
+                    convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(input_vec_tilized));
                 vector<uint32_t> packed_input_vec_tile_layout =
                     pack_bfloat16_vec_into_uint32_vec(input_vec_tile_layout);
-                in1_buffers[i] = create_and_transfer_data_sharded_cb(
-                    device,
+                in1_buffers.push_back(create_and_transfer_data_sharded_cb(
+                    *device,
                     packed_input_vec_tile_layout,
                     kt,
                     nt,
                     tt_metal::BufferType::DRAM,
                     tt::DataFormat::Float16_b,
                     dram_reader_core,
-                    num_banks);
+                    num_banks));
             }
 
             // in0
             auto activations_tilized = tilize_swizzled(in0_tensor_fp16.get_values(), m, k * num_receivers);
-            auto activations_tile_layout = convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(activations_tilized));
+            auto activations_tile_layout =
+                convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(activations_tilized));
             vector<uint32_t> activations = pack_bfloat16_vec_into_uint32_vec(activations_tile_layout);
             in0_buffer = create_and_transfer_data_sharded_cb(
-                device,
+                *device,
                 activations,
                 mt,
                 kt * num_receivers,
@@ -849,7 +824,7 @@ int main(int argc, char** argv) {
             // output
             vector<uint32_t> outputs = create_constant_vector_of_bfloat16(mt * nt * single_tile_size, 0);
             output_buffer = create_and_transfer_data_sharded_cb(
-                device,
+                *device,
                 outputs,
                 mt,
                 nt,
@@ -860,14 +835,14 @@ int main(int argc, char** argv) {
         }
 
         for (uint32_t i = 0; i < num_layers; ++i) {
-            log_info(tt::LogTest, "in1_buffers addr: {}", in1_buffers[i]->address());
+            log_info(tt::LogTest, "in1_buffers addr: {}", in1_buffers[i].address());
         }
 
         ////////////////////////////////////////////////////////////////////////////
         //                      Application Setup
         ////////////////////////////////////////////////////////////////////////////
         auto [programs, global_cb] = create_programs(
-            device,
+            device.get(),
             dram_reader_core,
             l1_receiver_core,
             sender_receiver_core_mapping,
@@ -881,36 +856,40 @@ int main(int argc, char** argv) {
             num_receivers,
             num_layers,
             cb_padding,
-            in0_buffer,
+            *in0_buffer,
             in1_buffers[0],
-            output_buffer,
+            *output_buffer,
             use_sub_devices);
 
         ////////////////////////////////////////////////////////////////////////////
         //                      Execution Application
         ////////////////////////////////////////////////////////////////////////////
+        std::vector<tt_metal::distributed::MeshWorkload> mesh_workloads;
         for (auto& program : programs) {
-            tt_metal::detail::CompileProgram(device, program);
+            auto mesh_workload = tt_metal::distributed::MeshWorkload();
+            mesh_workload.add_program(
+                tt::tt_metal::distributed::MeshCoordinateRange{{0, 0}, {0, 0}}, std::move(program));
+            mesh_workloads.push_back(std::move(mesh_workload));
         }
 
         log_info(LogTest, "Num tests {}", num_tests);
         for (uint32_t i = 0; i < num_tests; ++i) {
             if (use_sub_devices) {
                 // Enqueue the sender program
-                EnqueueProgram(device->command_queue(), programs[0], false);
+                tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workloads[0], false);
                 device->set_sub_device_stall_group(receiver_sub_device_ids);
-                for (uint32_t j = 1; j < programs.size(); ++j) {
-                    EnqueueProgram(device->command_queue(), programs[j], false);
+                for (uint32_t j = 1; j < mesh_workloads.size(); ++j) {
+                    tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workloads[j], false);
                 }
                 device->reset_sub_device_stall_group();
             } else {
-                for (auto& program : programs) {
-                    EnqueueProgram(device->command_queue(), program, false);
+                for (auto& mesh_workload : mesh_workloads) {
+                    tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
                 }
             }
-            Finish(device->command_queue());
-            for (auto& program : programs) {
-                tt_metal::detail::ReadDeviceProfilerResults(device);
+            tt_metal::distributed::Finish(device->mesh_command_queue(0));
+            for ([[maybe_unused]] auto& mesh_workload : mesh_workloads) {
+                tt_metal::ReadMeshDeviceProfilerResults(*device);
             }
         }
 
@@ -927,8 +906,9 @@ int main(int argc, char** argv) {
                 mt,
                 kt,
                 nt,
-                output_buffer,
-                num_receivers);
+                *output_buffer,
+                num_receivers,
+                device.get());
         } else {
             pass = validation_fp16(
                 in0_tensor_fp16,
@@ -939,11 +919,12 @@ int main(int argc, char** argv) {
                 mt,
                 kt,
                 nt,
-                output_buffer,
-                num_receivers);
+                *output_buffer,
+                num_receivers,
+                device.get());
         }
 
-        pass &= tt_metal::CloseDevice(device);
+        pass &= device->close();
     } catch (const std::exception& e) {
         pass = false;
         log_error(LogTest, "{}", e.what());

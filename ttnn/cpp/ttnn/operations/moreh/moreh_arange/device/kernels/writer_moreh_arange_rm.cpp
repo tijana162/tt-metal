@@ -1,27 +1,31 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdlib>
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/scratchpad.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
 
 #define TILE_WIDTH 32
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t tile_offset = get_arg_val<uint32_t>(1);
-    uint32_t num_tiles = get_arg_val<uint32_t>(2);
-    uint32_t start = get_arg_val<uint32_t>(3);
-    uint32_t step = get_arg_val<uint32_t>(4);
-    uint32_t element_size = get_arg_val<uint32_t>(5);
+    uint32_t tile_offset = get_arg(args::tile_offset);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t start = get_arg(args::start);
+    uint32_t step = get_arg(args::step);
+    uint32_t element_size = get_arg(args::element_size);
+    // Width (in bytes) of this core's final chunk, computed by the program factory from
+    // the logical width of the output: a ROW_MAJOR buffer is exactly as long as its data,
+    // so the last chunk must not write a full TILE_WIDTH worth of elements past its end.
+    uint32_t last_chunk_bytes = get_arg(args::last_chunk_bytes);
 
-    constexpr uint32_t cb_out = tt::CBIndex::c_16;
-
-    constexpr bool dst_is_dram = get_compile_time_arg_val(0) == 1;
-    uint32_t num_bytes_per_tile = TILE_WIDTH * element_size;
-
-    const InterleavedAddrGen<dst_is_dram> s0 = {.bank_base_address = dst_addr, .page_size = num_bytes_per_tile};
+    const auto s0 = TensorAccessor(tensor::output);
 
     union value {
         float f;
@@ -32,17 +36,18 @@ void kernel_main() {
     start_u.u = start;
     step_u.u = step;
 
+    Noc noc;
+    Scratchpad<uint8_t> out(scratch::out);
+
     for (uint32_t t = 0; t < num_tiles; t++) {
-        cb_reserve_back(cb_out, 1);
-
         uint32_t tile_idx = tile_offset + t;
-
-        uint32_t w_addr = get_write_ptr(cb_out);
+        // Only the final chunk of the final core can be narrower than a full tile.
+        const uint32_t chunk_width = (t + 1 == num_tiles) ? (last_chunk_bytes / element_size) : TILE_WIDTH;
 
 #ifdef OUTPUT_DTYPE_BFLOAT16
-        auto ptr = reinterpret_cast<uint16_t*>(w_addr);
+        Scratchpad<uint16_t> ptr(scratch::out);
 
-        for (uint32_t w = 0; w < TILE_WIDTH; w++) {
+        for (uint32_t w = 0; w < chunk_width; w++) {
             int32_t idx = w + tile_idx * TILE_WIDTH;
             value val;
             val.f = start_u.f + step_u.f * idx;
@@ -50,29 +55,34 @@ void kernel_main() {
         }
 #endif
 #ifdef OUTPUT_DTYPE_INT32
-        auto ptr = reinterpret_cast<uint32_t*>(w_addr);
+        // start and step are int32 bit patterns; wrap-around uint32 math equals int32 math.
+        Scratchpad<uint32_t> ptr(scratch::out);
 
-        for (uint32_t w = 0; w < TILE_WIDTH; w++) {
+        for (uint32_t w = 0; w < chunk_width; w++) {
             int32_t idx = w + tile_idx * TILE_WIDTH;
-            int32_t val;
-            val = start_u.f + step_u.f * idx;
-            ptr[w] = val;
+            ptr[w] = start + step * static_cast<uint32_t>(idx);
         }
 #endif
 #ifdef OUTPUT_DTYPE_FLOAT32
-        auto ptr = reinterpret_cast<uint32_t*>(w_addr);
+        Scratchpad<uint32_t> ptr(scratch::out);
 
-        for (uint32_t w = 0; w < TILE_WIDTH; w++) {
+        for (uint32_t w = 0; w < chunk_width; w++) {
             int32_t idx = w + tile_idx * TILE_WIDTH;
             value val;
             val.f = start_u.f + step_u.f * idx;
             ptr[w] = val.u;
         }
 #endif
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+        // Quasar DM: the stores above land in the RISC's cache; the NoC reads L1 directly. No-op on WH/BH.
+        flush_l2_cache_range(
+            static_cast<uintptr_t>(local_mem::detail::AddressAccess::address(out.local_mem())),
+            static_cast<size_t>(chunk_width * element_size));
+#endif
 
         uint32_t noc_offfset = tile_idx * TILE_WIDTH * element_size;
-        uint64_t dst_noc_addr = get_noc_addr(0, s0, noc_offfset);
-        noc_async_write(w_addr, dst_noc_addr, num_bytes_per_tile);
-        noc_async_write_barrier();
+        noc.async_write(
+            out, s0, chunk_width * element_size, {.offset_bytes = 0}, {.page_id = 0, .offset_bytes = noc_offfset});
+        noc.async_write_barrier();
     }
 }

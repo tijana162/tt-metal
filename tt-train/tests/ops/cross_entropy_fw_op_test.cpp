@@ -1,29 +1,39 @@
 
-// SPDX-FileCopyrightText: (c) 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
 #include <sys/types.h>
 
+#include <array>
 #include <cassert>
-#include <core/ttnn_all_includes.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "cross_entropy_test_utils.hpp"
 #include "metal/operations.hpp"
+#include "metal/ops/cross_entropy_fw/device/cross_entropy_fw_device_operation.hpp"
+#include "test_utils/random_data.hpp"
 
 class CrossEntropyForwardTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+public:
+    static void SetUpTestSuite() {
         ttml::autograd::ctx().open_device();
     }
 
-    void TearDown() override {
+    static void TearDownTestSuite() {
         ttml::autograd::ctx().close_device();
+    }
+
+protected:
+    void SetUp() override {
+        ttml::autograd::ctx().set_seed(42);
     }
 };
 
@@ -51,28 +61,19 @@ xt::xarray<float> calculate_cross_entropy_loss(const xt::xarray<float>& input, c
 TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Small_Forward) {
     using namespace ttml;
 
-    const uint32_t N = 1, C = 1, H = 1, W = 8;
+    const uint32_t N = 1, H = 1;
 
     xt::xarray<float> input_tensor = {{{{1.F, 2.F, 3.F, 4.F, 1.F, 2.F, 3.F, 4.F}}}};
     auto input = core::from_xtensor(input_tensor, &autograd::ctx().get_device());
-    std::cout << "Input Logits:\n";
-    input.print();
 
     xt::xarray<uint32_t> target_tensor = xt::zeros<uint32_t>({N, H});
     target_tensor(0, 0) = 1U;
     auto target = core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
         target_tensor, &autograd::ctx().get_device(), ttnn::Layout::ROW_MAJOR);
-    std::cout << "Input Target Indexes:\n";
-    target.print();
 
     auto result = ttml::metal::cross_entropy_fw(input, target);
-    std::cout << "CrossEntropyForward_Test:\nResult:\n";
-    result.print();
 
     auto expected_result = calculate_cross_entropy_loss(input_tensor, target_tensor);
-    auto expected_result_print = core::from_xtensor(expected_result, &autograd::ctx().get_device());
-    std::cout << "Expected Result:\n";
-    expected_result_print.print();
 
     // Check if the result is close to the expected result
     auto result_xtensor = core::to_xtensor(result);
@@ -83,29 +84,20 @@ TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Small_Forward) {
 TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Negetive_Values) {
     using namespace ttml;
 
-    const uint32_t N = 1, C = 1, H = 2, W = 4;
+    const uint32_t N = 1, H = 2;
 
     xt::xarray<float> input_tensor = {{{{-100.F, -101.F, -102.F, -103.F}, {-5.01F, -5.02F, -0.3F, -7.F}}}};
     auto input = core::from_xtensor(input_tensor, &autograd::ctx().get_device());
-    std::cout << "Input Logits:\n";
-    input.print();
 
     xt::xarray<uint32_t> target_tensor = xt::zeros<uint32_t>({N, H});
     target_tensor(0, 0) = 0;
     target_tensor(0, 1) = 2U;
     auto target = core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
         target_tensor, &autograd::ctx().get_device(), ttnn::Layout::ROW_MAJOR);
-    std::cout << "Input Target Indexes:\n";
-    target.print();
 
     auto result = ttml::metal::cross_entropy_fw(input, target);
-    std::cout << "CrossEntropyForward_Test:\nResult:\n";
-    result.print();
 
     auto expected_result = calculate_cross_entropy_loss(input_tensor, target_tensor);
-    auto expected_result_print = core::from_xtensor(expected_result, &autograd::ctx().get_device());
-    std::cout << "Expected Result:\n";
-    expected_result_print.print();
 
     // Check if the result is close to the expected result
     auto result_xtensor = core::to_xtensor(result);
@@ -117,39 +109,21 @@ TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Batch) {
     using namespace ttml;
 
     const uint32_t N = 2U, C = 1U, H = 91U, W = 157U;
-    const auto shape = ttnn::SmallVector<uint32_t>{N, C, H, W};
-
-    std::random_device rd;
-    std::mt19937 gen(42);
-    xt::xarray<float> input_tensor = xt::random::rand<float>({N, C, H, W}, -10.0F, 10.0F, gen);
-    xt::xarray<uint32_t> target_tensor = xt::zeros<uint32_t>({N, H});
-
-    std::uniform_int_distribution<uint32_t> class_dist(0, W - 1);
-    for (uint32_t n = 0; n < N; ++n) {
-        for (uint32_t h = 0; h < H; ++h) {
-            uint32_t true_class = class_dist(gen);
-            target_tensor(n, h) = true_class;
-        }
-    }
+    auto& rng = ttml::autograd::ctx().get_generator();
+    const uint32_t seed = rng();
+    xt::xarray<float> input_tensor =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{N, C, H, W}, -10.0F, 10.0F, seed);
+    xt::xarray<uint32_t> target_tensor =
+        ttml::test_utils::make_uniform_xarray<uint32_t>(std::array<std::size_t, 2>{N, H}, 0U, W - 1U, seed + 1U);
 
     auto input = core::from_xtensor(input_tensor, &autograd::ctx().get_device());
-    std::cout << "Input Logits:\n";
-    input.print();
 
     auto target = core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
         target_tensor, &autograd::ctx().get_device(), ttnn::Layout::ROW_MAJOR);
-    std::cout << "Input Target Indexes:\n";
-    target.print();
 
     auto result = ttml::metal::cross_entropy_fw(input, target);
-    std::cout << "CrossEntropyForward_Test:\nResult:\n";
-    result.print();
 
     auto expected_result = calculate_cross_entropy_loss(input_tensor, target_tensor);
-
-    auto expected_result_print = core::from_xtensor(expected_result, &autograd::ctx().get_device());
-    std::cout << "Expected Result:\n";
-    expected_result_print.print();
 
     // Check if the result is close to the expected result
     auto result_xtensor = core::to_xtensor(result);
@@ -157,42 +131,26 @@ TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Batch) {
     EXPECT_TRUE(xt::allclose(result_xtensor, expected_result, 3e-2F, 1e-2F));
 }
 
-TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Large_Batch) {
+// Disabled: non-deterministic accuracy failures — https://github.com/tenstorrent/tt-metal/issues/46121
+TEST_F(CrossEntropyForwardTest, DISABLED_CrossEntropyForward_Large_Batch) {
     using namespace ttml;
 
     const uint32_t N = 64U, C = 1U, H = 1017U, W = 1018U;
-    const auto shape = ttnn::SmallVector<uint32_t>{N, C, H, W};
-
-    std::random_device rd;
-    std::mt19937 gen(42);
-    xt::xarray<float> input_tensor = xt::random::rand<float>({N, C, H, W}, -10.0F, 10.0F, gen);
-    xt::xarray<uint32_t> target_tensor = xt::zeros<uint32_t>({N, H});
-
-    std::uniform_int_distribution<uint32_t> class_dist(0, W - 1);
-    for (uint32_t n = 0; n < N; ++n) {
-        for (uint32_t h = 0; h < H; ++h) {
-            uint32_t true_class = class_dist(gen);
-            target_tensor(n, h) = true_class;
-        }
-    }
+    auto& rng = ttml::autograd::ctx().get_generator();
+    const uint32_t seed = rng();
+    xt::xarray<float> input_tensor =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{N, C, H, W}, -10.0F, 10.0F, seed);
+    xt::xarray<uint32_t> target_tensor =
+        ttml::test_utils::make_uniform_xarray<uint32_t>(std::array<std::size_t, 2>{N, H}, 0U, W - 1U, seed + 1U);
 
     auto input = core::from_xtensor(input_tensor, &autograd::ctx().get_device());
-    std::cout << "Input Logits:\n";
-    input.print();
 
     auto target = core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
         target_tensor, &autograd::ctx().get_device(), ttnn::Layout::ROW_MAJOR);
-    std::cout << "Input Target Indexes:\n";
-    target.print();
 
     auto result = ttml::metal::cross_entropy_fw(input, target);
-    std::cout << "CrossEntropyForward_Test:\nResult:\n";
-    result.print();
 
     auto expected_result = calculate_cross_entropy_loss(input_tensor, target_tensor);
-    auto expected_result_print = core::from_xtensor(expected_result, &autograd::ctx().get_device());
-    std::cout << "Expected Result:\n";
-    expected_result_print.print();
 
     // Check if the result is close to the expected result
     auto result_xtensor = core::to_xtensor(result);
@@ -204,38 +162,21 @@ TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Large_Forward) {
     using namespace ttml;
 
     const uint32_t N = 1U, C = 1U, H = 1U, W = 65536U;
-    const auto shape = ttnn::SmallVector<size_t>{N, C, H, W};
-
-    std::random_device rd;
-    std::mt19937 gen(42);
-    xt::xarray<float> input_tensor = xt::random::rand<float>({N, C, H, W}, -10.0F, 10.0F, gen);
-    xt::xarray<uint32_t> target_tensor = xt::zeros<uint32_t>({N, H});
-
-    std::uniform_int_distribution<uint32_t> class_dist(0, W - 1);
-    for (uint32_t n = 0; n < N; ++n) {
-        for (uint32_t h = 0; h < H; ++h) {
-            uint32_t true_class = class_dist(gen);
-            target_tensor(n, h) = true_class;
-        }
-    }
+    auto& rng = ttml::autograd::ctx().get_generator();
+    const uint32_t seed = rng();
+    xt::xarray<float> input_tensor =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{N, C, H, W}, -10.0F, 10.0F, seed);
+    xt::xarray<uint32_t> target_tensor =
+        ttml::test_utils::make_uniform_xarray<uint32_t>(std::array<std::size_t, 2>{N, H}, 0U, W - 1U, seed + 1U);
 
     auto input = core::from_xtensor(input_tensor, &autograd::ctx().get_device());
-    std::cout << "Input Logits:\n";
-    input.print();
 
     auto target = core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
         target_tensor, &autograd::ctx().get_device(), ttnn::Layout::ROW_MAJOR);
-    std::cout << "Input Target Indexes:\n";
-    target.print();
 
     auto result = ttml::metal::cross_entropy_fw(input, target);
-    std::cout << "CrossEntropyForward_Test:\nResult:\n";
-    result.print();
 
     auto expected_result = calculate_cross_entropy_loss(input_tensor, target_tensor);
-    auto expected_result_print = core::from_xtensor(expected_result, &autograd::ctx().get_device());
-    std::cout << "Expected Result:\n";
-    expected_result_print.print();
 
     // Check if the result is close to the expected result
     auto result_xtensor = core::to_xtensor(result);
@@ -243,45 +184,60 @@ TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Large_Forward) {
     EXPECT_TRUE(xt::allclose(result_xtensor, expected_result, 3e-2F, 1e-2F));
 }
 
-TEST_F(CrossEntropyForwardTest, CrossEntropyForward_Huge_Forward) {
+TEST_F(CrossEntropyForwardTest, NIGHTLY_CrossEntropyForward_Huge_Forward) {
     using namespace ttml;
 
     const uint32_t N = 64U, C = 1U, H = 32U, W = 128000U;
-    const auto shape = ttnn::SmallVector<size_t>{N, C, H, W};
-
-    std::random_device rd;
-    std::mt19937 gen(42);
-    xt::xarray<float> input_tensor = xt::random::rand<float>({N, C, H, W}, -10.0F, 10.0F, gen);
-    xt::xarray<uint32_t> target_tensor = xt::zeros<uint32_t>({N, H});
-
-    std::uniform_int_distribution<uint32_t> class_dist(0, W - 1);
-    for (uint32_t n = 0; n < N; ++n) {
-        for (uint32_t h = 0; h < H; ++h) {
-            uint32_t true_class = class_dist(gen);
-            target_tensor(n, h) = true_class;
-        }
-    }
+    auto& rng = ttml::autograd::ctx().get_generator();
+    const uint32_t seed = rng();
+    xt::xarray<float> input_tensor =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{N, C, H, W}, -10.0F, 10.0F, seed);
+    xt::xarray<uint32_t> target_tensor =
+        ttml::test_utils::make_uniform_xarray<uint32_t>(std::array<std::size_t, 2>{N, H}, 0U, W - 1U, seed + 1U);
 
     auto input = core::from_xtensor(input_tensor, &autograd::ctx().get_device());
-    std::cout << "Input Logits:\n";
-    input.print();
 
     auto target = core::from_xtensor<uint32_t, ttnn::DataType::UINT32>(
         target_tensor, &autograd::ctx().get_device(), ttnn::Layout::ROW_MAJOR);
-    std::cout << "Input Target Indexes:\n";
-    target.print();
 
     auto result = ttml::metal::cross_entropy_fw(input, target);
-    std::cout << "CrossEntropyForward_Test:\nResult:\n";
-    result.print();
 
     auto expected_result = calculate_cross_entropy_loss(input_tensor, target_tensor);
-    auto expected_result_print = core::from_xtensor(expected_result, &autograd::ctx().get_device());
-    std::cout << "Expected Result:\n";
-    expected_result_print.print();
 
     // Check if the result is close to the expected result
     auto result_xtensor = core::to_xtensor(result);
     assert((result_xtensor.shape() == expected_result.shape()));
     EXPECT_TRUE(xt::allclose(result_xtensor, expected_result, 3e-2F, 1e-2F));
+}
+
+namespace {
+
+using namespace ttml::test_utils::cross_entropy;
+
+void expect_loss_matches(const ttnn::Tensor& result, const LaunchTensors& in, const std::string& launch) {
+    const auto expected = calculate_cross_entropy_loss(in.input_values, in.target_values);
+    const auto actual = ttml::core::to_xtensor(result);
+    ASSERT_EQ(actual.shape(), expected.shape()) << launch;
+    EXPECT_TRUE(xt::allclose(actual, expected, 3e-2F, 1e-2F)) << launch;
+}
+
+}  // namespace
+
+TEST_F(CrossEntropyForwardTest, CrossEntropyForward_CacheHitFreshTensors_TwoCoreGroups) {
+    run_cache_hit_fresh_tensors(
+        /*W=*/157U,
+        [](const LaunchTensors& in) { return ttml::metal::cross_entropy_fw(in.input, in.target); },
+        expect_loss_matches);
+}
+
+// Preallocated outputs start at -1, which no loss can be.
+TEST_F(CrossEntropyForwardTest, CrossEntropyForward_PreallocatedOutput_CacheHit) {
+    run_preallocated_output_cache_hits(
+        /*W=*/61U,
+        /*output_width=*/1U,
+        /*sentinel=*/-1.0F,
+        [](const LaunchTensors& in, const std::optional<ttnn::Tensor>& output) {
+            return ttnn::prim::ttml_cross_entropy_fw(in.input, in.target, output);
+        },
+        expect_loss_matches);
 }

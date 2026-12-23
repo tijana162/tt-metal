@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -7,14 +7,13 @@ import pytest
 from loguru import logger
 import ttnn
 from models.demos.llama3_70b_galaxy.tt.model_config import TtModelArgs
-from models.utility_functions import (
+from models.common.utility_functions import (
     comp_allclose,
 )
-from models.utility_functions import skip_for_grayskull
 from models.demos.llama3_70b_galaxy.tt.prefetcher_common import TtLlamaPrefetcherSetup
 from models.demos.llama3_70b_galaxy.tt.llama_ccl import TT_CCL
 
-from models.demos.llama3_70b_galaxy.tt.sampling import TTSampling
+from models.common.sampling.tt_sampling import TTSampling
 
 import numpy as np
 from scipy.stats import entropy
@@ -161,7 +160,6 @@ def reference_sampling(input_tensor, sampling_params, num_devices, padded_vocab_
 
 
 @torch.no_grad()
-@skip_for_grayskull("Requires wormhole_b0 to run")
 @pytest.mark.parametrize(
     "batch_size",
     (32,),
@@ -222,6 +220,10 @@ def test_llama_sampling_inference(
     if isinstance(top_p, float):
         top_p = [top_p] * batch_size
     temperature = sampling_params["temperature"]
+    if temperature == 0.0:  # argmax
+        temperature = 1.0
+        top_k = [1] * batch_size
+        top_p = [0.0] * batch_size
     if isinstance(temperature, float):
         temperature = [temperature] * batch_size
     seed = sampling_params["seed"]
@@ -229,7 +231,7 @@ def test_llama_sampling_inference(
     if load_cached_outputs:
         # Cached model outputs
         tt_model_output_cache_path = (
-            f"models/demos/llama3_70b_galaxy/tests/ref_outputs/test_llama_model/text_demo_logits.bin"
+            f"models/demos/llama3_70b_galaxy/tests/ref_outputs/test_llama_model/text_demo_logits.tensorbin"
         )
         tt_input_loaded = ttnn.load_tensor(file_name=tt_model_output_cache_path, device=mesh_device)
         tt_input_loaded = tt_input_loaded.reshape(1, 1, 32, -1)
@@ -281,19 +283,19 @@ def test_llama_sampling_inference(
     tt_sampling = TTSampling(
         args=model_args,
         mesh_device=mesh_device,
-        temperature=temperature,
         tt_ccl=tt_ccl,
+        k=torch.tensor(top_k),
+        p=torch.tensor(top_p),
+        temp=torch.tensor(temperature),
     )
 
     if use_tracing:
         try:
             logger.info("Compile Llama Sampling")
+            ttnn.manual_seed(seed, device=mesh_device, sub_core_grids=model_args.sub_core_grids)
+            tt_outputs = tt_sampling(tt_input)  # Setting random seed
 
-            tt_outputs = tt_sampling(tt_input, k=top_k, p=top_p, seed=seed)  # Setting random seed
-
-            tt_outputs = tt_sampling(
-                tt_input, k=top_k, p=top_p
-            )  # Compiling without seed; will generate new pseudo-random numbers
+            tt_outputs = tt_sampling(tt_input)  # Compiling without seed; will generate new pseudo-random numbers
 
             logger.info("Done comiling Llama Sampling Trace")
 
@@ -301,7 +303,7 @@ def test_llama_sampling_inference(
 
             trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
 
-            tt_outputs = tt_sampling(tt_input, k=top_k, p=top_p)
+            tt_outputs = tt_sampling(tt_input)
 
             ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
 
@@ -344,10 +346,11 @@ def test_llama_sampling_inference(
         tt_outputs_torch = []
         for i in range(num_samples):
             if i == 0:
-                tt_outputs = tt_sampling(tt_input, k=top_k, p=top_p, seed=seed)
+                ttnn.manual_seed(seed, device=mesh_device, sub_core_grids=model_args.sub_core_grids)
+                tt_outputs = tt_sampling(tt_input)
             else:
                 tt_outputs = tt_sampling(
-                    tt_input, k=top_k, p=top_p
+                    tt_input,
                 )  # Will generate new pseudo-random numbers based on previously set seed
             tt_output = ttnn.get_device_tensors(tt_outputs)[0]
             tt_output_torch = ttnn.to_torch(

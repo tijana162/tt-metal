@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -12,13 +12,12 @@ import ttnn
 import ttnn
 from tt_lib.utils import (
     pad_weight,
-    tilize_to_list,
     untilize,
     is_close,
 )
-from models.utility_functions import print_diff_argmax, comp_pcc
-from models.utility_functions import torch2tt_tensor, tt2torch_tensor, pad_by_zero
-from models.utility_functions import is_wormhole_b0, is_blackhole
+from models.common.utility_functions import print_diff_argmax, comp_pcc
+from models.common.utility_functions import torch2tt_tensor
+from models.common.utility_functions import is_wormhole_b0, is_blackhole
 
 # only use certain tests for CI to reduce run time
 # grid_sizes = [(i, j) for i in range(1, 13) for j in range(1, 9)] # (1,1) to (12,8)
@@ -85,14 +84,12 @@ def test_softmax(device, in_dtype, causal_mask, grid_size, seq_len, scale_mask):
         # attention_mask = torch.zeros(batch, 1, seq_len, seq_len)
         attention_mask = torch.rand(batch, 1, seq_len, seq_len)
         attention_mask = (attention_mask > 0.5).float()
-        attention_mask32 = tilize_to_list(pad_weight(attention_mask))
-        attention_mask_t = ttnn.Tensor(
-            attention_mask32,
-            [batch, 1, seq_len, seq_len],
-            ttnn.bfloat16,
-            ttnn.TILE_LAYOUT,
-            device,
-            ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1),
+        attention_mask_t = ttnn.from_torch(
+            pad_weight(attention_mask),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1),
         )
 
     input_tensor = torch.randn(input_shape).bfloat16().float()

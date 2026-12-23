@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -8,13 +8,12 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 
-#include "ttnn/operations/creation.hpp"
+#include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/distributed/api.hpp"
-#include "ttnn/tensor/enum_types.hpp"
 #include "ttnn_test_fixtures.hpp"
 
 namespace ttnn::distributed::test {
@@ -28,8 +27,8 @@ using ::testing::SizeIs;
 using ::tt::tt_metal::BufferType;
 using ::tt::tt_metal::Layout;
 using ::tt::tt_metal::MemoryConfig;
-using ::tt::tt_metal::StorageType;
 using ::tt::tt_metal::TensorMemoryLayout;
+using ttnn::StorageType;
 
 using MultiDeviceTensorCreationTest = GenericMeshDeviceFixture;
 
@@ -49,7 +48,7 @@ TEST_F(MultiDeviceTensorCreationTest, Empty) {
 TEST_F(MultiDeviceTensorCreationTest, EmptyLike) {
     MeshDevice* mesh_device = this->mesh_device_.get();
 
-    ASSERT_FALSE(mesh_device->get_devices().empty());
+    ASSERT_FALSE(mesh_device->get_device_ids().empty());
 
     const Tensor tensor = ttnn::empty(
         ttnn::Shape({32, 32}),
@@ -97,7 +96,7 @@ TEST_F(MultiDeviceTensorCreationTest, Full) {
 TEST_F(MultiDeviceTensorCreationTest, FullLike) {
     MeshDevice* mesh_device = this->mesh_device_.get();
 
-    ASSERT_FALSE(mesh_device->get_devices().empty());
+    ASSERT_FALSE(mesh_device->get_device_ids().empty());
 
     Tensor tensor = ttnn::empty(
         ttnn::Shape({32, 32}),
@@ -130,7 +129,7 @@ TEST_F(MultiDeviceTensorCreationTest, FullLike) {
 TEST_F(MultiDeviceTensorCreationTest, FullLikeWithOptTensor) {
     MeshDevice* mesh_device = this->mesh_device_.get();
 
-    ASSERT_FALSE(mesh_device->get_devices().empty());
+    ASSERT_FALSE(mesh_device->get_device_ids().empty());
 
     Tensor tensor = ttnn::empty(
         ttnn::Shape({32, 32}),
@@ -169,7 +168,7 @@ TEST_F(MultiDeviceTensorCreationTest, Arange) {
 
     Tensor tensor = ttnn::arange(
         /*start=*/0,
-        /*end=*/1024,
+        /*stop=*/1024,
         /*step=*/1,
         ttnn::DataType::FLOAT32,
         std::ref(*mesh_device));

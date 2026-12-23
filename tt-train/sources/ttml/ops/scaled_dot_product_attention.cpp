@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -9,7 +9,7 @@
 
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
-#include "core/compute_kernel_config.hpp"
+#include "metal/common/const_utils.hpp"
 #include "metal/operations.hpp"
 #include "ttnn_fixed/matmuls.hpp"
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
@@ -83,7 +83,7 @@ ttnn::Tensor sum_over_groups(const ttnn::Tensor& ungrouped_grads, uint32_t group
     // [B,H,S,E] -> [B*G,H/G,S,E] -> [B*G,1,S,E] -> [B,G,S,E]
     auto grouped_grads =
         ttnn::reshape(ungrouped_grads, ttnn::Shape{batch_num * groups, num_heads / groups, seq_len, embedding_dim});
-    auto summed_grads = ttnn_fixed::sum_moreh(grouped_grads, /*dim=*/1, /*keep_dim=*/true);
+    auto summed_grads = ttnn_fixed::sum_ttnn(grouped_grads, /*dim=*/1, /*keep_dim=*/true);
     return ttnn::reshape(summed_grads, ttnn::Shape{batch_num, groups, seq_len, embedding_dim});
 }
 
@@ -102,17 +102,17 @@ void validate_qkv_shapes(
     auto [batch_num_value, value_heads, seq_len_value, embedding_dim_value] =
         value->get_value().logical_shape().to_array_4D();
 
-    if (batch_num != batch_num_key || batch_num != batch_num_value || seq_len != seq_len_key ||
-        seq_len != seq_len_value || embedding_dim != embedding_dim_key || embedding_dim != embedding_dim_value) {
+    if (batch_num != batch_num_key || batch_num != batch_num_value || seq_len_key != seq_len_value ||
+        embedding_dim != embedding_dim_key) {
         throw std::invalid_argument(fmt::format(
-            "query, key, and value must have the same shape, except for the number of heads. Got shapes: "
-            "query={}, key={}, value={}",
+            "Query, key, and value must have matching batch_num. Query and key must have matching embedding_dim. "
+            "Key and value must have matching seq_len. Value embedding_dim can differ from query/key. "
+            "Got shapes: query={}, key={}, value={}",
             query->get_value().logical_shape(),
             key->get_value().logical_shape(),
             value->get_value().logical_shape()));
     }
 
-    uint32_t group_num = query_heads;  // (G) number of KV groups, H for MHA mode
     if (query_heads != key_heads || query_heads != value_heads) {
         // grouped query mode
         if (value_heads != key_heads) {
@@ -123,7 +123,7 @@ void validate_qkv_shapes(
                 key_heads,
                 value_heads));
         }
-        group_num = value_heads;
+        const uint32_t group_num = value_heads;  // (G) number of KV groups
         if (query_heads % group_num != 0) {
             throw std::invalid_argument(fmt::format(
                 "In grouped query mode, the number of query heads must be divisible by the number of key/value groups. "
@@ -136,48 +136,49 @@ void validate_qkv_shapes(
 
 }  // namespace
 
-autograd::TensorPtr scaled_dot_product_attention(
+autograd::TensorPtr scaled_dot_product_attention_composite(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask) {
     validate_qkv_shapes(query, key, value);
+    if (!mask.has_value() || !mask.value()) {
+        throw std::invalid_argument(
+            "scaled_dot_product_attention_composite requires a mask: unlike scaled_dot_product_attention, it does not "
+            "generate a causal one. Pass an all-ones mask for full (non-causal) attention.");
+    }
 
     auto [batch_num, heads, seq_len, embedding_dim] = query->get_value().logical_shape().to_array_4D();
     auto groups = value->get_value().logical_shape().to_array_4D()[1];
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(embedding_dim));
-    constexpr auto none = ttsl::Span<const ttnn::operations::unary::UnaryWithParam>{};
+    constexpr auto none = ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam>{};
     auto q_scaled =
-        ttnn::multiply(query->get_value(), scale, std::nullopt, std::nullopt, std::nullopt, none, none, none, false);
+        ttnn::multiply(query->get_value(), scale, std::nullopt, std::nullopt, std::nullopt, none, none, none);
     auto key_tensor = key->get_value();
 
     // σQ @ K
     ttnn::Tensor qk_scaled = group_shared_matmul(q_scaled, key_tensor, /*transpose_a=*/false, /*transpose_b=*/true);
 
-    if (mask.has_value()) {
-        auto mask_tensor = mask.value()->get_value();
-        // ttnn::where when mask is not of the same shape as qk_scaled
-        qk_scaled = ttnn::add(
-            ttnn::multiply(mask_tensor, qk_scaled, std::nullopt, std::nullopt, std::nullopt, none, none, none, false),
-            ttnn::multiply(
-                ttnn::subtract(mask_tensor, 1.F, std::nullopt, std::nullopt, std::nullopt, none, none, none, false),
-                1e9F,
-                std::nullopt,
-                std::nullopt,
-                std::nullopt,
-                none,
-                none,
-                none,
-                false),
+    auto mask_tensor = mask.value()->get_value();
+    // ttnn::where when mask is not of the same shape as qk_scaled
+    qk_scaled = ttnn::add(
+        ttnn::multiply(mask_tensor, qk_scaled, std::nullopt, std::nullopt, std::nullopt, none, none, none),
+        ttnn::multiply(
+            ttnn::subtract(mask_tensor, 1.F, std::nullopt, std::nullopt, std::nullopt, none, none, none),
+            1e9F,
             std::nullopt,
             std::nullopt,
             std::nullopt,
             none,
             none,
-            none,
-            false);
-    }
+            none),
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        none,
+        none,
+        none);
     // (B, H, S, S)
     auto attention_weights = ttml::metal::softmax(qk_scaled, /* axis */ 3);
     // TODO: add dropout here
@@ -187,40 +188,41 @@ autograd::TensorPtr scaled_dot_product_attention(
         group_shared_matmul(attention_weights, value->get_value(), /*transpose_a=*/false, /*transpose_b=*/false);
     auto out = ttml::autograd::create_tensor(attention_qkv);
 
-    ttml::autograd::GradFunction grad =
-        [scale, query, key, value, attention_weights, out, mask, batch_num, heads, seq_len, embedding_dim, groups]() {
-            constexpr auto none = ttsl::Span<const ttnn::operations::unary::UnaryWithParam>{};
-            auto dL_dout = out->get_grad();  // (B, H, S, embedding_dim)
+    ttml::autograd::GradFunction grad = [scale, query, key, value, attention_weights, out, mask, groups]() {
+        constexpr auto none = ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam>{};
+        auto dL_dout = out->get_grad();  // (B, H, S, embedding_dim)
+        // dL_dQ and dL_dK share the softmax backward; dL_dV does not need it.
+        if (ttml::autograd::any_requires_grad(query, key)) {
             // dL_d(softmax(σQK+mask)) = dL_dout @ value^T
             ttnn::Tensor dL_dattention_weights =
                 group_shared_matmul(dL_dout, value->get_value(), /*transpose_a=*/false, /*transpose_b=*/true);
 
-            auto dL_dscaled_dot = ttnn::moreh_softmax_backward(
-                attention_weights,
-                dL_dattention_weights,
-                /* axis */ 3,
-                /* output */ std::nullopt,
-                ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp::SOFTMAX,
-                ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy::NONE,
-                /* output_mem_config */ std::nullopt,
-                /* compute_kernel_config */ core::ComputeKernelConfig::precise());
+            auto dL_dscaled_dot = ttml::metal::softmax_backward(attention_weights, dL_dattention_weights, /* axis */ 3);
             dL_dattention_weights.deallocate();
 
             dL_dscaled_dot = ttnn::multiply(
-                dL_dscaled_dot, scale, std::nullopt, std::nullopt, std::nullopt, none, none, none, false);  // [B,H,S,S]
+                dL_dscaled_dot, scale, std::nullopt, std::nullopt, std::nullopt, none, none, none);  // [B,H,S,S]
 
-            // dL_dQ = dL_dscaled_dot @ key
-            ttnn::Tensor dL_dQ =
-                group_shared_matmul(dL_dscaled_dot, key->get_value(), /*transpose_a=*/false, /*transpose_b=*/false);
+            if (query->get_requires_grad()) {
+                // dL_dQ = dL_dscaled_dot @ key
+                ttnn::Tensor dL_dQ =
+                    group_shared_matmul(dL_dscaled_dot, key->get_value(), /*transpose_a=*/false, /*transpose_b=*/false);
+                query->add_grad(dL_dQ);
+            }
 
-            // dL_dK = Σ_g [dL_dscaled_dot^T @ query]
-            ttnn::Tensor dL_dK = ttnn_fixed::matmul(
-                dL_dscaled_dot,
-                query->get_value(),
-                /*transpose_a=*/true,
-                /*transpose_b=*/false);
-            dL_dK = sum_over_groups(dL_dK, groups);  // no-op when groups == heads
+            if (key->get_requires_grad()) {
+                // dL_dK = Σ_g [dL_dscaled_dot^T @ query]
+                ttnn::Tensor dL_dK = ttnn_fixed::matmul(
+                    dL_dscaled_dot,
+                    query->get_value(),
+                    /*transpose_a=*/true,
+                    /*transpose_b=*/false);
+                dL_dK = sum_over_groups(dL_dK, groups);  // no-op when groups == heads
+                key->add_grad(dL_dK);
+            }
+        }
 
+        if (value->get_requires_grad()) {
             // dL_dV = Σ_g [attention_weights^T @ dL_dout]
             ttnn::Tensor dL_dV = ttnn_fixed::matmul(
                 attention_weights,
@@ -228,14 +230,126 @@ autograd::TensorPtr scaled_dot_product_attention(
                 /*transpose_a=*/true,
                 /*transpose_b=*/false);
             dL_dV = sum_over_groups(dL_dV, groups);  // no-op when groups == heads
-
-            query->add_grad(dL_dQ);
-            key->add_grad(dL_dK);
             value->add_grad(dL_dV);
-        };
+        }
+    };
 
-    auto links = autograd::get_links(query, key, value);
-    out->set_node(ttml::autograd::ctx().add_backward_node(std::move(grad), links));
+    out->set_node(ttml::autograd::add_backward_node(std::move(grad), out, query, key, value));
+
+    return out;
+}
+
+autograd::TensorPtr scaled_dot_product_attention(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const std::optional<autograd::TensorPtr>& mask,
+    float dropout_probability,
+    const std::optional<autograd::TensorPtr>& gate) {
+    validate_qkv_shapes(query, key, value);
+
+    // Kernels take a (1, 1, Sq, Sk) mask - the same mask for all batches/heads
+    std::optional<ttnn::Tensor> mask_tensor = std::nullopt;
+    ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
+    if (mask.has_value() && mask.value()) {
+        mask_tensor = mask.value()->get_value();
+        mask_type = ttml::metal::AttentionMaskType::Arbitrary;
+    }
+
+    // Optional output gate: out = sdpa(Q, K, V) * sigmoid(gate), gate shaped like the output (B, H, S, Dv).
+    // The kernels validate the gate shape.
+    autograd::TensorPtr gate_ptr = (gate.has_value() && gate.value()) ? gate.value() : nullptr;
+    std::optional<ttnn::Tensor> gate_tensor = std::nullopt;
+    if (gate_ptr) {
+        gate_tensor = gate_ptr->get_value();
+    }
+
+    // ========== Forward Pass using sdpa_fw kernel ==========
+    auto fw_result = ttml::metal::sdpa_fw(
+        query->get_value(),
+        key->get_value(),
+        value->get_value(),
+        mask_type,
+        mask_tensor,
+        dropout_probability,
+        /*return_intermediates=*/true,  // Need intermediates for backward pass
+        gate_tensor);
+
+    auto attn_output = fw_result[0].value();    // (B, H, S, D), gated when a gate is given
+    auto intermediates = fw_result[1].value();  // (B, H, S, 32) FP32 logsumexp per row for softmax
+
+    auto out = ttml::autograd::create_tensor(attn_output);
+
+    // ========== Register Backward Function using sdpa_bw kernel ==========
+    // When the gate requires grad, sdpa_bw writes grad_gate into Y (attn_output): the Q reader reads each row of Y
+    // into L1 before that row's dG is written. After backward, out holds dG as its value. Single backward only: a
+    // second pass after Y was overwritten (retain_graph=true) throws. With a frozen gate, Y is left intact.
+    ttml::autograd::GradFunction grad = [query,
+                                         key,
+                                         value,
+                                         mask_type,
+                                         mask_tensor,
+                                         out,
+                                         saved_attn_output = std::optional<ttnn::Tensor>(attn_output),
+                                         intermediates,
+                                         dropout_probability,
+                                         gate_ptr]() mutable {
+        const bool compute_grad_q = query->get_requires_grad();
+        const bool compute_grad_k = key->get_requires_grad();
+        const bool compute_grad_v = value->get_requires_grad();
+        const bool compute_grad_gate = gate_ptr ? gate_ptr->get_requires_grad() : false;
+        if (!autograd::any_requires_grad(query, key, value, gate_ptr)) {
+            return;
+        }
+        if (!saved_attn_output.has_value()) {
+            throw std::runtime_error(
+                "scaled_dot_product_attention: backward ran twice with a gate. The first pass overwrote the "
+                "forward output, so retain_graph=true is not supported for the gated op.");
+        }
+        const ttnn::Tensor attn_output = saved_attn_output.value();
+        if (compute_grad_gate) {
+            saved_attn_output.reset();  // consumed: this pass overwrites Y with dG
+        }
+
+        auto grad_output = out->get_grad();
+
+        // Call sdpa_bw kernel - returns [grad_Q, grad_K, grad_V, grad_gate]
+        // dL_dQ: (B, H, S, D)
+        // dL_dK: (B, G, S, D) for GQA, (B, H, S, D) for MHA
+        // dL_dV: (B, G, S, D) for GQA, (B, H, S, D) for MHA
+        // dL_dGate: (B, H, S, Dv) when a gate was given, nullopt otherwise
+        auto [dL_dQ, dL_dK, dL_dV, dL_dGate] = ttml::metal::sdpa_bw(
+            grad_output,
+            attn_output,
+            query->get_value(),
+            key->get_value(),
+            value->get_value(),
+            intermediates,
+            mask_type,
+            mask_tensor,
+            dropout_probability,
+            gate_ptr ? std::make_optional(gate_ptr->get_value()) : std::nullopt,
+            /*preallocated_grad_gate=*/compute_grad_gate ? std::make_optional(attn_output) : std::nullopt,
+            ttml::metal::SDPABackwardGrads{
+                .query = compute_grad_q, .key = compute_grad_k, .value = compute_grad_v, .gate = compute_grad_gate});
+
+        if (compute_grad_q) {
+            query->add_grad(dL_dQ.value());
+        }
+        if (compute_grad_k) {
+            key->add_grad(dL_dK.value());
+        }
+        if (compute_grad_v) {
+            value->add_grad(dL_dV.value());
+        }
+        if (compute_grad_gate && dL_dGate.has_value()) {
+            gate_ptr->add_grad(dL_dGate.value());
+        }
+    };
+
+    // The gate is a differentiable input only when present; a null entry is ignored by add_backward_node.
+    out->set_node(ttml::autograd::add_backward_node(
+        std::move(grad), out, std::vector<autograd::TensorPtr>{query, key, value, gate_ptr}));
 
     return out;
 }
@@ -267,9 +381,17 @@ autograd::TensorPtr scaled_sigmoid_dot_product_attention(
     ttml::autograd::GradFunction grad =
         [scale, query, key, value, qk_t, qk_scaled, attention_weights, attention_qkv, out, mask]() {
             auto grad_output = out->get_grad();
-            // (B, H, S, S) x (B, H, S, E) -> (B, H, S, E)
-            auto grad_v =
-                ttnn_fixed::matmul(attention_weights, grad_output, /* transpose_a */ true, /* transpose_b */ false);
+            if (value->get_requires_grad()) {
+                // (B, H, S, S) x (B, H, S, E) -> (B, H, S, E)
+                auto grad_v =
+                    ttnn_fixed::matmul(attention_weights, grad_output, /* transpose_a */ true, /* transpose_b */ false);
+                value->add_grad(grad_v);
+            }
+
+            // grad_q and grad_k share the sigmoid backward; grad_v does not need it.
+            if (!ttml::autograd::any_requires_grad(query, key)) {
+                return;
+            }
             auto grad_attention_weights =
                 ttnn_fixed::matmul(grad_output, value->get_value(), /* transpose_a */ false, /* transpose_b */ true);
             auto grad_scaled_dot =
@@ -282,27 +404,28 @@ autograd::TensorPtr scaled_sigmoid_dot_product_attention(
                 grad_scaled_dot = ttnn::where(mask.value()->get_value(), grad_scaled_dot, /* other */ 0.0F);
             }
 
-            auto grad_q = ttnn_fixed::matmul(
-                grad_scaled_dot,
-                key->get_value(),
-                /* transpose_a */ false,
-                /* transpose_b */ false);
-            grad_q = ttnn::multiply(grad_q, scale);
+            if (query->get_requires_grad()) {
+                auto grad_q = ttnn_fixed::matmul(
+                    grad_scaled_dot,
+                    key->get_value(),
+                    /* transpose_a */ false,
+                    /* transpose_b */ false);
+                grad_q = ttnn::multiply(grad_q, scale);
+                query->add_grad(grad_q);
+            }
 
-            auto grad_k = ttnn_fixed::matmul(
-                grad_scaled_dot,
-                query->get_value(),
-                /* transpose_a */ true,
-                /* transpose_b */ false);
-            grad_k = ttnn::multiply(grad_k, scale);
-
-            query->add_grad(grad_q);
-            key->add_grad(grad_k);
-            value->add_grad(grad_v);
+            if (key->get_requires_grad()) {
+                auto grad_k = ttnn_fixed::matmul(
+                    grad_scaled_dot,
+                    query->get_value(),
+                    /* transpose_a */ true,
+                    /* transpose_b */ false);
+                grad_k = ttnn::multiply(grad_k, scale);
+                key->add_grad(grad_k);
+            }
         };
 
-    auto links = autograd::get_links(query, key, value);
-    out->set_node(ttml::autograd::ctx().add_backward_node(std::move(grad), links));
+    out->set_node(ttml::autograd::add_backward_node(std::move(grad), out, query, key, value));
 
     return out;
 }

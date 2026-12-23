@@ -1,16 +1,27 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mpi_distributed_context.hpp"
+#include "dtype_size.hpp"
+#include "sub_context_checks.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
 
-#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
-#include "assert.hpp"
+#include <numeric>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <fmt/format.h>
+#include <tt-metalium/experimental/distributed_context.hpp>
+#include <tt_stl/assert.hpp>
 
 // Use MPIX_ERR_PROC_FAILED as a proxy to detect whether OpenMPI was built with
 // ULFM extensions.
@@ -20,7 +31,89 @@
 #define OMPI_HAS_ULFM 0
 #endif
 
+// MPI_Comm_create_from_group is MPI 4; Open MPI 5 provides it while still reporting MPI_VERSION 3.
+#if MPI_VERSION >= 4 || (defined(OMPI_MAJOR_VERSION) && OMPI_MAJOR_VERSION >= 5)
+#define TT_HAS_MPI_COMM_CREATE_FROM_GROUP 1
+#else
+#define TT_HAS_MPI_COMM_CREATE_FROM_GROUP 0
+#endif
+
 namespace tt::tt_metal::distributed::multihost {
+
+namespace {
+
+// Sub-context layout comes from tt-run env vars (set per-process, no collectives):
+//   TT_RUN_SUBCONTEXT_ID     -> this rank's sub-context id (absent => single-context job)
+//   TT_RUN_SUBCONTEXT_SIZES  -> comma-separated sizes of all sub-contexts, in id order
+struct MpiLauncherEnvLayout {
+    std::optional<int> this_subcontext_id;
+    std::vector<int> subcontext_sizes;
+    // Prefix sum of subcontext_sizes: world_rank_prefix[s] is the first MPI_COMM_WORLD rank in sub-context s.
+    // E.g. sizes {64,1} -> prefix {0,64}; decode local 3 -> world 0+3, prefill local 0 -> world 64+0.
+    std::vector<int> world_rank_prefix;
+};
+
+MpiLauncherEnvLayout g_mpi_launcher_env_layout{};
+
+// `job_world_size` is MPI_COMM_WORLD (pre-split) rank count; used to validate TT_RUN_SUBCONTEXT_SIZES and
+// to build the single-context layout when TT_RUN_SUBCONTEXT_ID is unset.
+MpiLauncherEnvLayout parse_launcher_env_layout_from_env(int job_world_size) {
+    MpiLauncherEnvLayout m;
+    TT_FATAL(job_world_size > 0, "job_world_size must be positive");
+
+    const char* id_env = std::getenv("TT_RUN_SUBCONTEXT_ID");
+    if (id_env == nullptr || id_env[0] == '\0') {
+        m.subcontext_sizes = {job_world_size};
+        m.world_rank_prefix = {0};
+        return m;
+    }
+
+    const char* sizes_env = std::getenv("TT_RUN_SUBCONTEXT_SIZES");
+    TT_FATAL(
+        sizes_env != nullptr && sizes_env[0] != '\0',
+        "TT_RUN_SUBCONTEXT_ID is set but TT_RUN_SUBCONTEXT_SIZES is missing");
+
+    try {
+        m.this_subcontext_id = std::stoi(std::string(id_env));
+    } catch (const std::exception&) {
+        TT_THROW("Invalid TT_RUN_SUBCONTEXT_ID (expected integer): {}", id_env);
+    }
+    TT_FATAL(*m.this_subcontext_id >= 0, "TT_RUN_SUBCONTEXT_ID must be non-negative, got {}", *m.this_subcontext_id);
+
+    std::stringstream ss(sizes_env);
+    for (std::string tok; std::getline(ss, tok, ',');) {
+        const int sz = std::stoi(tok);
+        TT_FATAL(sz > 0, "TT_RUN_SUBCONTEXT_SIZES: sizes must be positive, got {}", sz);
+        m.subcontext_sizes.push_back(sz);
+    }
+
+    const int this_id = *m.this_subcontext_id;
+    TT_FATAL(
+        this_id < static_cast<int>(m.subcontext_sizes.size()),
+        "TT_RUN_SUBCONTEXT_ID {} out of range for {} sub-contexts",
+        this_id,
+        m.subcontext_sizes.size());
+
+    int sum_sizes = 0;
+    for (int s : m.subcontext_sizes) {
+        sum_sizes += s;
+    }
+    TT_FATAL(
+        sum_sizes == job_world_size,
+        "TT_RUN_SUBCONTEXT_SIZES sum {} does not match MPI_COMM_WORLD size {}",
+        sum_sizes,
+        job_world_size);
+
+    // world_rank_prefix[i] = sum(subcontext_sizes[0..i-1]) so local rank L in sub-context i maps to
+    // MPI world rank world_rank_prefix[i] + L (tt-run merges sub-contexts as contiguous world blocks).
+    m.world_rank_prefix.assign(m.subcontext_sizes.size(), 0);
+    for (std::size_t i = 1; i < m.subcontext_sizes.size(); ++i) {
+        m.world_rank_prefix[i] = m.world_rank_prefix[i - 1] + m.subcontext_sizes[i - 1];
+    }
+    return m;
+}
+
+}  // namespace
 
 /* ----------------------------- helpers ---------------------------------- */
 
@@ -56,26 +149,6 @@ constexpr MPI_Datatype dtype_to_mpi(DType dt) noexcept {
         case DType::COMPLEX_DOUBLE: return MPI_C_DOUBLE_COMPLEX;
     }
     return MPI_DATATYPE_NULL;
-}
-
-constexpr inline int mpi_dtype_size(DType dt) noexcept {
-    switch (dt) {
-        case DType::INT8:
-        case DType::UINT8:
-        case DType::BOOL:
-        case DType::BYTE: return 1;
-        case DType::INT16:
-        case DType::UINT16: return 2;
-        case DType::INT32:
-        case DType::UINT32:
-        case DType::FLOAT32: return 4;
-        case DType::INT64:
-        case DType::UINT64:
-        case DType::FLOAT64: return 8;
-        case DType::COMPLEX_FLOAT: return 8;
-        case DType::COMPLEX_DOUBLE: return 16;
-    }
-    return 0;
 }
 
 inline void check_size_fits_int(std::size_t n) {
@@ -152,7 +225,18 @@ void MPIRequest::cancel() {
         return;
     }
     MPI_CHECK(MPI_Cancel(&req_));
-    MPI_CHECK(MPI_Request_free(&req_));
+    switch (kind_) {
+        case Kind::Recv:
+            // Per MPI-3.1 §3.8.4, MPI_Wait after MPI_Cancel on an irecv completes locally and
+            // guarantees MPI will not write to the receive buffer after cancel() returns.
+            MPI_CHECK(MPI_Wait(&req_, MPI_STATUS_IGNORE));
+            break;
+        case Kind::Send:
+            // Cancelling an isend is not guaranteed local, so MPI_Wait could block if the peer never posts a matching
+            // recv. We simply free the request here to avoid blocking.
+            MPI_CHECK(MPI_Request_free(&req_));
+            break;
+    }
     done_ = true;
 }
 
@@ -162,48 +246,140 @@ bool MPIRequest::active() const { return !done_; }
 
 inline void init_env(int& argc, char**& argv) {
     static std::once_flag mpi_once;
+    static int provided_thread_level = MPI_THREAD_SINGLE;
 
     std::call_once(mpi_once, [&] {
+        // A second MPI_Init aborts the process, so a runtime that something else in the process started is reused.
+        // Whoever called MPI_Init owns MPI_Finalize; registering ours as well would finalize twice.
+        int already_initialized = 0;
+        MPI_Initialized(&already_initialized);
+        if (already_initialized != 0) {
+            TT_FATAL(!was_mpi_finalized(), "MPI was initialized and then finalized before TT-Metal could use it");
+            MPI_Query_thread(&provided_thread_level);
+            return;
+        }
+
         int provided = 0;
         if (MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided) != MPI_SUCCESS) {
             TT_THROW("MPI_Init_thread failed");
         }
+        provided_thread_level = provided;
 
         // Ensure MPI_Finalize is called when the program exits
         std::atexit([] { MPI_Finalize(); });
     });
+
+    // Validate AFTER the once-block completes: MPI is initialized exactly once and, when TT-Metal started
+    // it, the finalizer is registered even when we reject the runtime. The Python bindings release the GIL around
+    // barrier / send_bytes / recv_bytes and the host-socket calls, so several Python threads may be
+    // inside MPI at once (DFlash relay + collective teardown). That is only legal at
+    // MPI_THREAD_MULTIPLE; MPI_Init_thread may succeed while granting a weaker level.
+    TT_FATAL(
+        provided_thread_level >= MPI_THREAD_MULTIPLE,
+        "MPI runtime provided thread level {} but MPI_THREAD_MULTIPLE ({}) is required for concurrent "
+        "host-socket / barrier calls from multiple Python threads. Code that initializes MPI before TT-Metal must "
+        "request MPI_THREAD_MULTIPLE",
+        provided_thread_level,
+        static_cast<int>(MPI_THREAD_MULTIPLE));
 }
 
 void MPIContext::create(int argc, char** argv) {
-    init_env(argc, argv);
-    // it is a good idea to duplicate the world communicator
-    // don't want to rely on the global comm_world which cannot be replaced
-    current_world_ = std::make_shared<MPIContext>(MPI_COMM_WORLD)->duplicate();
-}
-
-const ContextPtr& MPIContext::get_current_world() {
-    if (!current_world_) {
-        // Default initialization of MPIContext if not already initialized
-        MPIContext::create(0, nullptr);
+    if (current_world_) {
+        return;
     }
-    return current_world_;
+    init_env(argc, argv);
+
+    ContextPtr parent = std::make_shared<MPIContext>(MPI_COMM_WORLD)->duplicate();
+    const int job_world_size = static_cast<int>(*parent->size());
+
+    g_mpi_launcher_env_layout = parse_launcher_env_layout_from_env(job_world_size);
+
+    if (g_mpi_launcher_env_layout.this_subcontext_id.has_value()) {
+        const int color = *g_mpi_launcher_env_layout.this_subcontext_id;
+        const auto mpi_parent = std::dynamic_pointer_cast<MPIContext>(parent);
+        TT_FATAL(mpi_parent != nullptr, "MPIContext::create: parent must be MPIContext");
+        int parent_rank = 0;
+        MPI_CHECK(MPI_Comm_rank(mpi_parent->comm(), &parent_rank));
+        // Key = rank on parent comm so sub-context ranks follow global (parent) order within each color.
+        current_world_ = mpi_parent->split(Color(color), Key(parent_rank));
+        TT_FATAL(
+            static_cast<int>(*current_world_->size()) ==
+                g_mpi_launcher_env_layout.subcontext_sizes[static_cast<std::size_t>(color)],
+            "MPI_Comm_split size {} does not match TT_RUN_SUBCONTEXT_SIZES[{}]={}",
+            *current_world_->size(),
+            color,
+            g_mpi_launcher_env_layout.subcontext_sizes[static_cast<std::size_t>(color)]);
+    } else {
+        current_world_ = std::move(parent);
+    }
+
+    if (!mpi_job_world_) {
+        mpi_job_world_ = std::make_shared<MPIContext>(MPI_COMM_WORLD);
+    }
 }
 
-void MPIContext::set_current_world(const ContextPtr& ctx) {
-    TT_FATAL(
-        ctx != nullptr && std::dynamic_pointer_cast<MPIContext>(ctx) != nullptr,
-        "MPIContext::set_current_world: context is not a MPIContext or a nullptr");
-    MPIContext::current_world_ = ctx;
+ContextPtr MPIContext::job_world() const {
+    // Normally created by create(). Still needed when an application initialized MPI itself and installed its
+    // own MPIContext through set_current_world() without ever calling create().
+    if (!mpi_job_world_) {
+        mpi_job_world_ = std::make_shared<MPIContext>(MPI_COMM_WORLD);
+    }
+    return mpi_job_world_;
 }
 
-bool MPIContext::is_initialized() {
+bool MPIContext::is_runtime_initialized() const {
     int is_mpi_initialized;
     MPI_CHECK(MPI_Initialized(&is_mpi_initialized));
     return is_mpi_initialized != 0;
 }
 
+std::optional<SubcontextId> MPIContext::subcontext_id() const {
+    const auto& id = g_mpi_launcher_env_layout.this_subcontext_id;
+    if (!id.has_value()) {
+        return std::nullopt;
+    }
+    return SubcontextId{*id};
+}
+
+int MPIContext::subcontext_count() const { return static_cast<int>(g_mpi_launcher_env_layout.subcontext_sizes.size()); }
+
+Size MPIContext::subcontext_size(SubcontextId subcontext_id) const {
+    const auto& L = g_mpi_launcher_env_layout;
+    TT_FATAL(
+        *subcontext_id >= 0 && *subcontext_id < static_cast<int>(L.subcontext_sizes.size()),
+        "subcontext_id {} out of range [0, {})",
+        *subcontext_id,
+        L.subcontext_sizes.size());
+    return Size(L.subcontext_sizes[*subcontext_id]);
+}
+
+ttsl::Span<const int> MPIContext::subcontext_sizes() const {
+    const auto& L = g_mpi_launcher_env_layout;
+    return {L.subcontext_sizes.data(), L.subcontext_sizes.size()};
+}
+
+Rank MPIContext::local_to_world_rank(SubcontextId subcontext_id, Rank local_rank) const {
+    const auto& L = g_mpi_launcher_env_layout;
+    TT_FATAL(
+        *subcontext_id >= 0 && *subcontext_id < static_cast<int>(L.subcontext_sizes.size()),
+        "subcontext_id {} out of range [0, {})",
+        *subcontext_id,
+        L.subcontext_sizes.size());
+    TT_FATAL(
+        *local_rank >= 0 && *local_rank < L.subcontext_sizes[*subcontext_id],
+        "local_rank {} out of range for sub-context {} (size {})",
+        *local_rank,
+        *subcontext_id,
+        L.subcontext_sizes[*subcontext_id]);
+    // World rank = start of this sub-context's block + offset within that block.
+    return Rank{L.world_rank_prefix[*subcontext_id] + *local_rank};
+}
+
 MPIContext::MPIContext(MPI_Comm comm) : comm_(comm) {
     MPI_Comm_set_errhandler(comm_, MPI_ERRORS_RETURN);  // don't abort on error
+    // Cache the comm's process group for MPI_Group_incl / MPI_Group_translate_ranks (create_sub_context,
+    // translate_ranks_to_other_ctx). Without a stored group those paths would need ad-hoc Comm_group + free
+    // at every call. Omitting MPI_Group_free in ~MPIContext leaks one MPI_Group per wrapper instance.
     MPI_CHECK(MPI_Comm_group(comm_, &group_));
     MPI_CHECK(MPI_Comm_rank(comm_, &rank_));
     MPI_CHECK(MPI_Comm_size(comm_, &size_));
@@ -224,45 +400,45 @@ void MPIContext::barrier() const { MPI_CHECK(MPI_Barrier(comm_)); }
 
 /* ---- point‑to‑point ---------------------------------------------------- */
 
-void MPIContext::send(tt::stl::Span<std::byte> buf, Rank dest, Tag tag) const {
+void MPIContext::send(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_CHECK(MPI_Send(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_));
 }
 
-void MPIContext::ssend(tt::stl::Span<std::byte> buf, Rank dest, Tag tag) const {
+void MPIContext::ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_CHECK(MPI_Ssend(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_));
 }
 
-void MPIContext::recv(tt::stl::Span<std::byte> buf, Rank src, Tag tag) const {
+void MPIContext::recv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_CHECK(MPI_Recv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, MPI_STATUS_IGNORE));
 }
 
-RequestPtr MPIContext::isend(tt::stl::Span<std::byte> buf, Rank dest, Tag tag) const {
+RequestPtr MPIContext::isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Isend(
         const_cast<std::byte*>(buf.data()), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
-    return std::make_shared<MPIRequest>(req);
+    return std::make_shared<MPIRequest>(req, MPIRequest::Kind::Send);
 }
 
-RequestPtr MPIContext::irecv(tt::stl::Span<std::byte> buf, Rank src, Tag tag) const {
+RequestPtr MPIContext::irecv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Irecv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, &req));
-    return std::make_shared<MPIRequest>(req);
+    return std::make_shared<MPIRequest>(req, MPIRequest::Kind::Recv);
 }
 
 /* ---- collectives ------------------------------------------------------- */
 
-void MPIContext::broadcast(tt::stl::Span<std::byte> buf, Rank root) const {
+void MPIContext::broadcast(ttsl::Span<std::byte> buf, Rank root) const {
     check_size_fits_int(buf.size());
     MPI_CHECK(MPI_Bcast(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *root, comm_));
 }
 
 void MPIContext::all_reduce(
-    tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
     check_size_fits_int(send_buf.size());
 
     TT_FATAL(
@@ -271,7 +447,7 @@ void MPIContext::all_reduce(
         send_buf.size(),
         recv_buf.size());
 
-    const int elem_size = mpi_dtype_size(dtype);  // e.g. 4 for FLOAT32
+    const int elem_size = static_cast<int>(dtype_size(dtype));  // e.g. 4 for FLOAT32
     TT_FATAL(
         send_buf.size() % elem_size == 0,
         "all_reduce: buffer size {} is not a multiple of element size {}",
@@ -287,8 +463,8 @@ void MPIContext::all_reduce(
 }
 
 void MPIContext::reduce(
-    tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf, ReduceOp op, DType dtype, Rank root) const {
-    const int elem_sz = mpi_dtype_size(dtype);
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype, Rank root) const {
+    const int elem_sz = static_cast<int>(dtype_size(dtype));
     TT_FATAL(
         send_buf.size() % elem_sz == 0,
         "reduce: send size {} not multiple of element size {}",
@@ -312,7 +488,7 @@ void MPIContext::reduce(
     MPI_CHECK(MPI_Reduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), *root, comm_));
 }
 
-void MPIContext::gather(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf, Rank root) const {
+void MPIContext::gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const {
     const int send_count = static_cast<int>(send_buf.size());
     check_size_fits_int(send_count);
 
@@ -326,7 +502,7 @@ void MPIContext::gather(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::by
     MPI_CHECK(MPI_Gather(send_buf.data(), send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, *root, comm_));
 }
 
-void MPIContext::scatter(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf, Rank root) const {
+void MPIContext::scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const {
     const int recv_count = static_cast<int>(recv_buf.size());
     check_size_fits_int(recv_count);
 
@@ -339,7 +515,7 @@ void MPIContext::scatter(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::b
     MPI_CHECK(MPI_Scatter(send_buf.data(), recv_count, MPI_CHAR, recv_buf.data(), recv_count, MPI_CHAR, *root, comm_));
 }
 
-void MPIContext::all_gather(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf) const {
+void MPIContext::all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const {
     const int send_count = static_cast<int>(send_buf.size());
     check_size_fits_int(send_count);
 
@@ -357,7 +533,7 @@ void MPIContext::all_gather(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std
     MPI_CHECK(MPI_Allgather(send_ptr, send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, comm_));
 }
 
-void MPIContext::all_to_all(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf) const {
+void MPIContext::all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const {
     const int world = *size();
 
     TT_FATAL(
@@ -380,9 +556,9 @@ void MPIContext::all_to_all(tt::stl::Span<std::byte> send_buf, tt::stl::Span<std
 }
 
 void MPIContext::reduce_scatter(
-    tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
     const int world = *size();
-    const int elem_sz = mpi_dtype_size(dtype);
+    const int elem_sz = static_cast<int>(dtype_size(dtype));
 
     TT_FATAL(
         send_buf.size() % elem_sz == 0,
@@ -420,11 +596,11 @@ void MPIContext::reduce_scatter(
 }
 
 void MPIContext::scan(
-    tt::stl::Span<std::byte> send_buf, tt::stl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
     TT_FATAL(
         send_buf.size() == recv_buf.size(), "scan: send size {} != recv size {}", send_buf.size(), recv_buf.size());
 
-    const int elem_sz = mpi_dtype_size(dtype);
+    const int elem_sz = static_cast<int>(dtype_size(dtype));
     TT_FATAL(
         send_buf.size() % elem_sz == 0,
         "scan: buffer size {} not multiple of element size {}",
@@ -448,31 +624,97 @@ ContextPtr MPIContext::duplicate() const {
 
 ContextPtr MPIContext::split(Color color, Key key) const {
     MPI_Comm split_comm;
+    if (*color == SPLIT_COLOR_UNDEFINED) {
+        color = Color(MPI_UNDEFINED);
+    }
     MPI_CHECK(MPI_Comm_split(comm_, *color, *key, &split_comm));
     return std::make_shared<MPIContext>(split_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(tt::stl::Span<int> ranks) const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+// The string tag MPI_Comm_create_from_group gets: the caller's, then a digest of the members' MPI_COMM_WORLD ranks in
+// list order. Open MPI names the group after the tag, the group's first member and its size alone, so two groups that
+// share those would meet under one name and their creations hang; with the members in the tag, each group's is its own.
+static std::string group_string_tag(std::string_view string_tag, MPI_Group group) {
+    int size = 0;
+    mpi_check(MPI_Group_size(group, &size), "MPI_Group_size");
+    std::vector<int> ranks(static_cast<std::size_t>(size));
+    std::iota(ranks.begin(), ranks.end(), 0);
+    std::vector<int> world_ranks(ranks.size());
+    MPI_Group world_group = MPI_GROUP_NULL;
+    mpi_check(MPI_Comm_group(MPI_COMM_WORLD, &world_group), "MPI_Comm_group");
+    const int rc = MPI_Group_translate_ranks(group, size, ranks.data(), world_group, world_ranks.data());
+    MPI_Group_free(&world_group);
+    mpi_check(rc, "MPI_Group_translate_ranks");
+    std::uint64_t digest = 14695981039346656037ULL;  // FNV-1a over the ranks' bytes
+    for (const int world_rank : world_ranks) {
+        for (int byte = 0; byte < 4; ++byte) {
+            digest ^= (static_cast<std::uint32_t>(world_rank) >> (8 * byte)) & 0xFFU;
+            digest *= 1099511628211ULL;
+        }
+    }
+    return fmt::format("{}#{:016x}", string_tag, digest);
+}
+#endif
+
+ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std::string_view> string_tag) const {
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
-
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
-    if (MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm) != MPI_SUCCESS) {
-        // sub_comm is not valid, we are not in the group
+    const char* call = "MPI_Comm_create_group";
+    int rc = MPI_SUCCESS;
+    if (!string_tag) {
+        rc = MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm);
+    } else {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+        // Through the runtime, not comm_ (see create_sub_context in tt-metalium/experimental/distributed_context.hpp).
+        call = "MPI_Comm_create_from_group";
+        const std::string mpi_tag = group_string_tag(*string_tag, sub_grp);
+        rc = MPI_Comm_create_from_group(sub_grp, mpi_tag.c_str(), MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
+#else
         MPI_Group_free(&sub_grp);
-        throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group failed: not in the group");
-    }
-    if (sub_comm == MPI_COMM_NULL) {
-        // we are not in the group
-        MPI_Group_free(&sub_grp);
-        throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group returned empty comm");
+        TT_THROW("MPI_Comm_create_from_group is not in this MPI library");
+#endif
     }
     MPI_Group_free(&sub_grp);
+    mpi_check(rc, call);
+    if (sub_comm == MPI_COMM_NULL) {
+        throw MPIDistributedException(rank(), MPI_ERR_GROUP, std::string(call) + " returned empty comm");
+    }
     return std::make_shared<MPIContext>(sub_comm);
 }
 
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+    check_sub_context_ranks(ranks, size(), rank());
+    return make_sub_context(ranks, std::nullopt);
+}
+
+ContextPtr MPIContext::create_tagged_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
+    // The same on every rank of the job, so every listed rank refuses alike, before any message.
+    TT_FATAL(
+        supports_tagged_sub_context(),
+        "create_sub_context with a tag needs MPI_Comm_create_from_group (MPI 4 or Open MPI 5) and a job launched by "
+        "mpirun, prterun or tt-run; use create_sub_context(ranks)");
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+    // The caller's tag, '#' and 16 hex digits, and the NUL.
+    static_assert(
+        tt::tt_metal::experimental::DistributedContext::kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
+#endif
+    return make_sub_context(ranks, string_tag);
+}
+
+bool MPIContext::supports_tagged_sub_context() const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+    // Open MPI constructs the group through the launcher's runtime, which only PRRTE (mpirun, prterun, tt-run) provides
+    // and marks with PRTE_LAUNCHED: under srun --mpi=pmix, one member is refused and the others wait forever.
+    return std::getenv("PRTE_LAUNCHED") != nullptr;
+#else
+    return false;
+#endif
+}
+
 void MPIContext::translate_ranks_to_other_ctx(
-    tt::stl::Span<int> ranks, const ContextPtr& other_ctx, tt::stl::Span<int> translated_ranks) const {
+    ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const {
     TT_FATAL(
         ranks.size() == translated_ranks.size(),
         "translate_ranks_to_other_ctx: ranks size {} != translated_ranks size {}",
@@ -503,7 +745,7 @@ void MPIContext::revoke_and_shrink() {
 
     MPI_Comm_set_errhandler(new_comm, MPI_ERRORS_RETURN);
 
-    // overall probably I don't neet MPI_CHECK, we are recovering here. If we cannot recover, we should abort
+    // overall probably I don't need MPI_CHECK, we are recovering here. If we cannot recover, we should abort
     // and not throw an exception.
     int new_rank = 0;
     int new_size = 0;
@@ -548,9 +790,20 @@ MPIContext::~MPIContext() {
     if (was_mpi_finalized()) {
         return;  // MPI_Finalize() already called
     }
-    if (comm_ != MPI_COMM_WORLD && comm_ != MPI_COMM_NULL) {
+    // comm_ vs group_: different object types. MPI_COMM_WORLD is predefined at MPI_Init; MPI_Finalize tears
+    // down the whole runtime — never MPI_Comm_free(MPI_COMM_WORLD). MPI_Comm_group(comm_, &group_) allocates
+    // a separate MPI_Group (same process set as comm_) that we own and must MPI_Group_free — not the comm.
+    // group_ is kept for APIs that take MPI_Group (e.g. Group_incl, translate_ranks).
+    if (group_ != MPI_GROUP_NULL) {
         MPI_Group_free(&group_);
+        group_ = MPI_GROUP_NULL;
+    }
+    // Omitting Group_free above (or dropping group_ without redesign) leaks one MPI_Group per context — handle
+    // growth and possible resource exhaustion in long-lived or many-context workloads.
+    // Only Comm_dup / Comm_split / … handles; never MPI_COMM_WORLD or MPI_COMM_NULL.
+    if (comm_ != MPI_COMM_WORLD && comm_ != MPI_COMM_NULL) {
         MPI_Comm_free(&comm_);
+        comm_ = MPI_COMM_NULL;
     }
 }
 }  // namespace tt::tt_metal::distributed::multihost

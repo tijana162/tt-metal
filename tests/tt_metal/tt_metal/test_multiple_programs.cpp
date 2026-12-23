@@ -1,59 +1,38 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "common/device_fixture.hpp"
+
 #include <chrono>
-#include <errno.h>
-#include <fmt/base.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <algorithm>
-#include <cstring>
-#include <exception>
-#include <iterator>
+#include <cstdint>
 #include <map>
-#include <memory>
 #include <string>
 #include <tuple>
-#include <type_traits>
-#include <utility>
-#include <variant>
 #include <vector>
 
-#include <tt-metalium/assert.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/data_types.hpp>
-#include "hostdevcommon/kernel_structs.h"
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt_stl/span.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "impl/program/program_impl.hpp"
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
-
-namespace tt {
-namespace tt_metal {
-class IDevice;
-}  // namespace tt_metal
-}  // namespace tt
 
 using std::vector;
 using namespace tt;
+using namespace tt::tt_metal;
+
+// Named (not anonymous) so helper names cannot collide with other tests in the unity build.
+namespace test_multiple_programs_ns {
 
 struct BinaryOpType {
     enum Enum { ADD = 0, SUB = 1, MUL = 2 };
-    static vector<Enum> all() { return {ADD, SUB, MUL}; }
 };
 
 std::map<std::string, std::string> get_defines(BinaryOpType::Enum op_type) {
-    // TODO(AP): remove duplication
     std::map<std::string, std::string> defines;
     std::string op_name, op_binary_type;
     switch (op_type) {
@@ -71,287 +50,280 @@ std::map<std::string, std::string> get_defines(BinaryOpType::Enum op_type) {
             break;
         default: TT_THROW("Undefined op type");
     }
-    defines["ELTWISE_OP"] = op_name.c_str();
-    defines["ELTWISE_OP_TYPE"] = op_binary_type.c_str();
+    defines["ELTWISE_OP"] = op_name;
+    defines["ELTWISE_OP_TYPE"] = op_binary_type;
     return defines;
 }
 
-std::tuple<tt_metal::Program, tt_metal::KernelHandle, tt_metal::KernelHandle> setup_program_one(
-    tt_metal::IDevice* device, const CoreCoord& core, uint32_t single_tile_size) {
-    tt_metal::Program program = tt_metal::CreateProgram();
+const DFBSpecName IN0_DFB{"in0_dfb"};
+const DFBSpecName IN1_DFB{"in1_dfb"};
+const DFBSpecName IN2_DFB{"in2_dfb"};
+const DFBSpecName OUT_DFB{"out_dfb"};
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
 
-    uint32_t src0_cb_index = 0;
-    uint32_t num_input_tiles = 2;
-    tt_metal::CircularBufferConfig cb_src0_config =
-        tt_metal::CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, single_tile_size);
-    auto cb_src0 = tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
-
-    uint32_t src1_cb_index = 1;
-    tt_metal::CircularBufferConfig cb_src1_config =
-        tt_metal::CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, single_tile_size);
-    auto cb_src1 = tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
-
-    uint32_t ouput_cb_index = tt::CBIndex::c_16;
-    uint32_t num_output_tiles = 2;
-    tt_metal::CircularBufferConfig cb_output_config =
-        tt_metal::CircularBufferConfig(
-            num_output_tiles * single_tile_size, {{ouput_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(ouput_cb_index, single_tile_size);
-    auto cb_output = tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    auto binary_reader_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-    auto unary_writer_kernel = tt_metal::CreateKernel(
-        program,
-        "tt_metal/kernels/dataflow/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    vector<uint32_t> compute_kernel_args = {};
-    std::map<std::string, std::string> binary_defines = get_defines(BinaryOpType::ADD);
-    binary_defines["ELTWISE_OP"] = "add_tiles";
-    auto eltwise_binary_kernel = tt_metal::CreateKernel(
-        program,
-        "tt_metal/kernels/compute/eltwise_binary.cpp",
-        core,
-        tt_metal::ComputeConfig{.compile_args = compute_kernel_args, .defines = binary_defines});
-
-    SetRuntimeArgs(program, eltwise_binary_kernel, core, {1, 1});
-
-    return {std::move(program), binary_reader_kernel, unary_writer_kernel};
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it and only needs
+// the DFB implicit sync off because the kernels use explicit reserve/push/wait/pop.
+DataMovementHardwareConfig make_dm_config(tt::ARCH arch, DataMovementProcessor processor, NOC noc) {
+    if (arch == tt::ARCH::QUASAR) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
 }
 
-std::tuple<tt_metal::Program, tt_metal::KernelHandle, tt_metal::KernelHandle> setup_program_two(
-    tt_metal::IDevice* device, const CoreCoord& core, uint32_t single_tile_size) {
-    tt_metal::Program program = tt_metal::CreateProgram();
+DataflowBufferSpec make_dfb_spec(const DFBSpecName& name, uint32_t num_entries, uint32_t single_tile_size) {
+    return DataflowBufferSpec{
+        .unique_id = name,
+        .entry_size = single_tile_size,
+        .num_entries = num_entries,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
+}
 
-    uint32_t src0_cb_index = 0;
-    uint32_t num_input_tiles = 2;
-    tt_metal::CircularBufferConfig cb_src0_config =
-        tt_metal::CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, single_tile_size);
-    auto cb_src0 = tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
+KernelSpec::DFBBinding make_dfb_binding(const DFBSpecName& name, const char* accessor, DFBEndpointType endpoint) {
+    return KernelSpec::DFBBinding{
+        .dfb_spec_name = name,
+        .accessor_name = accessor,
+        .endpoint_type = endpoint,
+        .access_pattern = DFBAccessPattern::STRIDED,
+    };
+}
 
-    uint32_t src1_cb_index = 1;
-    tt_metal::CircularBufferConfig cb_src1_config =
-        tt_metal::CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, single_tile_size);
-    auto cb_src1 = tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
+// Program one: eltwise binary add. Reader -> compute -> writer.
+Program setup_program_one(distributed::MeshDevice& mesh_device, const NodeCoord& node, uint32_t single_tile_size) {
+    const auto arch = mesh_device.arch();
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
 
-    uint32_t ouput_cb_index = tt::CBIndex::c_16;
-    uint32_t num_output_tiles = 2;
-    tt_metal::CircularBufferConfig cb_output_config =
-        tt_metal::CircularBufferConfig(
-            num_output_tiles * single_tile_size, {{ouput_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(ouput_cb_index, single_tile_size);
-    auto cb_output = tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    auto mm_reader_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_small_block.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-    auto unary_writer_kernel = tt_metal::CreateKernel(
-        program,
-        "tt_metal/kernels/dataflow/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    vector<uint32_t> compute_kernel_args = {
-        1,  // block_tile_dim
-        1,  // dst_tile_rows
-        1,  // dst_tile_cols
-        1,  // block_cnt
-        1,  // in0_block_tile_cnt
-        1,  // in1_block_tile_cnt
-        1   // out_block_tile_cnt
+    // The eltwise binary kernel always declares an in2 accessor, so in2 is bound (unused) on both ends.
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings =
+            {make_dfb_binding(IN0_DFB, "in0", PRODUCER),
+             make_dfb_binding(IN1_DFB, "in1", PRODUCER),
+             make_dfb_binding(IN2_DFB, "in2", PRODUCER)},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"src0_addr", "src0_bank_id", "src1_addr", "src1_bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
     };
 
-    auto mm_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/matmul.cpp",
-        core,
-        tt_metal::ComputeConfig{.compile_args = compute_kernel_args});
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+    };
 
-    return {std::move(program), mm_reader_kernel, unary_writer_kernel};
+    KernelSpec::CompilerOptions::Defines binary_defines;
+    for (const auto& [name, value] : get_defines(BinaryOpType::ADD)) {
+        binary_defines.emplace(name, value);
+    }
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = binary_defines},
+        .dfb_bindings =
+            {make_dfb_binding(IN0_DFB, "in0", CONSUMER),
+             make_dfb_binding(IN1_DFB, "in1", CONSUMER),
+             make_dfb_binding(IN2_DFB, "in2", CONSUMER),
+             make_dfb_binding(OUT_DFB, "out", PRODUCER)},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt", "per_core_block_size", "acc_to_dst"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+
+    WorkUnitSpec wu{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node};
+    ProgramSpec spec{
+        .name = "multiple_programs_eltwise_binary",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers =
+            {make_dfb_spec(IN0_DFB, 2, single_tile_size),
+             make_dfb_spec(IN1_DFB, 2, single_tile_size),
+             make_dfb_spec(IN2_DFB, 2, single_tile_size),
+             make_dfb_spec(OUT_DFB, 2, single_tile_size)},
+        .work_units = {wu},
+    };
+    return Program(mesh_device, spec);
+}
+
+// Program two: matmul. Reader -> compute -> writer.
+Program setup_program_two(distributed::MeshDevice& mesh_device, const NodeCoord& node, uint32_t single_tile_size) {
+    const auto arch = mesh_device.arch();
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
+
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_small_block.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {make_dfb_binding(IN0_DFB, "in0", PRODUCER), make_dfb_binding(IN1_DFB, "in1", PRODUCER)},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"src0_addr", "src0_bank_id", "src1_addr", "src1_bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+    };
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+    };
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_dfb_named_args.cpp",
+        .num_threads = 1,
+        .dfb_bindings =
+            {make_dfb_binding(IN0_DFB, "in0", CONSUMER),
+             make_dfb_binding(IN1_DFB, "in1", CONSUMER),
+             make_dfb_binding(OUT_DFB, "out", PRODUCER)},
+        .compile_time_args =
+            {{"block_tile_dim", 1u},
+             {"dst_tile_rows", 1u},
+             {"dst_tile_cols", 1u},
+             {"block_cnt", 1u},
+             {"in0_block_tile_cnt", 1u},
+             {"in1_block_tile_cnt", 1u},
+             {"out_block_tile_cnt", 1u}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+
+    WorkUnitSpec wu{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node};
+    ProgramSpec spec{
+        .name = "multiple_programs_matmul",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers =
+            {make_dfb_spec(IN0_DFB, 2, single_tile_size),
+             make_dfb_spec(IN1_DFB, 2, single_tile_size),
+             make_dfb_spec(OUT_DFB, 2, single_tile_size)},
+        .work_units = {wu},
+    };
+    return Program(mesh_device, spec);
 }
 
 void write_program_runtime_args_to_device(
-    tt_metal::IDevice* device,
-    tt_metal::Program& program,
-    tt_metal::KernelHandle reader_kernel_id,
-    tt_metal::KernelHandle writer_kernel_id,
-    const CoreCoord& core,
+    Program& program,
+    const NodeCoord& node,
     uint32_t num_tiles,
-    tt_metal::Buffer& src0_dram_buffer,
-    tt_metal::Buffer& src1_dram_buffer,
-    tt_metal::Buffer& dst_dram_buffer) {
-    tt_metal::SetRuntimeArgs(
-        program,
-        reader_kernel_id,
-        core,
-        {src0_dram_buffer.address(), (uint32_t)0, src1_dram_buffer.address(), (uint32_t)0, num_tiles});
-
-    tt_metal::SetRuntimeArgs(program, writer_kernel_id, core, {dst_dram_buffer.address(), (uint32_t)0, num_tiles});
+    distributed::MeshBuffer& src0_dram_buffer,
+    distributed::MeshBuffer& src1_dram_buffer,
+    distributed::MeshBuffer& dst_dram_buffer,
+    bool is_eltwise_binary) {
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"src0_addr", static_cast<uint32_t>(src0_dram_buffer.address())},
+                 {"src0_bank_id", 0u},
+                 {"src1_addr", static_cast<uint32_t>(src1_dram_buffer.address())},
+                 {"src1_bank_id", 0u},
+                 {"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst_addr", static_cast<uint32_t>(dst_dram_buffer.address())},
+                 {"bank_id", 0u},
+                 {"num_tiles", num_tiles}}),
+        },
+    };
+    if (is_eltwise_binary) {
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+            .kernel = COMPUTE,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node, {{"per_core_block_cnt", 1u}, {"per_core_block_size", 1u}, {"acc_to_dst", 0u}}),
+        });
+    } else {
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE});
+    }
+    program.set_program_run_args(params);
 }
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // 1. First program runs eltwise binary on logical core {0, 0}
 // 2. Host read the results from eltwise binary
 // 3. Second program runs matmul, using results from step 2 as input activation
 //////////////////////////////////////////////////////////////////////////////////////////
-int main(int argc, char** argv) {
-    bool pass = true;
+TEST_F(UnitMeshFixture, MultiplePrograms) {
+    const NodeCoord node{0, 0};
+    uint32_t single_tile_size = 2 * 1024;
+    uint32_t num_tiles = 1;
 
-    auto slow_dispatch_mode = getenv("TT_METAL_SLOW_DISPATCH_MODE");
-    TT_FATAL(slow_dispatch_mode, "This test only supports TT_METAL_SLOW_DISPATCH_MODE");
+    uint32_t dram_buffer_size = single_tile_size * num_tiles;
+    distributed::DeviceLocalBufferConfig dram_config{.page_size = dram_buffer_size, .buffer_type = BufferType::DRAM};
+    distributed::ReplicatedBufferConfig buffer_config{.size = dram_buffer_size};
 
-    try {
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Device Setup
-        ////////////////////////////////////////////////////////////////////////////
-        int device_id = 0;
-        tt_metal::IDevice* device = tt_metal::CreateDevice(device_id);
+    auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, &this->device());
+    auto src1_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, &this->device());
+    auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, &this->device());
 
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Application Setup
-        ////////////////////////////////////////////////////////////////////////////
-        CoreCoord core = {0, 0};
-        uint32_t single_tile_size = 2 * 1024;
-        uint32_t num_tiles = 1;
+    Program program1 = setup_program_one(this->device(), node, single_tile_size);
+    Program program2 = setup_program_two(this->device(), node, single_tile_size);
 
-        uint32_t dram_buffer_size =
-            single_tile_size * num_tiles;  // num_tiles of FP16_B, hard-coded in the reader/writer kernels
-        tt_metal::InterleavedBufferConfig dram_config{
-            .device = device,
-            .size = dram_buffer_size,
-            .page_size = dram_buffer_size,
-            .buffer_type = tt_metal::BufferType::DRAM};
+    // Execute Program One
+    SHAPE shape = {1, 1, 32, 32};
+    tt::deprecated::Tensor<bfloat16> src0_tensor = tt::deprecated::initialize_tensor<bfloat16>(
+        shape, tt::deprecated::Initialize::RANDOM, 0, 100, std::chrono::system_clock::now().time_since_epoch().count());
+    auto src0_activations_tile_layout =
+        convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(src0_tensor.get_values()));
+    auto src0_activations = pack_bfloat16_vec_into_uint32_vec(src0_activations_tile_layout);
+    slow_dispatch::WriteToBuffer(*src0_dram_buffer, src0_activations);
 
-        auto src0_dram_buffer = CreateBuffer(dram_config);
-        auto src1_dram_buffer = CreateBuffer(dram_config);
-        auto dst_dram_buffer = CreateBuffer(dram_config);
+    tt::deprecated::Tensor<bfloat16> src1_tensor = tt::deprecated::initialize_tensor<bfloat16>(
+        shape, tt::deprecated::Initialize::ZEROS, 0, 100, std::chrono::system_clock::now().time_since_epoch().count());
+    auto src1_activations_tile_layout =
+        convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(src1_tensor.get_values()));
+    auto src1_activations = pack_bfloat16_vec_into_uint32_vec(src1_activations_tile_layout);
+    slow_dispatch::WriteToBuffer(*src1_dram_buffer, src1_activations);
 
-        auto [program1, reader1_kernel_id, writer1_kernel_id] = setup_program_one(device, core, single_tile_size);
+    write_program_runtime_args_to_device(
+        program1, node, num_tiles, *src0_dram_buffer, *src1_dram_buffer, *dst_dram_buffer, /*is_eltwise_binary=*/true);
 
-        auto [program2, reader2_kernel_id, writer2_kernel_id] = setup_program_two(device, core, single_tile_size);
+    LaunchProgram(this->device(), std::move(program1));
 
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Compile Applications
-        ////////////////////////////////////////////////////////////////////////////
+    std::vector<uint32_t> intermediate_result_vec;
+    slow_dispatch::ReadFromBuffer(*dst_dram_buffer, intermediate_result_vec);
 
-        // Both programs use the same CB addresses but they can be compiled one after
-        // the other because they use the same data formats
+    // Validate Intermediate Result
+    EXPECT_EQ(src0_activations, intermediate_result_vec) << "Eltwise binary did not produce expected result";
 
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Execute Program One
-        ////////////////////////////////////////////////////////////////////////////
-        SHAPE shape = {1, 1, 32, 32};
-        tt::deprecated::Tensor<bfloat16> src0_tensor = tt::deprecated::initialize_tensor<bfloat16>(
-            shape,
-            tt::deprecated::Initialize::RANDOM,
-            0,
-            100,
-            std::chrono::system_clock::now().time_since_epoch().count());
-        auto src0_activations_tile_layout =
-            convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(src0_tensor.get_values()));
-        auto src0_activations = pack_bfloat16_vec_into_uint32_vec(src0_activations_tile_layout);
-        tt_metal::detail::WriteToBuffer(src0_dram_buffer, src0_activations);
+    // Execute Program Two - matmul with identity
+    auto identity = create_identity_matrix(32, 32, 32);
+    auto weights_tile_layout = convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(identity));
+    auto weights = pack_bfloat16_vec_into_uint32_vec(weights_tile_layout);
+    slow_dispatch::WriteToBuffer(*src1_dram_buffer, weights);
 
-        tt::deprecated::Tensor<bfloat16> src1_tensor = tt::deprecated::initialize_tensor<bfloat16>(
-            shape,
-            tt::deprecated::Initialize::ZEROS,
-            0,
-            100,
-            std::chrono::system_clock::now().time_since_epoch().count());
-        auto src1_activations_tile_layout =
-            convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(src1_tensor.get_values()));
-        auto src1_activations = pack_bfloat16_vec_into_uint32_vec(src1_activations_tile_layout);
-        tt_metal::detail::WriteToBuffer(src1_dram_buffer, src1_activations);
+    write_program_runtime_args_to_device(
+        program2, node, num_tiles, *src0_dram_buffer, *src1_dram_buffer, *dst_dram_buffer, /*is_eltwise_binary=*/false);
 
-        write_program_runtime_args_to_device(
-            device,
-            program1,
-            reader1_kernel_id,
-            writer1_kernel_id,
-            core,
-            num_tiles,
-            *src0_dram_buffer,
-            *src1_dram_buffer,
-            *dst_dram_buffer);
+    LaunchProgram(this->device(), std::move(program2));
 
-        tt_metal::detail::LaunchProgram(device, program1);
+    std::vector<uint32_t> result_vec;
+    slow_dispatch::ReadFromBuffer(*dst_dram_buffer, result_vec);
 
-        std::vector<uint32_t> intermediate_result_vec;
-        tt_metal::detail::ReadFromBuffer(dst_dram_buffer, intermediate_result_vec);
-
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Validatie Intermediate Result
-        ////////////////////////////////////////////////////////////////////////////
-        pass &= (src0_activations == intermediate_result_vec);  // src1 is ZEROS
-        if (pass) {
-            log_info(LogTest, "Eltwise binary ran successfully");
-        } else {
-            log_error(LogTest, "Eltwise binary did not run sucessfully!");
-        }
-
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Execute Program Two
-        ////////////////////////////////////////////////////////////////////////////
-        // Write matmul weights to DRAM
-        auto identity = create_identity_matrix(32, 32, 32);  // bflaot16 32x32 identity
-        auto weights_tile_layout = convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(identity));
-        auto weights = pack_bfloat16_vec_into_uint32_vec(weights_tile_layout);
-        tt_metal::detail::WriteToBuffer(src1_dram_buffer, weights);
-
-        write_program_runtime_args_to_device(
-            device,
-            program2,
-            reader2_kernel_id,
-            writer2_kernel_id,
-            core,
-            num_tiles,
-            *src0_dram_buffer,
-            *src1_dram_buffer,
-            *dst_dram_buffer);
-
-        tt_metal::detail::LaunchProgram(device, program2);
-
-        std::vector<uint32_t> result_vec;
-        tt_metal::detail::ReadFromBuffer(dst_dram_buffer, result_vec);
-
-        ////////////////////////////////////////////////////////////////////////////
-        //                      Validation & Teardown
-        ////////////////////////////////////////////////////////////////////////////
-        pass &= (intermediate_result_vec == result_vec);  // src1 is identity matrix
-
-        pass &= tt_metal::CloseDevice(device);
-
-    } catch (const std::exception& e) {
-        pass = false;
-        // Capture the exception error message
-        log_error(LogTest, "{}", e.what());
-        // Capture system call errors that may have returned from driver/kernel
-        log_error(LogTest, "System error message: {}", std::strerror(errno));
-    }
-
-    if (pass) {
-        log_info(LogTest, "Test Passed");
-    } else {
-        TT_THROW("Test Failed");
-    }
-
-    TT_FATAL(pass, "Error");
-
-    return 0;
+    // Validate - matmul with identity should give same result
+    EXPECT_EQ(intermediate_result_vec, result_vec);
 }
+
+}  // namespace test_multiple_programs_ns

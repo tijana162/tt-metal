@@ -1,69 +1,76 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/move/move.hpp"
 
 #include "device/move_device_operation.hpp"
-#include "ttnn/common/queue_id.hpp"
-#include "ttnn/decorators.hpp"
-#include "ttnn/run_operation.hpp"
+#include "ttnn/operation.hpp"
 #include "ttnn/distributed/api.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
-#include <tt-metalium/hal.hpp>
+#include <algorithm>
+
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
 namespace ttnn::operations::data_movement {
 
-bool can_deallocate(const Tensor& input_tensor) {
-    return std::visit(
-        [&input_tensor](auto&& storage) {
-            using T = std::decay_t<decltype(storage)>;
-            if constexpr (std::is_same_v<T, DeviceStorage>) {
-                return storage.mesh_buffer.use_count() == 1;
-            } else {
-                return false;
-            }
-        },
-        input_tensor.storage());
+/**
+ * @brief Creates a ghost tensor (an allocated tensor that does not own the underlying device memory)
+ * before deallocation to avoid passing deallocated tensor through the TTNN infrastructure.
+ *
+ * @param input_tensor The input tensor to create a ghost copy from.
+ * @return Tensor The created ghost tensor.
+ */
+Tensor create_ghost_tensor(const Tensor& input_tensor) {
+    const auto& mesh_buffer = input_tensor.mesh_buffer();
+    auto ghost_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create_view(
+        mesh_buffer, mesh_buffer.device_local_config(), mesh_buffer.device(), mesh_buffer.address());
+    return Tensor(mesh_tensor_from_buffer_with_topology(
+        std::move(*ghost_mesh_buffer), input_tensor.tensor_spec(), input_tensor.tensor_topology()));
 }
 
-static inline Tensor move(QueueId queue_id, const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
+inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
     TT_ASSERT(input_tensor.is_allocated(), "Expected input tensor to be allocated");
-    auto input_mem_config = input_tensor.memory_config();
-    auto input_address = input_tensor.buffer()->address();
-    auto output_mem_config = mem_config.value_or(input_mem_config);
 
-    if (not can_deallocate(input_tensor)) {
+    // Construct a ghost tensor so we can pass an deallocated tensor through the TTNN infrastructure.
+    auto ghost_input_tensor = create_ghost_tensor(input_tensor);
+    const_cast<Tensor&>(input_tensor).deallocate(/* force = */ false);
+    if (input_tensor.is_allocated()) {
         // TODO: Should this throw error?
         return input_tensor;
     }
-    // Special handling for Mesh vs single device. Needs to be consolidated after full
-    // migration
-    if (input_tensor.device_storage().mesh_buffer) {
-        input_tensor.device_storage().mesh_buffer->deallocate();
-    } else {
-        DeallocateBuffer(*input_tensor.buffer());
+
+    auto input_address = ghost_input_tensor.mesh_buffer().address();
+    tt::tt_metal::TensorSpec output_tensor_spec = ghost_input_tensor.tensor_spec();
+    const auto& input_mem_config = ghost_input_tensor.memory_config();
+
+    if (mem_config) {
+        output_tensor_spec = tt::tt_metal::TensorSpec(
+            output_tensor_spec.logical_shape(),
+            tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+                output_tensor_spec.tensor_layout().get_data_type(),
+                output_tensor_spec.tensor_layout().get_page_config(),
+                *mem_config,
+                output_tensor_spec.tensor_layout().get_alignment()));
     }
 
-    auto output_tensor = create_device_tensor(
-        TensorSpec(
-            input_tensor.logical_shape(),
-            TensorLayout::fromPaddedShape(
-                input_tensor.dtype(),
-                PageConfig(input_tensor.layout()),
-                output_mem_config,
-                input_tensor.logical_shape(),
-                input_tensor.padded_shape())),
-        input_tensor.device());
+    auto output_tensor = create_device_tensor(output_tensor_spec, ghost_input_tensor.device());
+    auto output_mem_config = output_tensor.memory_config();
 
     // get_parallelization_strategy
     bool move_within_same_mem_space = input_mem_config.buffer_type() == output_mem_config.buffer_type();
 
     // A tensor moved within L1 it is meant to reallocate at higher addresses and a tensor moved within DRAM is meant to
     // reallocate at lower addresses If the tensor is not allocated in a new address, there is no need to move the data
-    if (move_within_same_mem_space and input_address == output_tensor.buffer()->address()) {
+    if (move_within_same_mem_space and input_address == output_tensor.mesh_buffer().address()) {
         log_debug(
             tt::LogOp,
             "WARNING: No space to move the tensor. Move op's input address and output address are equal: {}",
@@ -73,63 +80,107 @@ static inline Tensor move(QueueId queue_id, const Tensor& input_tensor, const st
 
     // Input and output addresses won't overlap if they are in different memory substrates
     bool non_overlap = not move_within_same_mem_space;
-    const auto num_banks = input_tensor.device()->allocator()->get_num_banks(output_tensor.buffer()->buffer_type());
-    uint32_t size_per_bank = tt::tt_metal::detail::SizeBytesPerBank(
-        output_tensor.buffer()->size(),
-        output_tensor.buffer()->page_size(),
+    const auto num_banks =
+        ghost_input_tensor.device()->allocator()->get_num_banks(output_tensor.memory_config().buffer_type());
+    uint32_t size_per_bank = tt::tt_metal::detail::calculate_bank_size_spread(
+        output_tensor.mesh_buffer().device_local_size(),
+        output_tensor.mesh_buffer().page_size(),
         num_banks,
-        output_tensor.buffer()->alignment());
+        output_tensor.mesh_buffer().alignment());
 
     // If input and output buffers overlap, input has to be copied into circular buffer before writing to output
     // Only compute with storage cores allow CBs to be created
-    auto compute_with_storage_grid_size = input_tensor.device()->compute_with_storage_grid_size();
+    auto compute_with_storage_grid_size = ghost_input_tensor.device()->compute_with_storage_grid_size();
     const auto num_l1_banks = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
-    uint32_t size_per_l1_bank = tt::tt_metal::detail::SizeBytesPerBank(
-        output_tensor.buffer()->size(), output_tensor.buffer()->page_size(), num_l1_banks, hal::get_l1_alignment());
+    uint32_t size_per_l1_bank = tt::tt_metal::detail::calculate_bank_size_spread(
+        output_tensor.mesh_buffer().device_local_size(),
+        output_tensor.mesh_buffer().page_size(),
+        num_l1_banks,
+        std::max(
+            {tt::tt_metal::experimental::get_device_properties(*ghost_input_tensor.device()).node_local_mem_alignment(),
+             ghost_input_tensor.buffer()->alignment(),
+             output_tensor.buffer()->alignment()}));
 
     if (move_within_same_mem_space) {
         switch (input_mem_config.buffer_type()) {
             // If DRAM, inverse logic because memory is allocated bottom up
             case tt::tt_metal::BufferType::DRAM: {
-                non_overlap = output_tensor.buffer()->address() + size_per_bank <= input_address;
+                non_overlap = output_tensor.mesh_buffer().address() + size_per_bank <= input_address;
             } break;
             case tt::tt_metal::BufferType::L1: {
-                non_overlap = input_address + size_per_bank <= output_tensor.buffer()->address();
+                non_overlap = input_address + size_per_bank <= output_tensor.mesh_buffer().address();
             } break;
             default: break;
         }
     }
 
-    bool fits_in_cb =
-        (output_tensor.device()->allocator()->get_base_allocator_addr(HalMemType::L1) + size_per_l1_bank) <=
-        (output_mem_config.buffer_type() == tt::tt_metal::BufferType::L1 ? output_tensor.buffer()->address()
-                                                                         : output_tensor.device()->l1_size_per_core());
+    const uint32_t l1_base_addr = ttnn::prim::move_l1_program_local_base(output_tensor);
+    const uint32_t cb_limit = ttnn::prim::move_l1_cb_limit(ghost_input_tensor, output_tensor);
+    bool fits_in_cb = (l1_base_addr + size_per_l1_bank) <= cb_limit;
 
-    MoveOpParallelizationStrategy move_op_parallelization_strategy = MoveOpParallelizationStrategy::MULTI_CORE;
-    if ((not non_overlap) and fits_in_cb and compute_with_storage_grid_size.x > 1 and
-        compute_with_storage_grid_size.y > 1) {
-        move_op_parallelization_strategy = MoveOpParallelizationStrategy::MULTI_CORE_OVERLAP;
+    // The MULTI_CORE copy double-buffers each page in a CB, which must also stay clear of the input.
+    const uint32_t copy_cb_size =
+        2 * tt::align(
+                ghost_input_tensor.mesh_buffer().page_size(),
+                std::max(ghost_input_tensor.buffer()->alignment(), output_tensor.buffer()->alignment()));
+    bool copy_cb_fits = (l1_base_addr + copy_cb_size) <= cb_limit;
+
+    const bool output_interleaved = output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED;
+    ttnn::prim::MoveOpParallelizationStrategy move_op_parallelization_strategy =
+        ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE;
+    if (not non_overlap) {
+        // MULTI_CORE splits pages across cores without synchronization, so an overlapping move must either stage
+        // through L1 or copy each bank on a single core in a direction that reads every page before it is overwritten.
+        if (fits_in_cb and compute_with_storage_grid_size.x > 1 and compute_with_storage_grid_size.y > 1) {
+            move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_OVERLAP;
+        } else {
+            TT_FATAL(
+                output_interleaved,
+                "ttnn.move: the output overlaps the input and cannot be staged in L1 ({} B per core needed, {} B "
+                "free), and an overlapping move to a {} output is only supported through staging. The input has "
+                "already been deallocated.",
+                size_per_l1_bank,
+                cb_limit > l1_base_addr ? cb_limit - l1_base_addr : 0,
+                output_mem_config.memory_layout());
+            move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT;
+        }
+    } else if (not copy_cb_fits) {
+        TT_FATAL(
+            output_interleaved,
+            "ttnn.move: the copy's {} B two-page CB would overlap the input or another L1 buffer (L1 base {}, lowest "
+            "buffer at {}), and the bank-split fallback doesn't support a {} output. The input has already been "
+            "deallocated.",
+            copy_cb_size,
+            l1_base_addr,
+            cb_limit,
+            output_mem_config.memory_layout());
+        move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT;
     }
 
-    auto output = operation::run(
-                      MoveDeviceOperation{output_mem_config, move_op_parallelization_strategy},
-                      {input_tensor, output_tensor},
-                      {},
-                      {},
-                      queue_id)
-                      .at(0);
-    return output;
+    uint32_t bank_split_pages_per_batch = 1;
+    if (move_op_parallelization_strategy == ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT) {
+        bank_split_pages_per_batch = ttnn::prim::move_bank_split_pages_per_batch(ghost_input_tensor, output_tensor);
+        // Checked on every call: a cached program keeps its CB at the allocator base while the input address changes.
+        ttnn::prim::validate_move_bank_split_staging(ghost_input_tensor, output_tensor, bank_split_pages_per_batch);
+    }
+
+    return ttnn::prim::move(
+        ghost_input_tensor,
+        output_tensor,
+        output_mem_config,
+        move_op_parallelization_strategy,
+        bank_split_pages_per_batch);
 }
 
-static inline Tensor move_sharded(
-    QueueId queue_id, const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
+inline Tensor move_sharded(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
     TT_ASSERT(input_tensor.is_allocated(), "Expected input tensor to be allocated");
-    auto input_mem_config = input_tensor.memory_config();
-    TT_FATAL(input_mem_config.is_sharded(), "Expected input tensor to be sharded");
-    auto input_address = input_tensor.buffer()->address();
-    auto output_mem_config = mem_config.value_or(input_mem_config);
-    TT_FATAL(output_mem_config.is_sharded(), "Expected output tensor memory config to be sharded");
-    if (not can_deallocate(input_tensor)) {
+    TT_FATAL(input_tensor.memory_config().is_sharded(), "Expected input tensor to be sharded");
+
+    // Construct a ghost tensor so we can pass an deallocated tensor through the TTNN infrastructure.
+    auto ghost_input_tensor = create_ghost_tensor(input_tensor);
+
+    const_cast<Tensor&>(input_tensor).deallocate(/* force = */ false);
+    if (input_tensor.is_allocated()) {
         TT_FATAL(
             false,
             "Expect input tensor to be deallocated after move op. Cannot deallocate before there is probably "
@@ -137,54 +188,46 @@ static inline Tensor move_sharded(
         // TODO: Should this throw error?
         return {input_tensor};
     }
-    auto shard_spec = input_tensor.shard_spec().value();
-    auto shard_grid = shard_spec.grid;
-    auto input_dtype = input_tensor.dtype();
-    auto input_layout = input_tensor.layout();
-    // Special handling for Mesh vs single device. Needs to be consolidated after full
-    // migration
 
-    if (input_tensor.device_storage().mesh_buffer) {
-        input_tensor.device_storage().mesh_buffer->deallocate();
-    } else {
-        DeallocateBuffer(*input_tensor.buffer());
+    [[maybe_unused]] auto input_address = ghost_input_tensor.mesh_buffer().address();
+    auto shard_spec = ghost_input_tensor.shard_spec().value();
+
+    auto output_tensor_spec = ghost_input_tensor.tensor_spec();
+    if (mem_config) {
+        TT_FATAL(mem_config->is_sharded(), "Expected output tensor memory config to be sharded");
+        auto output_mem_config = MemoryConfig(mem_config->memory_layout(), mem_config->buffer_type(), shard_spec);
+        output_tensor_spec = tt::tt_metal::TensorSpec(
+            output_tensor_spec.logical_shape(),
+            tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+                output_tensor_spec.tensor_layout().get_data_type(),
+                output_tensor_spec.tensor_layout().get_page_config(),
+                output_mem_config,
+                output_tensor_spec.tensor_layout().get_alignment()));
     }
-    // log_debug(LogOp, "OUTPUT SHARD SPEC: {}", out_shard_spec);
-    auto shard_mem_config = output_mem_config.with_shard_spec(shard_spec);
-    auto output_tensor = create_device_tensor(
-        TensorSpec(
-            input_tensor.logical_shape(),
-            TensorLayout::fromPaddedShape(
-                input_dtype,
-                PageConfig(input_layout),
-                shard_mem_config,
-                input_tensor.logical_shape(),
-                input_tensor.padded_shape())),
-        input_tensor.device());
-    if (input_tensor.buffer()->address() == output_tensor.buffer()->address()) {
+
+    auto output_tensor = create_device_tensor(output_tensor_spec, ghost_input_tensor.device());
+    if (ghost_input_tensor.mesh_buffer().address() == output_tensor.mesh_buffer().address()) {
         log_debug(
             tt::LogOp,
             "WARNING: No space to move the tensor. Move op's input address and output address are equal: {}",
             input_address);
         return {output_tensor};
     }
-    MoveOpParallelizationStrategy move_op_parallelization_strategy = MoveOpParallelizationStrategy::MULTI_CORE_SHARDED;
-    return operation::run(
-               MoveDeviceOperation{output_mem_config, move_op_parallelization_strategy}, {input_tensor, output_tensor})
-        .at(0);
-}
-
-ttnn::Tensor MoveOperation::invoke(
-    QueueId queue_id, const Tensor& input_tensor, const std::optional<MemoryConfig>& output_mem_config) {
-    if (input_tensor.memory_config().is_sharded()) {
-        return move_sharded(queue_id, input_tensor, output_mem_config);
-    }
-    return move(queue_id, input_tensor, output_mem_config);
-}
-
-ttnn::Tensor MoveOperation::invoke(
-    const ttnn::Tensor& input_tensor, const std::optional<MemoryConfig>& output_mem_config) {
-    return invoke(ttnn::DefaultQueueId, input_tensor, output_mem_config);
+    ttnn::prim::MoveOpParallelizationStrategy move_op_parallelization_strategy =
+        ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_SHARDED;
+    return ttnn::prim::move(
+        ghost_input_tensor, output_tensor, output_tensor.memory_config(), move_op_parallelization_strategy);
 }
 
 }  // namespace ttnn::operations::data_movement
+
+namespace ttnn {
+
+Tensor move(const Tensor& input_tensor, const std::optional<MemoryConfig>& output_mem_config) {
+    if (input_tensor.memory_config().is_sharded()) {
+        return operations::data_movement::move_sharded(input_tensor, output_mem_config);
+    }
+    return operations::data_movement::move_impl(input_tensor, output_mem_config);
+}
+
+}  // namespace ttnn

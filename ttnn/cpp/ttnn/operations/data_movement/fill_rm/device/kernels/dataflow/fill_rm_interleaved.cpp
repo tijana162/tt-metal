@@ -1,9 +1,15 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdlib>
-#include "dataflow_api.h"
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/scratchpad.h"
+#include "internal/local_mem/address_access.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     // Kernel args
@@ -13,57 +19,58 @@ void kernel_main() {
 
     // Note: this kernel is written with maximum simplicity in mind and (deliberately) doesn't pursue performance
 
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t NC = get_arg_val<uint32_t>(1);
-    uint32_t H = get_arg_val<uint32_t>(2);
-    uint32_t W = get_arg_val<uint32_t>(3);
-    uint32_t fillH = get_arg_val<uint32_t>(4);
-    uint32_t fillW = get_arg_val<uint32_t>(5);
-    uint32_t val_hi = get_arg_val<uint32_t>(6);
-    uint32_t val_lo = get_arg_val<uint32_t>(7);
+    std::uint32_t NC = get_arg(args::NC);
+    std::uint32_t H = get_arg(args::H);
+    std::uint32_t W = get_arg(args::W);
+    std::uint32_t fillH = get_arg(args::fillH);
+    std::uint32_t fillW = get_arg(args::fillW);
+    std::uint32_t val_hi = get_arg(args::val_hi);
+    std::uint32_t val_lo = get_arg(args::val_lo);
 
-    constexpr auto dst_args = TensorAccessorArgs<0>();
-    const auto s0 = TensorAccessor(dst_args, dst_addr, W << 1);
+    const auto s0 = TensorAccessor(tensor::out);
 
-    // DPRINT << "fill_rm_8bank: NC=" << NC << " H=" << H << " W=" << W << " fillH=" << fillH << " fillW=" << fillW <<
-    // ENDL();
-    constexpr uint32_t cb_id_in0 = 0;
-    constexpr uint32_t cb_id_in1 = 1;
-    // How many bytes along a row in the original tensor
-    uint32_t num_bytes_per_tile = get_tile_size(cb_id_in0);
-    uint32_t num_bytes_per_tile_row = 64;
-    uint32_t Wt = (W >> 5);
+    // DPRINT("fill_rm_8bank: NC={} H={} W={} fillH={} fillW={}\n", NC, H, W, fillH, fillW);
+    Scratchpad<uint16_t> in0(scratch::in0);
+    Scratchpad<uint16_t> in1(scratch::in1);
 
-    // Variables
-    uint64_t replicate_dest_addr;
-    uint32_t start_dram_addr_offset_for_tensor_row = 0;
-
-    cb_reserve_back(cb_id_in0, 16);  // in this kernel we are not pushing anything into CBs, just using the space
-    cb_reserve_back(cb_id_in1, 16);
-    uint32_t l1_w_addr = get_write_ptr(cb_id_in0);
-    uint32_t l1_zeros_addr = get_write_ptr(cb_id_in1);
-    uint32_t w;
+    std::uint32_t w;
     for (w = 0; w < fillW; w++) {
-        reinterpret_cast<uint16_t*>(l1_w_addr)[w] = val_hi;
+        in0[w] = val_hi;
     }
     for (w = fillW; w < W; w++) {
-        reinterpret_cast<uint16_t*>(l1_w_addr)[w] = val_lo;
+        in0[w] = val_lo;
     }
     for (w = 0; w < W; w++) {
-        reinterpret_cast<uint16_t*>(l1_zeros_addr)[w] = val_lo;
+        in1[w] = val_lo;
     }
 
-    uint32_t nch_dst = 0;
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    // Quasar DM: the fills above are CPU stores that land in the RISC's L1 D$/L2, not shared L1, and
+    // the NoC below reads shared L1 directly. Flush the filled range (W bf16 elements = W<<1 bytes)
+    // so the NoC writes see the fills. No-op on WH/BH (CPU stores are coherent to the NoC there and
+    // flush_l2_cache_range is tt-2xx-only). #51763 fixed this for the tt_memmove fallback but not for
+    // direct scratchpad stores like these.
+    flush_l2_cache_range(
+        static_cast<uintptr_t>(local_mem::detail::AddressAccess::address(in0.local_mem())),
+        static_cast<size_t>(W << 1));
+    flush_l2_cache_range(
+        static_cast<uintptr_t>(local_mem::detail::AddressAccess::address(in1.local_mem())),
+        static_cast<size_t>(W << 1));
+#endif
+
+    Noc noc;
+    std::uint32_t nch_dst = 0;
     // input is NCH(Wt*32) unpadded RM
-    for (uint32_t nc = 0; nc < NC; nc++) {
-        for (uint32_t h = 0; h < H; h++) {
-            uint64_t dst_noc_addr = get_noc_addr(nch_dst, s0);
+    for (std::uint32_t nc = 0; nc < NC; nc++) {
+        for (std::uint32_t h = 0; h < H; h++) {
             if (h < fillH) {
-                noc_async_write(l1_w_addr, dst_noc_addr, (W << 1));  // TODO(AP): segment this write
+                noc.async_write(
+                    in0, s0, (W << 1), {.offset_bytes = 0}, {.page_id = nch_dst});  // TODO(AP): segment this write
             } else {
-                noc_async_write(l1_zeros_addr, dst_noc_addr, (W << 1));  // TODO(AP): segment this write
+                noc.async_write(
+                    in1, s0, (W << 1), {.offset_bytes = 0}, {.page_id = nch_dst});  // TODO(AP): segment this write
             }
-            noc_async_write_barrier();
+            noc.async_write_barrier();
             nch_dst++;
         }  // h<paddedH
     }  // nc

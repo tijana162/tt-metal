@@ -1,13 +1,13 @@
 Profiling TT-NN Operations
 ==========================
 
-The following set of commands will generate perf reports for ``resnet`` as an example.
+The following set of commands will generate perf reports for ``bert_tiny`` as an example.
 
 ..  code-block:: sh
 
     cd $TT_METAL_HOME
-    build_metal.sh --enable-profiler
-    ./tt_metal/tools/profiler/profile_this.py -n resnet -c "pytest models/demos/resnet/tests/test_perf_resnet.py::test_perf_bare_metal[20-0.0185-25]"
+    build_metal.sh
+    ./tools/tracy/profile_this.py -n bert_tiny -c "pytest models/demos/wormhole/bert_tiny/demo/demo.py::test_demo"
 
 After the commands finish, the location of the generated csv will be printed on console similar to the image below:
 
@@ -20,7 +20,7 @@ The ``profile_this.py`` script and its CLI options are explained under `profile_
 
 The headers for the CSV are explained under `Perf Report Headers`_.
 
-Instructions on using the performance report with `TT-NN Visualizer <https://github.com/tenstorrent/ttnn-visualizer>`_ are under `Using the Performance Report with TT-NN Visualizer`_.
+Instructions on using the performance report with `TT-NN Visualizer <https://github.com/tenstorrent/ttnn-visualizer>`_ can be found in their documentation under `Loading Data <https://docs.tenstorrent.com/ttnn-visualizer/src/installing.html#loading-data>`_.
 
 **IMPORTANT NOTES**:
 
@@ -32,7 +32,7 @@ Instructions on using the performance report with `TT-NN Visualizer <https://git
 
 - The first 1000 ops for each device is automatically collected by pytest fixtures at the end of your test.
   If your test has more than 1000 ops, ``ttl.device.ReadDeviceProfiler(device)`` should be called at every n number of layers that total to less than 1000 ops in order to avoid dropping profiling data of new ops.
-  For example for resnet with around 120 ops for a single inference layer, if the test calls the layer more than 8 times, ``ttl.device.ReadDeviceProfiler(device)`` should be called at least every eighth layer run.
+  For example for a model with around 120 ops for a single inference layer, if the test calls the layer more than 8 times, ``ttl.device.ReadDeviceProfiler(device)`` should be called at least every eighth layer run.
   If profiling data is dropped, you will receive warning messages in the execution log mentioning which RISC of what core of what device dropped profiling data. Note that dispatch
   cores fill up their profiling buffers faster and if only those cores are giving warnings your OP analysis is not affected.
 
@@ -125,6 +125,85 @@ The headers of the columns with their descriptions is below:
         - dev_0_dram
         - dec_0_l1
         - host
+
+
+Hardware Performance Counters
+-----------------------------
+
+Tenstorrent devices contain hardware performance counters that measure cycle-level events inside each Tensix core. These counters provide visibility into compute utilization, memory traffic, instruction pipeline stalls, and NOC bandwidth that is not available from kernel-level timestamps alone. They see Tensix engine activity only: a RISC-V poll such as ``cb_wait_front`` moves no counter, so a data wait on a circular buffer is invisible to the stall metrics and only shows up in a zone placed around the wait.
+
+**Quick Start**
+
+To capture performance counters alongside profiling data, use the ``python -m tracy`` CLI with the ``--profiler-capture-perf-counters`` option:
+
+..  code-block:: sh
+
+    python -m tracy --profiler-capture-perf-counters=fpu,pack,l1_0 \
+        -m "pytest your_test.py -x -v"
+
+Available counter groups:
+
+- ``fpu``: compute utilization (FPU, SFPU, math counters)
+- ``pack``: packer activity (dest read, packer busy, scoreboard)
+- ``unpack``: unpacker activity, math pipeline stalls, source register writes
+- ``l1_0``: L1 memory ports 0-7 (unpackers, TDMA bundles, NOC Ring 0; port 1 also carries the packer on Wormhole)
+- ``l1_1``: L1 memory ports 8-15 (packer port 8, unpacker 1's extended read interfaces, NOC Ring 1)
+- ``instrn``: per-thread instruction availability, stalls, and issue counts
+- ``all``: the architecture's full set (needs multiple passes, see below)
+
+Blackhole-only groups: ``l1_2``, ``l1_3``, ``l1_4``, ``l1_5`` (extended L1 client ports); on Blackhole ``all`` includes them.
+
+**Multi-pass capture**: the L1 banks share a hardware mux, so at most one L1 bank counts per run; the other groups all fit next to it. Every counter is a 24 byte record per core per op and the device profiler buffer holds 48 bytes per supported op per RISC between host reads, so a pass with many groups covers fewer ops per run (about 19 for the five group mask, 25 for a pass with ``instrn``); pass ``--op-support-count`` to raise it for long runs, the planner prints the estimate. ``python -m tracy`` schedules the passes automatically: a request that fits one pass runs once as before, and a larger request (such as ``all``) stops with the printed pass plan unless ``--perf-counter-multipass`` is given, in which case the workload is replayed once per pass and the per-pass results are merged.
+
+..  code-block:: sh
+
+    python -m tracy --perf-counter-multipass \
+        --profiler-capture-perf-counters=all \
+        -m "pytest your_test.py -x -v"
+
+With ``--perf-counter-multipass`` a request is split into passes (one L1 bank per pass, the other groups ride along) and ``all`` expands to the architecture's full group set.
+
+**Quasar**: each NEO has its own ``fpu``, ``pack``, ``unpack`` and ``instrn`` units and DM0 reads all four NEOs, so every metric is reported per NEO (the ``risc_type`` of a counter row is ``QUASAR_NEO<n>``). Quasar has no L1 counter groups; ``all`` maps to ``fpu,pack,unpack,instrn`` and an ``l1_*`` request is rejected. Instead each NEO has one l1_client event counter behind a subport/event mux, routed per run with ``l1_client=<subport*8 + event>`` in ``--profiler-capture-perf-counters`` (for example ``all,l1_client=41``), which sets bits 16 to 24 of ``TT_METAL_PROFILE_PERF_COUNTERS`` (37 subports, 8 events; event 0 and THCON events 1 to 3 are rejected); its metric column is named after the selection (see *Per-class, per-unpacker and Quasar-only metrics* below).
+
+**Output**
+
+The profiler generates the standard ops performance CSV at ``generated/profiler/reports/ops_perf_results.csv`` with additional columns for perf counter metrics. Console output also includes raw counter values and derived efficiency metrics with Min/Median/Max/Avg statistics across cores per operation.
+
+**Derived Metrics Reference**
+
+Derived metrics are computed per operation and per core, then aggregated to Min, Median, Max, and Avg columns across the cores of each operation in the CSV and console output. The formulas live in one shared module, ``tt_metal/tt-llk/tools/python/tt_llk_perf/metrics.py`` (the ``tt_llk_perf`` package, also used by the tt-llk test harness; counter names come from ``tt_metal/tt-llk/tools/include/perf_counters/types.h``), and the complete catalogue of metrics, grouped by topic with formulas and notes, is in the `hardware reference in tt-llk <https://github.com/tenstorrent/tt-metal/blob/main/tt_metal/tt-llk/docs/performance_counters/hardware_reference.md#derived-metrics-reference>`_.
+
+Two metric families appear in the output:
+
+- Bounded percentages, with a ``(%)`` unit: utilizations, efficiencies, and stall or wait rates in 0-100%.
+- Unbounded ratios, with a ``(ratio)`` unit and a raw value: ``Math-to-Pack Handoff Efficiency`` (above 1 the packer is the handoff bottleneck), ``Compute-to-Unpack Ratio`` (above 1 = compute-bound), ``Unpacker/Packer L1 Efficiency`` (above 1 = ample L1 bandwidth), ``FPU Execution Efficiency`` (FPU dequeues from every thread over thread 1's math availability), ``Unpacker-to-Math Data Flow`` (source writes per unpacker busy cycle; THCON and other-thread writes count too) and ``Stall Overlap T0/T1/T2`` (above 1 = several waits overlap in the same cycle). These are never clamped; the excess over 1 is the signal. Every percentage is a fraction whose numerator is a subset of its denominator; the few that are additionally clamped say so in the catalogue.
+
+A metric whose counters do not exist on the running architecture reports N/A (blank), never 0: the Wormhole-only per-engine packer metrics (Packer Engine 0/1/2 Util, Packer Load Imbalance) are N/A on Blackhole, and the Blackhole-only extended L1 metrics (L1 Packer Interfaces Util/Backpressure, L1 Unpacker0 Ext Util/Backpressure) are N/A on Wormhole. A metric is also N/A when any of its input counters was not captured in the run. The three ``Avg ... util on full grid (%)`` columns average the FPU, SFPU and MATH counters over every core of the grid and the kernel duration; a device-only run leaves them blank and reports the per-core ``Avg (%)`` columns instead.
+
+*Per-class, per-unpacker and Quasar-only metrics*
+
+The per-class instruction availability, per-unpacker busy and issue-ready metrics compute wherever their counter exists (threads 0-2 and unpackers 0-1 on Wormhole and Blackhole, all four threads on Quasar). The rest below come from counters only Quasar's NEOs expose (thread 3, the INSTISSUE class, thread-ORed stall reasons, a third unpacker and the l1_client CSR) and read N/A elsewhere rather than a fake 0%.
+
+- **Thread 3 Stall Rate (%)** and **T3 Instrn Issue Rate (%)**: ``THREAD_STALLS_3 / ref_cnt`` and ``THREAD_INSTRUCTIONS_3 / ref_cnt``, the fourth-thread counterparts of the tt-1xx thread metrics.
+- **CFG/SYNC/THCON/INSTISSUE/MATH/UNPACK/PACK Instrn Avail Rate T0..T3 (%)**: ``<CLASS>_INSTRN_AVAILABLE_<t> / ref_cnt`` for every (class, thread) pair the tt-1xx list above does not already cover. The MATH class counts math and instissue instructions (the RTL unions them).
+- **<Reason> Stall Rate (%)**: ``<REASON> / ref_cnt`` for the 15 stall reasons the INSTRN unit reports OR-reduced across the four threads: Tile Counter Stall Pack/Unpack, Srcs Stall Pack/SFPU/Unpack, Dest Stall Pack/SFPU/Math/Unpack, SFPU/FPU Data Hazard Stall, SrcB/SrcA Stall Unpack, Src Valid Stall Math (srcA or srcB), SrcA Stall Math, plus SrcB Stall Math derived as the difference. They sample a backend stage, so they can exceed the per-thread stall counts, and the FPU/SFPU data hazard reasons include dest data-valid stalls.
+- **<Reason> Stall Share (%)**: the same reason as a fraction of the sum of every stall reason captured in the run; only reported when at least two reasons were captured.
+- **Unpacker0/1/2 Busy T0/T1 Util (%)**: ``UNPACK<u>_BUSY_THREAD<t> / ref_cnt`` per unpacker and issuing thread (the hardware has three unpackers per thread; the counters cover unpackers 0 to 2 for thread 0 and unpacker 0 for thread 1).
+- **Math Src Data Ready Rate (%)**: ``MATH_SRC_DATA_READY / ref_cnt``, the fraction of cycles the math unit had both source registers valid.
+- **FPU SFPU Overlap (%)**: ``max(0, FPU_COUNTER + SFPU_COUNTER - MATH_COUNTER) / ref_cnt``, the cycles both units were busy at once (``MATH_COUNTER`` counts fpu-or-sfpu cycles).
+- **T0..T3 Instrn Per Issue-Ready Cycle** (ratio): ``THREAD_INSTRUCTIONS_<t> / max(1, ref_cnt - THREAD_STALLS_<t>)``, instructions issued per cycle the thread was not stalled.
+- **L1_CLIENT_<PORT>_<EVENT> Rate (%)** and **L1_CLIENT_<PORT>_PENDING_REQS_CARRY Mean Outstanding (ratio)**: the l1_client counter selected for the run over the wall-clock span of the capture window, named after the selection (``tt_llk_perf.metrics.quasar_l1_client_label``). ``SBANK_POP`` and ``ORDER_FIFO_ACTIVE`` are per-cycle indicators. The ``ISSUE_*`` and ``FLEX_*`` carries fire once per four lane events, so their rate is the mean per-lane fraction of cycles (bounded). ``PENDING_REQS_CARRY`` fires once per 64 outstanding-request cycles (128 on packer 0's two interfaces), so it is reported as the mean number of outstanding requests, a ratio. Events 1 to 3 count per SBank of the whole port rather than per lane, so their names carry ``SBANK<n>`` (for example ``L1_CLIENT_UNPACK0_IF0_SBANK0_SBANK_POP Rate`` for selection 41); event 0 is unused in the RTL and the THCON sub-port's events 1 to 3 duplicate the TRISC port's SBank 0, so those selections are rejected at build time. The columns are dynamic and appear after the fixed perf counter columns.
+
+**Architecture Differences**
+
+Wormhole and Blackhole expose different raw hardware signals:
+
+- ``PACK_COUNT=1`` on Blackhole ties the per-engine packer busy and dest-read signals for engines 1-3 to constants, so per-engine packer metrics (Packer Engine 0/1/2 Util, Packer Load Imbalance) are WH-only.
+- Blackhole has additional L1 mux positions (4 extra for Tensix) providing deeper memory visibility through ``l1_2``, ``l1_3``, ``l1_4``, ``l1_5`` counter groups.
+- ``Math-to-Pack Handoff Efficiency`` falls back to the bank's reference cycles as denominator when ``PACKER_BUSY = 0`` on a given op (e.g. pure-SFPU ops); ``Packer Efficiency`` reports N/A there.
+- Quasar has no L1 counter bank, so every L1 and NOC metric is N/A there; the l1_client selection above is the only L1 measurement, and the Quasar-only metrics are N/A on Wormhole and Blackhole.
+
+For the authoritative per-architecture metric list, raw counter set, register maps, and signal definitions, see ``tt_metal/tt-llk/docs/performance_counters/hardware_reference.md``; ``tech_reports/PerfCounters/perf-counters.md`` covers the profiler side.
 
 
 profile_this description

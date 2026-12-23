@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -8,17 +8,19 @@ import evaluate
 import pytest
 import torch
 from loguru import logger
-from transformers import BertForQuestionAnswering, BertTokenizer, pipeline
+from transformers import BertTokenizer
 
 import ttnn
+from models.common.utility_functions import profiler
 from models.datasets.dataset_squadv2 import squadv2_1K_samples_input, squadv2_answer_decode_batch
 from models.demos.metal_BERT_large_11.tt.bert_model import TtBertBatchDram
 from models.demos.metal_BERT_large_11.tt.model_config import (
     get_model_config,
     get_tt_cache_path,
+    load_reference_model,
     skip_unsupported_config,
 )
-from models.utility_functions import disable_persistent_kernel_cache, enable_persistent_kernel_cache, profiler
+from models.demos.utils.qa_pipeline_compat import QuestionAnsweringPipeline
 
 
 def load_inputs(input_path, batch):
@@ -56,14 +58,13 @@ def run_bert_question_and_answering_inference_squadv2(
 
     # set up huggingface model - TT model will use weights from this model
     model_name = str(model_location_generator(model_version, model_subdir="Bert"))
-    hugging_face_reference_model = BertForQuestionAnswering.from_pretrained(model_name, torchscript=False)
+    hugging_face_reference_model = load_reference_model(model_name)
     hugging_face_reference_model.eval()
 
     # set up tokenizer
     tokenizer_name = str(model_location_generator(model_version, model_subdir="Bert"))
     tokenizer = BertTokenizer.from_pretrained(tokenizer_name)
-    nlp = pipeline(
-        "question-answering",
+    nlp = QuestionAnsweringPipeline(
         model=hugging_face_reference_model,
         tokenizer=tokenizer,
     )
@@ -73,8 +74,9 @@ def run_bert_question_and_answering_inference_squadv2(
     ]
     question = BATCH_SIZE * ["What discipline did Winkelmann create?"]
 
-    inputs = tokenizer.batch_encode_plus(
-        zip(question, context),
+    inputs = tokenizer(
+        text=question,
+        text_pair=context,
         max_length=seq_len,
         padding="max_length",
         # truncation=True,
@@ -130,9 +132,7 @@ def run_bert_question_and_answering_inference_squadv2(
                 # tt_output = tt_bert_model(*tt_batch)
                 tt_output = tt_bert_model(tt_embedding, tt_attention_mask).cpu()
 
-                tt_output = (
-                    tt_output.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(BATCH_SIZE, 1, seq_len, -1).to(torch.float32)
-                )
+                tt_output = tt_output.to_torch().reshape(BATCH_SIZE, 1, seq_len, -1).to(torch.float32)
                 references = batch[1]
                 question = batch[2]
                 context = batch[3]
@@ -182,14 +182,13 @@ def run_bert_question_and_answering_inference(
 
     # set up huggingface model - TT model will use weights from this model
     model_name = str(model_location_generator(model_version, model_subdir="Bert"))
-    hugging_face_reference_model = BertForQuestionAnswering.from_pretrained(model_name, torchscript=False)
+    hugging_face_reference_model = load_reference_model(model_name)
     hugging_face_reference_model.eval()
 
     # set up tokenizer
     tokenizer_name = str(model_location_generator(model_version, model_subdir="Bert"))
     tokenizer = BertTokenizer.from_pretrained(tokenizer_name)
-    nlp = pipeline(
-        "question-answering",
+    nlp = QuestionAnsweringPipeline(
         model=hugging_face_reference_model,
         tokenizer=tokenizer,
     )
@@ -214,8 +213,9 @@ def run_bert_question_and_answering_inference(
 
     # encode input context+question strings
     profiler.start(f"processing_input_one")
-    bert_input = tokenizer.batch_encode_plus(
-        zip(question, context),
+    bert_input = tokenizer(
+        text=question,
+        text_pair=context,
         max_length=seq_len,
         padding="max_length",
         truncation=True,
@@ -271,7 +271,6 @@ def run_bert_question_and_answering_inference(
     tt_embedding_inputs = tt_bert_model.embeddings.preprocess_embedding_inputs(**bert_input)
 
     profiler.enable()
-    enable_persistent_kernel_cache()
 
     ##### Run Forward on TT Model Start
     profiler.start(f"model_run_for_inference")
@@ -299,7 +298,7 @@ def run_bert_question_and_answering_inference(
     profiler.start("processing_output_to_string")
 
     # convert TT Tensor returned from GS device to Torch tensor
-    tt_untilized_output = tt_out.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
+    tt_untilized_output = tt_out.to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
     # extract logits for start and end of answer string
     tt_start_logits = tt_untilized_output[..., :, 0].squeeze(1)
     tt_end_logits = tt_untilized_output[..., :, 1].squeeze(1)
@@ -345,6 +344,9 @@ def run_bert_question_and_answering_inference(
         f"inference time for {SINGLE_RUN} run(s) of model with batch size {batch} and using cache: {measurements[f'inference_for_{SINGLE_RUN}_run_batch_{batch}_without_cache']} s"
     )
     logger.info(f"inference throughput: {measurements['inference_throughput'] } inputs/s")
+    from models.demos.utils.common_demo_utils import report_vision_fps
+
+    report_vision_fps("bert-large", measurements["inference_throughput"], batch)
     logger.info(f"post processing time: {measurements['post_processing']} s")
 
     del tt_out
@@ -365,7 +367,6 @@ def test_demo(
 ):
     model_config_str = "BFLOAT8_B-SHARDED"
     skip_unsupported_config(device, model_config_str, batch)
-    disable_persistent_kernel_cache()
 
     return run_bert_question_and_answering_inference(
         model_version="phiyodr/bert-large-finetuned-squad2",
@@ -390,7 +391,6 @@ def test_demo(
 def test_demo_squadv2(model_location_generator, device, batch, loop_count):
     model_config_str = "BFLOAT8_B-SHARDED"
     skip_unsupported_config(device, model_config_str, batch)
-    disable_persistent_kernel_cache()
 
     return run_bert_question_and_answering_inference_squadv2(
         model_version="phiyodr/bert-large-finetuned-squad2",

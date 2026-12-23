@@ -1,15 +1,14 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <optional>
-#include <api/tt-metalium/event.hpp>
-#include <api/tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
-#include "assert.hpp"
 #include "launch_message_ring_buffer_state.hpp"
 #include "dispatch_settings.hpp"
 
@@ -36,6 +35,9 @@ struct CQSharedState {
 
     // One entry per sub-device.
     std::vector<CQOwnerState> sub_device_cq_owner;
+
+    // Number of this mesh's CQs recording a trace.
+    std::atomic<uint32_t> num_cqs_capturing_trace{0};
 };
 
 }  // namespace tt::tt_metal

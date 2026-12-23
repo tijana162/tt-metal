@@ -1,54 +1,61 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/deprecated/tt_dnn/kernels/dataflow/moreh_common.hpp"
+#include <tuple>
+#include <type_traits>
+
+#include "ttnn/kernel/dataflow/moreh_common.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    int i{0};
-    const auto input_addr = get_arg_val<uint32_t>(i++);
-    const bool input_is_dram = get_arg_val<uint32_t>(i++) == 1;
-    const auto num_tiles = get_arg_val<uint32_t>(i++);
-    const auto decimal = get_arg_val<uint32_t>(i++);
-    const auto origin_h = get_arg_val<uint32_t>(i++);
-    const auto origin_w = get_arg_val<uint32_t>(i++);
+    const auto input_index = get_arg(args::input_index);
+    const auto num_tiles = get_arg(args::num_tiles);
+    const auto decimal = get_arg(args::decimal);
+    const auto origin_h = get_arg(args::origin_h);
+    const auto origin_w = get_arg(args::origin_w);
 
-    uint32_t cb_id{0};
-    const auto cb_id_input = cb_id++;
-    const auto cb_id_one = cb_id++;
-    const auto cb_id_decimal = cb_id++;
-    const auto cb_id_mask_h_w = cb_id++;
-
-    const uint32_t input_tile_bytes = get_tile_size(cb_id_input);
-    const auto input_data_format = get_dataformat(cb_id_input);
-
-    const InterleavedAddrGenFast<true> dram_input_addrg = {
-        .bank_base_address = input_addr, .page_size = input_tile_bytes, .data_format = input_data_format};
-
-    const InterleavedAddrGenFast<false> l1_input_addrg = {
-        .bank_base_address = input_addr, .page_size = input_tile_bytes, .data_format = input_data_format};
+    // This core's gradient is member input_index of the sequence. The host binds the members in sequence order with
+    // one address word each and gives them inputs.at(0)'s accessor layout, so member 0's layout serves every member.
+    using inputs_t = std::remove_cv_t<decltype(tensor::inputs)>;
+    using input_0_t = std::tuple_element_t<0, inputs_t>;
+    constexpr uint32_t num_inputs = std::tuple_size_v<inputs_t>;
+    static_assert(
+        std::tuple_element_t<num_inputs - 1, inputs_t>::addr_crta_offset ==
+        input_0_t::addr_crta_offset + (num_inputs - 1) * sizeof(uint32_t));
+    const auto input_addr = get_common_arg_val<uint32_t>(input_0_t::addr_crta_offset / sizeof(uint32_t) + input_index);
+    const auto s = TensorAccessor(input_0_t::args, input_addr);
+    // An accessor built from an address carries no binding, so note the sequence's reads for op-to-op R/W inference.
+    std::apply(
+        [](auto... member) { (tt_buf_rw::note<decltype(member)::addr_crta_offset, tt_buf_rw::kRead>(), ...); },
+        tensor::inputs);
 
     union {
         float f;
         uint32_t u;
     } scaler;
     scaler.f = 1.0f;
-    fill_cb_with_value(cb_id_decimal, decimal);
-    fill_cb_with_value(cb_id_one, scaler.u);
-    generate_mask_h_w_if_needed(cb_id_mask_h_w, origin_h, origin_w);
+    DataflowBuffer dfb_decimal(dfb::decimal);
+    DataflowBuffer dfb_one(dfb::one);
+    DataflowBuffer dfb_mask_h_w(dfb::mask_h_w);
+    fill_cb_with_value(dfb_decimal, decimal);
+    fill_cb_with_value(dfb_one, scaler.u);
+    generate_mask_h_w_if_needed(dfb_mask_h_w, origin_h, origin_w);
 
     constexpr uint32_t onetile = 1;
 
-    const auto input_l1_write_ptr = get_write_ptr(cb_id_input);
+    Noc noc;
+    DataflowBuffer dfb_input(dfb::input);
+    const auto input_tile_bytes = dfb_input.get_tile_size();
+
     for (uint32_t tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
-        cb_reserve_back(cb_id_input, onetile);
-        if (input_is_dram) {
-            noc_async_read_tile(tile_idx, dram_input_addrg, input_l1_write_ptr);
-        } else {
-            noc_async_read_tile(tile_idx, l1_input_addrg, input_l1_write_ptr);
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_id_input, onetile);
+        dfb_input.reserve_back(onetile);
+        noc.async_read(s, dfb_input, input_tile_bytes, {.page_id = tile_idx}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        dfb_input.push_back(onetile);
     }
 
 }  // void kernel_main()

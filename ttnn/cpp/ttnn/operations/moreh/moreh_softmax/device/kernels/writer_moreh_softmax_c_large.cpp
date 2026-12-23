@@ -1,42 +1,43 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_tiles = get_arg_val<uint32_t>(1);
-    uint32_t tile_offset = get_arg_val<uint32_t>(2);
-    uint32_t outer_stride = get_arg_val<uint32_t>(3);
-    uint32_t inner_size = get_arg_val<uint32_t>(4);
-    uint32_t dim_size = get_arg_val<uint32_t>(5);
+    const std::uint32_t num_tiles = get_arg(args::num_tiles);
+    const std::uint32_t tile_offset = get_arg(args::tile_offset);
+    const std::uint32_t outer_stride = get_arg(args::outer_stride);
+    const std::uint32_t inner_size = get_arg(args::inner_size);
+    const std::uint32_t dim_size = get_arg(args::dim_size);
 
-    constexpr auto cb_out = tt::CBIndex::c_16;
+    constexpr auto dfb_out = dfb::out;
 
-    // ublocks size defined in tiles
-    constexpr uint32_t onetile = 1;
-    uint32_t dst_out_tile_bytes = get_tile_size(cb_out);
-    const DataFormat dst_out_data_format = get_dataformat(cb_out);
+    constexpr std::uint32_t onetile = 1;
 
-    constexpr bool dst_is_dram = get_compile_time_arg_val(0) == 1;
+    const auto dst_out = TensorAccessor(tensor::dst);
 
-    const InterleavedAddrGenFast<dst_is_dram> dst_out = {
-        .bank_base_address = dst_addr, .page_size = dst_out_tile_bytes, .data_format = dst_out_data_format};
+    const Noc noc;
+    DataflowBuffer dfb_out_obj(dfb_out);
+    const auto out_tile_bytes = dfb_out_obj.get_entry_size();
 
-    uint32_t curr_tile = tile_offset;
-    for (uint32_t i = 0; i < num_tiles; i += onetile) {
-        uint32_t outer_idx = curr_tile / (inner_size);
-        uint32_t inner_idx = curr_tile % inner_size;
-        uint32_t tile_idx = outer_idx * outer_stride + inner_idx;
+    std::uint32_t curr_tile = tile_offset;
+    for (std::uint32_t i = 0; i < num_tiles; i += onetile) {
+        const std::uint32_t outer_idx = curr_tile / (inner_size);
+        const std::uint32_t inner_idx = curr_tile % inner_size;
+        std::uint32_t tile_idx = (outer_idx * outer_stride) + inner_idx;
 
-        uint32_t dim_stride = inner_size;
-        for (uint32_t d = 0; d < dim_size; d++) {
-            cb_wait_front(cb_out, onetile);
-            uint32_t l1_read_addr = get_read_ptr(cb_out);
-            noc_async_write_tile(tile_idx, dst_out, l1_read_addr);
-            noc_async_write_barrier();
-            cb_pop_front(cb_out, onetile);
+        const std::uint32_t dim_stride = inner_size;
+        for (std::uint32_t d = 0; d < dim_size; d++) {
+            dfb_out_obj.wait_front(onetile);
+            noc.async_write(dfb_out_obj, dst_out, out_tile_bytes, {.offset_bytes = 0}, {.page_id = tile_idx});
+            noc.async_write_barrier();
+            dfb_out_obj.pop_front(onetile);
             tile_idx += dim_stride;
         }
         curr_tile += 1;

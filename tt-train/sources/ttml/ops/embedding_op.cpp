@@ -1,14 +1,16 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "embedding_op.hpp"
 
-#include <core/ttnn_all_includes.hpp>
-
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
+#include "core/distributed/distributed.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "ttnn/operations/data_movement/untilize/untilize.hpp"
+#include "ttnn/operations/embedding/embedding.hpp"
+#include "ttnn/operations/embedding_backward/embedding_backward.hpp"
 
 namespace ttml::ops {
 
@@ -24,6 +26,9 @@ autograd::TensorPtr embedding_op(const autograd::TensorPtr& tensor, const autogr
     auto sentence_size = embeddings_shape[1];
     auto embedding_dim = embeddings_shape[2];
     embeddings = ttnn::reshape(embeddings, ttnn::Shape({batch_size, 1, sentence_size, embedding_dim}));
+    // ttnn labels the output with the ids' shard dims as they are, but the ids' last dim, the sequence, is the
+    // output's dim -2.
+    core::distributed::relabel_output_shard_dim(tensor->get_value(), -1, embeddings, -2);
     auto out = autograd::create_tensor(embeddings);
 
     autograd::GradFunction grad = [tensor, weight, out]() {
@@ -35,8 +40,7 @@ autograd::TensorPtr embedding_op(const autograd::TensorPtr& tensor, const autogr
         weight->add_grad(weight_grad);
     };
 
-    auto links = autograd::get_links(weight);
-    out->set_node(autograd::ctx().add_backward_node(std::move(grad), links));
+    out->set_node(autograd::add_backward_node(std::move(grad), out, weight, tensor));
     return out;
 }
 

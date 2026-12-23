@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,6 +6,7 @@
 
 #include "device/scatter_device_operation.hpp"
 
+#include "scatter/scatter_enums.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/expand/expand.hpp"
@@ -30,19 +31,13 @@ namespace CMAKE_UNIQUE_NAMESPACE {
 Tensor pre_tosa_scatter_transform_tensor(
     const Tensor& tensor,
     const uint32_t& N,
-    const uint32_t& K,
     const uint32_t& W,
     const uint32_t& C,
     const InputTensorType& input_tensor_type) {
     Tensor processed_tensor = tensor;
     if (input_tensor_type == InputTensorType::INDEX) {
         processed_tensor =
-            ttnn::expand(ttnn::unsqueeze(tensor, -1), SmallVector<int32_t>{N, W, C}, tensor.memory_config());
-        // WARNING: the rest of this if statement is to be removed after fixing the int32 transpose issue (PR: #23415)
-        auto device = processed_tensor.device();
-        processed_tensor = processed_tensor.cpu();
-        processed_tensor = ttnn::to_dtype(processed_tensor, DataType::UINT16);
-        processed_tensor = processed_tensor.to_device(device);
+            ttnn::expand(ttnn::unsqueeze(tensor, -1), ttsl::SmallVector<int32_t>{N, W, C}, tensor.memory_config());
     }
 
     // processed_tensor = expand_tensor(processed_tensor, N, K, W, C, input_tensor_type);
@@ -54,13 +49,7 @@ Tensor pre_tosa_scatter_transform_tensor(
     return ttnn::unsqueeze_to_4D(processed_tensor);
 }
 
-Tensor post_tosa_scatter_transform_tensor(
-    Tensor& output_tensor,
-    const uint32_t& N,
-    const uint32_t& K,
-    const uint32_t& W,
-    const uint32_t& C,
-    const Layout& original_layout) {
+Tensor post_tosa_scatter_transform_tensor(Tensor& output_tensor, const Layout& original_layout) {
     Tensor processed_tensor = ttnn::transpose(output_tensor, W_DIMENSION, LAST_DIMENSION);
     processed_tensor = ttnn::squeeze_from_4D(processed_tensor, INPUT_RANK_CONSTRAINT);
     if (original_layout != Layout::ROW_MAJOR) {
@@ -82,13 +71,13 @@ void validate_tensors(const Shape& input_shape, const Shape& index_shape, const 
         index_shape.rank() == INDEX_RANK_CONSTRAINT,
         "According to TOSA specification, index tensor must be of rank {}, it is {} instead.",
         INDEX_RANK_CONSTRAINT,
-        input_shape.rank());
+        index_shape.rank());
 
     TT_FATAL(
         source_shape.rank() == SOURCE_RANK_CONSTRAINT,
         "According to TOSA specification, source tensor must be of rank {}, it is {} instead.",
         SOURCE_RANK_CONSTRAINT,
-        input_shape.rank());
+        source_shape.rank());
 
     TT_FATAL(
         input_shape[0] == source_shape[0],
@@ -104,7 +93,7 @@ void validate_tensors(const Shape& input_shape, const Shape& index_shape, const 
 
     TT_FATAL(
         input_shape[0] == index_shape[0],
-        "Input shape has a different dimension C than index shape (input shape: {}, index shape: {}).",
+        "Input shape has a different dimension N than index shape (input shape: {}, index shape: {}).",
         input_shape,
         index_shape);
 
@@ -118,8 +107,14 @@ void validate_tensors(const Shape& input_shape, const Shape& index_shape, const 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-Tensor TOSAScatterOperation::invoke(
-    const QueueId& queue_id,
+using namespace CMAKE_UNIQUE_NAMESPACE;
+using namespace scatter;
+
+}  // namespace ttnn::operations::data_movement
+
+namespace ttnn {
+
+Tensor tosa_scatter(
     const Tensor& input_tensor,
     const Tensor& index_tensor,
     const Tensor& source_tensor,
@@ -128,34 +123,48 @@ Tensor TOSAScatterOperation::invoke(
     const auto& index_shape{index_tensor.logical_shape()};
     const auto& source_shape{source_tensor.logical_shape()};
 
-    CMAKE_UNIQUE_NAMESPACE::validate_tensors(input_shape, index_shape, source_shape);
+    operations::data_movement::CMAKE_UNIQUE_NAMESPACE::validate_tensors(input_shape, index_shape, source_shape);
+
+    // Same bail-out as ttnn::scatter; this entry point builds the device op itself. Source is not
+    // checked - validate_tensors pins it to (N, W, C), so an empty source implies an empty input or
+    // index. See #56881.
+    if (input_tensor.logical_volume() == 0 || index_tensor.logical_volume() == 0) {
+        // validate_tensors checks shapes only, so run the device operation's validation too.
+        ttnn::prim::ScatterDeviceOperation::validate_on_program_cache_miss(
+            ttnn::prim::ScatterParams{
+                operations::data_movement::LAST_DIMENSION,
+                output_memory_config.value_or(input_tensor.memory_config()),
+                operations::data_movement::scatter::ScatterReductionType::INVALID,
+                std::nullopt},
+            ttnn::prim::ScatterInputs{input_tensor, index_tensor, source_tensor});
+        return input_tensor;
+    }
 
     const uint32_t N = input_shape[0];
-    const uint32_t K = input_shape[1];
     const uint32_t W = index_shape[1];
     const uint32_t C = input_shape[2];
 
-    Tensor processed_input_tensor =
-        CMAKE_UNIQUE_NAMESPACE::pre_tosa_scatter_transform_tensor(input_tensor, N, K, W, C, InputTensorType::INPUT);
+    Tensor processed_input_tensor = operations::data_movement::pre_tosa_scatter_transform_tensor(
+        input_tensor, N, W, C, operations::data_movement::InputTensorType::INPUT);
 
-    Tensor processed_index_tensor =
-        CMAKE_UNIQUE_NAMESPACE::pre_tosa_scatter_transform_tensor(index_tensor, N, K, W, C, InputTensorType::INDEX);
+    Tensor processed_index_tensor = operations::data_movement::pre_tosa_scatter_transform_tensor(
+        index_tensor, N, W, C, operations::data_movement::InputTensorType::INDEX);
 
-    Tensor processed_source_tensor =
-        CMAKE_UNIQUE_NAMESPACE::pre_tosa_scatter_transform_tensor(source_tensor, N, K, W, C, InputTensorType::SOURCE);
+    Tensor processed_source_tensor = operations::data_movement::pre_tosa_scatter_transform_tensor(
+        source_tensor, N, W, C, operations::data_movement::InputTensorType::SOURCE);
 
     const MemoryConfig final_memory_config{
         output_memory_config.has_value() ? output_memory_config.value() : input_tensor.memory_config()};
 
     Tensor output = ttnn::prim::scatter(
         processed_input_tensor,
-        LAST_DIMENSION,
+        operations::data_movement::LAST_DIMENSION,
         processed_index_tensor,
         processed_source_tensor,
         final_memory_config,
-        std::nullopt,
-        queue_id);
-    return CMAKE_UNIQUE_NAMESPACE::post_tosa_scatter_transform_tensor(output, N, K, W, C, input_tensor.layout());
+        operations::data_movement::scatter::ScatterReductionType::INVALID,
+        std::nullopt);
+    return operations::data_movement::post_tosa_scatter_transform_tensor(output, input_tensor.layout());
 }
 
-}  // namespace ttnn::operations::data_movement
+}  // namespace ttnn

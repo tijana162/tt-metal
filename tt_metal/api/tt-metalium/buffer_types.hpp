@@ -1,45 +1,15 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <cstdint>
+// DEPRECATED-FORWARDING-HEADER: <tt-metalium/buffer_types.hpp> moved to <tt-metalium/memory/buffer/buffer_types.hpp>.
+// This forwarding header will be removed after 2027-03-05.
+#ifndef TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+// NOLINTNEXTLINE(clang-diagnostic-#warnings,clang-diagnostic-#pragma-messages)
+#warning \
+    "<tt-metalium/buffer_types.hpp> is deprecated and will be removed after 2027-03-05; include <tt-metalium/memory/buffer/buffer_types.hpp> instead (define TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS to silence this message)"
+#endif
 
-namespace tt {
-namespace tt_metal {
-
-enum class TensorMemoryLayout {
-    INTERLEAVED = 0,
-    HEIGHT_SHARDED = 2,
-    WIDTH_SHARDED = 3,
-    BLOCK_SHARDED = 4,
-};
-
-enum class ShardOrientation {
-    ROW_MAJOR = 0,
-    COL_MAJOR,
-};
-
-enum class ShardDistributionStrategy {
-    // Distribute each shard to each of the cores in a linearized list in a round-robin manner.
-    ROUND_ROBIN_1D = 0,
-    // Distribute a 2D grid of shards to a 2D grid of cores with one to one mapping.
-    GRID_2D = 1,
-};
-
-enum class ShardMode {
-    PHYSICAL,  // TODO: Deprecate this option to treat shard shape as physical
-    LOGICAL,
-};
-
-enum class BufferType {
-    DRAM,
-    L1,
-    SYSTEM_MEMORY,
-    L1_SMALL,
-    TRACE,
-};
-
-}  // namespace tt_metal
-}  // namespace tt
+#include <tt-metalium/memory/buffer/buffer_types.hpp>  // IWYU pragma: export

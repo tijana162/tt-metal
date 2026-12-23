@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -7,6 +7,8 @@
 #include <tt_stl/span.hpp>
 
 #include "tensor_generated.h"
+
+#include "tensor/flatbuffer/tensor_file_layout.hpp"
 
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_spec.hpp"
@@ -20,15 +22,22 @@ namespace ttnn {
 // Only inline file storage (data stored in same file) is currently supported.
 Tensor from_flatbuffer(
     const ttnn::flatbuffer::Tensor* fb_tensor,
-    tt::stl::Span<std::byte> tensor_data,
-    tt::tt_metal::MemoryPin memory_pin);
+    ttsl::Span<std::byte> tensor_data,
+    const tt::tt_metal::MemoryPin& memory_pin);
 
 // Converts Tensor object to FlatBuffer representation, writing the serialized flatbuffer object to `builder` and
-// recording tensor buffers that need to be serialized in-order to `buffers` vector. Replicated buffers are
-// deduplicated, so that the number of copies that need to be written out from `buffers` is minimized.
+// recording tensor buffers that need to be serialized in-order to `buffers` vector, each with the offset it must
+// be written at. Replicated buffers are deduplicated, so that the number of copies that need to be written out
+// from `buffers` is minimized.
+//
+// The shards are checked against the tensor topology first (verify_shards_match_topology); a caller that has run that
+// check on `tensor` already passes `verify_shards = false`.
 //
 // Only inline file storage (data stored in the same file) is currently supported.
 flatbuffers::Offset<ttnn::flatbuffer::Tensor> to_flatbuffer(
-    const Tensor& tensor, flatbuffers::FlatBufferBuilder& builder, std::vector<tt::tt_metal::HostBuffer>& buffers);
+    const Tensor& tensor,
+    flatbuffers::FlatBufferBuilder& builder,
+    std::vector<SerializedTensorBuffer>& buffers,
+    bool verify_shards = true);
 
 }  // namespace ttnn

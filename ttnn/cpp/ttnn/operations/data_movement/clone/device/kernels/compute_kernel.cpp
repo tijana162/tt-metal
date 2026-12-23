@@ -1,29 +1,28 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-#include "compute_kernel_api/tile_move_copy.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
-namespace NAMESPACE {
-void MAIN {
-    uint32_t src_cb_id = get_compile_time_arg_val(0);
-    uint32_t dst_cb_id = get_compile_time_arg_val(1);
-    uint32_t num_tiles = get_compile_time_arg_val(2);
-    unary_op_init_common(src_cb_id, dst_cb_id);
-    for (uint32_t i = 0; i < num_tiles; ++i) {
-        cb_wait_front(src_cb_id, 1);
-        tile_regs_acquire();
-        copy_tile(src_cb_id, 0, 0);
-        tile_regs_commit();
-        cb_pop_front(src_cb_id, 1);
+void kernel_main() {
+    constexpr auto num_tiles = get_arg(args::num_tiles);
+    DataflowBuffer dfb_src_obj(dfb::src);
+    DataflowBuffer dfb_dst_obj(dfb::dst);
 
-        cb_reserve_back(dst_cb_id, 1);
-        tile_regs_wait();
-        pack_tile(0, dst_cb_id, 0);
-        tile_regs_release();
-        cb_push_back(dst_cb_id, 1);
-    }
+    compute_kernel_hw_startup(dfb::src, dfb::dst);
+
+    compute_kernel_lib::copy<
+        compute_kernel_lib::input(
+            dfb::src,
+            compute_kernel_lib::WaitPolicy::PerTile,
+            compute_kernel_lib::PopPolicy::PerTile,
+            compute_kernel_lib::DataFormatReconfig::Disabled),
+        compute_kernel_lib::output(
+            dfb::dst,
+            compute_kernel_lib::ReservePolicy::PerTile,
+            compute_kernel_lib::PushPolicy::PerTile,
+            compute_kernel_lib::DataFormatReconfig::Disabled)>(
+        compute_kernel_lib::IterationShape::tiles(num_tiles), dfb_src_obj, dfb_dst_obj);
 }
-}  // namespace NAMESPACE

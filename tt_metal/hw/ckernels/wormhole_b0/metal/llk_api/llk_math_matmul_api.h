@@ -1,54 +1,88 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
+#include "sanitizer/api.h"
 
 /*************************************************************************
  * LLK MATMUL
  *************************************************************************/
 
-template <int NUM_FIDELITY_PHASES, int THROTTLE_LEVEL = 0>
+// ROW_MOP: must be false on Wormhole (see _llk_math_matmul_init_).
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
 inline void llk_math_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
     const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
+    const std::uint32_t rt_dim = 1) {
     const std::uint32_t in0_id = get_operand_id(operandA);
     const std::uint32_t in1_id = get_operand_id(operandB);
 
-    // TODO: this flags is only for computing 8x32 tile shape, although current impl assumes the in0 tile is still
-    // 16x32. We should remove this flag in the furture and add impl for 8x32 input tile shape
-    const bool partial_face = 0;
+    // In0/operandA -> srcB, In1/operandB -> srcA
+    SAN_HOOK(init<OperationFpuMatmul>(
+        StateVal<OperationFpuMatmul::MathFidelity>(to_underlying(math_fidelity)),
+        StateVal<OperationFpuMatmul::ThrottleLevel>(THROTTLE_LEVEL),
+        StateVal<OperationFpuMatmul::CtDim>(ct_dim),
+        StateVal<OperationFpuMatmul::RtDim>(rt_dim),
+        StateVal<Operand<Exu::Fpu>::Format>(unpack_dst_format[in1_id]),
+        StateDiscard<std::uint32_t>(transpose),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in1_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
+        StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
 
-    const std::uint32_t in0_tile_r_dim = get_operand_tile_r_dim(in0_id);
-    const std::uint32_t in0_tile_c_dim = get_operand_tile_c_dim(in0_id);
-    const std::uint32_t in1_tile_r_dim = get_operand_tile_r_dim(in1_id);
-    const std::uint32_t in1_tile_c_dim = get_operand_tile_c_dim(in1_id);
-
-    _llk_math_matmul_init_<NUM_FIDELITY_PHASES, DstTileFaceLayout::RowMajor, THROTTLE_LEVEL>(
-        in0_tile_r_dim,
-        in0_tile_c_dim,
-        in1_tile_r_dim,
-        in1_tile_c_dim,
-        partial_face,
-        transpose,
-        ct_dim,
-        rt_dim,
-        kt_dim);
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+        get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
 
-template <int NUM_FIDELITY_PHASES, int THROTTLE_LEVEL = 0, uint32_t num_faces = 4 /*not used*/>
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool ROW_MOP = false,
+    std::uint32_t num_faces = 4 /*not used*/>
 inline void llk_math_matmul(
-    const uint dst_index,
-    const bool transpose = false,
-    const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
-    _llk_math_matmul_<NUM_FIDELITY_PHASES, DstTileFaceLayout::RowMajor, THROTTLE_LEVEL>(
-        dst_index, transpose, ct_dim, rt_dim, kt_dim);
+    const std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1) {
+    static_assert(num_faces == 4, "num_faces other than 4 is not supported in llk_math_matmul");
+    LLK_ASSERT(
+        (ckernel::math::get_dest_max_matmul_tiles(dst_index, ct_dim, rt_dim) <
+         get_dest_max_tiles_rt<DST_SYNC_MODE, DstTileShape::Tile32x32>()),
+        "llk_math_matmul: computed matmul dest tile range exceeds available dest register "
+        "capacity. Uncomment the DPRINT block below and enable DPRINT support to inspect "
+        "the calculated and max dest tile values.");
+
+    // DPRINT("llk_math_matmul: calculated dest tiles = {}, max dest tiles = {} (dst_index={}, ct_dim={},
+    // rt_dim={})\n",
+    //     ckernel::math::get_dest_max_matmul_tiles(dst_index, ct_dim, rt_dim),
+    //     get_dest_max_tiles_rt<DST_SYNC_MODE, DstTileShape::Tile32x32>(),
+    //     dst_index,
+    //     ct_dim,
+    //     rt_dim);
+
+    SAN_HOOK(execute<OperationFpuMatmul>(
+        StateVal<OperationFpuMatmul::MathFidelity>(to_underlying(math_fidelity)),
+        StateVal<OperationFpuMatmul::ThrottleLevel>(THROTTLE_LEVEL),
+        StateVal<OperationFpuMatmul::CtDim>(ct_dim),
+        StateVal<OperationFpuMatmul::RtDim>(rt_dim),
+        StateDiscard<std::uint32_t>(dst_index)));
+
+    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(dst_index, ct_dim, rt_dim);
+}
+
+// k_steps consecutive K steps into the same output block: the same as k_steps calls without k_steps.
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool ROW_MOP = false,
+    std::uint32_t num_faces = 4 /*not used*/>
+inline void llk_math_matmul(
+    const uint dst_index, const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint32_t k_steps) {
+    for (std::uint32_t k = 0; k < k_steps; k++) {
+        llk_math_matmul<math_fidelity, THROTTLE_LEVEL, ROW_MOP, num_faces>(dst_index, ct_dim, rt_dim);
+    }
 }

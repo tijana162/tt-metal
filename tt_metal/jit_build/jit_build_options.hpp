@@ -1,19 +1,23 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <stdint.h>
+#include <cstdint>
 #include <cstddef>
-#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/hlk_desc.hpp>
+#include "hlk_desc.hpp"
 #include <hostdevcommon/kernel_structs.h>
+#include <tt-metalium/data_formats/face_geometry.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 
+namespace tt::tt_metal {
 enum class MathFidelity : uint8_t;
+}  // namespace tt::tt_metal
 namespace tt {
 enum CBIndex : std::uint8_t;
 }  // namespace tt
@@ -30,7 +34,7 @@ public:
     std::string path;
 
     // HLK config
-    tt::tt_hlk_desc hlk_desc{};
+    tt::tt_hlk_desc hlk_desc;
 
     // We can keep for future WH support, otherwise not used in GS
     bool fp32_dest_acc_en{};
@@ -56,6 +60,14 @@ public:
         uint32_t tile_r_dim,
         uint32_t tile_c_dim);
     void set_cb_tile_size_all_cores(CBIndex cb_id, uint32_t tile_size);
+
+    void set_cb_data_fmt_and_tile(CBIndex cb_id, DataFormat data_format, const std::optional<Tile>& tile);
+    void set_cb_data_fmt_tile_and_face_geometry(
+        CBIndex cb_id,
+        DataFormat data_format,
+        const std::optional<Tile>& tile,
+        const std::optional<FaceGeometry>& unpack_face_geometry);
+
     // old API name
     void set_hlk_operand_dataformat_all_cores(HlkOperand op_id, DataFormat data_format);
 };

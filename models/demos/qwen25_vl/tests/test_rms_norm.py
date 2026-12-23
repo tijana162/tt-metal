@@ -1,7 +1,6 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
-import os
 
 import pytest
 import torch
@@ -9,19 +8,17 @@ from loguru import logger
 
 import ttnn
 from models.common.rmsnorm import RMSNorm as RMSNorm
-from models.demos.qwen25_vl.tt.model_config import VisionModelArgs
+from models.common.utility_functions import comp_allclose, comp_pcc
+from models.demos.qwen25_vl.tt.model_config import VisionModelArgs, qwen25_vl_mesh_shape
+from models.tt_transformers.tt.ccl import TT_CCL
+from models.tt_transformers.tt.common import Mode
 from models.tt_transformers.tt.distributed_norm import DistributedNorm
-from models.utility_functions import comp_allclose, comp_pcc
 
 
 @torch.no_grad()
 @pytest.mark.parametrize(
     "mesh_device",
-    [
-        {"N150": (1, 1), "N300": (1, 2), "T3K": (1, 8), "TG": (8, 4)}.get(
-            os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids())
-        )
-    ],
+    [qwen25_vl_mesh_shape()],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -35,14 +32,16 @@ from models.utility_functions import comp_allclose, comp_pcc
         14308,  # from 3B test image
     ),
 )
+@pytest.mark.parametrize("device_params", [{"fabric_config": True}], indirect=True)
 def test_rms_norm_inference(
     max_seq_len,
     batch_size,
     mesh_device,
-    use_program_cache,
+    qwen25_vl_mesh_device,
     reset_seeds,
     ensure_gc,
 ):
+    mesh_device = qwen25_vl_mesh_device
     dtype = ttnn.bfloat16
 
     model_args = VisionModelArgs(mesh_device, dummy_weights=True, max_batch_size=batch_size, max_seq_len=max_seq_len)
@@ -53,9 +52,10 @@ def test_rms_norm_inference(
     state_dict = {f"norm1.{k}": v for k, v in state_dict.items()}
 
     # Create the inner RMSNorm
+    tt_ccl = TT_CCL(mesh_device)
     tt_inner_norm = RMSNorm(
         device=mesh_device,
-        dim=model_args.dim,
+        dim=model_args.vision_dim,
         eps=1e-6,  # Qwen2_5_VLVisionBlock hard-codes this
         state_dict=state_dict,
         state_dict_prefix="",
@@ -65,9 +65,9 @@ def test_rms_norm_inference(
     )
 
     # Wrap it in DistributedNorm
-    tt_model = DistributedNorm(tt_inner_norm, model_args, TG=model_args.is_galaxy)
+    tt_model = DistributedNorm(tt_inner_norm, model_args, tt_ccl=tt_ccl, TG=model_args.is_galaxy)
 
-    input = torch.rand(1, 1, max_seq_len, model_args.dim)
+    input = torch.rand(1, 1, max_seq_len, model_args.vision_dim)
     reference_output = reference_model(input)
 
     # DistributedNorm inputs are fractured across devices and interleaved in DRAM (for prefill) and L1 (for decode)
@@ -80,7 +80,7 @@ def test_rms_norm_inference(
         memory_config=(ttnn.DRAM_MEMORY_CONFIG),
     )
 
-    tt_output = tt_model(tt_input, mode="prefill")
+    tt_output = tt_model(tt_input, mode=Mode.PREFILL)
 
     # DistributedNorm outputs are replicated across devices
     tt_output_torch = ttnn.to_torch(

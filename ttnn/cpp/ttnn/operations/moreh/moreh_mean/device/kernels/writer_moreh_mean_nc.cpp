@@ -1,39 +1,33 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const auto output_addr = get_arg_val<uint32_t>(0);
-    const auto num_tiles = get_arg_val<uint32_t>(1);
-    const auto start_id = get_arg_val<uint32_t>(2);
-    const auto output_is_dram = (get_arg_val<uint32_t>(3) == 1);
+    const auto num_tiles = get_arg(args::num_tiles);
+    const auto start_id = get_arg(args::start_id);
 
-    constexpr uint32_t cb_id_out = 16;
     constexpr uint32_t onetile = 1;
 
-    uint32_t output_tile_bytes = get_tile_size(cb_id_out);
-    const auto output_data_format = get_dataformat(cb_id_out);
+    const auto s = TensorAccessor(tensor::output);
 
-    const InterleavedAddrGenFast<true> dram_output_addrg = {
-        .bank_base_address = output_addr, .page_size = output_tile_bytes, .data_format = output_data_format};
-    const InterleavedAddrGenFast<false> l1_output_addrg = {
-        .bank_base_address = output_addr, .page_size = output_tile_bytes, .data_format = output_data_format};
+    Noc noc;
+    DataflowBuffer dfb_out(dfb::out);
+    const auto out_tile_bytes = dfb_out.get_tile_size();
 
     for (uint32_t i = start_id; i < start_id + num_tiles; i++) {
         uint32_t write_tile_id = i;
-        cb_wait_front(cb_id_out, onetile);
+        dfb_out.wait_front(onetile);
 
-        uint32_t l1_read_addr = get_read_ptr(cb_id_out);
-        if (output_is_dram) {
-            noc_async_write_tile(write_tile_id, dram_output_addrg, l1_read_addr);
-        } else {
-            noc_async_write_tile(write_tile_id, l1_output_addrg, l1_read_addr);
-        }
-        noc_async_write_barrier();
-        cb_pop_front(cb_id_out, onetile);
+        noc.async_write(dfb_out, s, out_tile_bytes, {.offset_bytes = 0}, {.page_id = write_tile_id});
+        noc.async_write_barrier();
+        dfb_out.pop_front(onetile);
     }
 }

@@ -1,61 +1,65 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
 
 void kernel_main() {
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_tile_id = get_arg_val<uint32_t>(1);
-    const uint32_t src_num_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t dst_shard_width = get_arg_val<uint32_t>(4);
-    const uint32_t nD_stride = get_arg_val<uint32_t>(5);
-    const uint32_t d_stride = get_arg_val<uint32_t>(6);
-    const uint32_t n_stride = get_arg_val<uint32_t>(7);
-    const uint32_t c_stride = get_arg_val<uint32_t>(8);
-    const uint32_t D = get_arg_val<uint32_t>(9);
-    const uint32_t N = get_arg_val<uint32_t>(10);
-    const uint32_t C = get_arg_val<uint32_t>(11);
-    const uint32_t Ht = get_arg_val<uint32_t>(12);
-    const uint32_t Wt = get_arg_val<uint32_t>(13);
-    const uint32_t cND = get_arg_val<uint32_t>(14);  // collapsed dims > 5
-    const uint32_t src_addr_b = get_arg_val<uint32_t>(15);
-    const uint32_t nD_stride_b = get_arg_val<uint32_t>(16);
-    const uint32_t d_stride_b = get_arg_val<uint32_t>(17);
-    const uint32_t n_stride_b = get_arg_val<uint32_t>(18);
-    const uint32_t c_stride_b = get_arg_val<uint32_t>(19);
-    const uint32_t src_num_tiles_b = get_arg_val<uint32_t>(20);
+    const uint32_t start_tile_id = get_arg(args::start_tile_id);
+    const uint32_t src_num_tiles = get_arg(args::src_num_tiles);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
+    const uint32_t dst_shard_width = get_arg(args::dst_shard_width);
+    const uint32_t nD_stride = get_arg(args::nD_stride);
+    const uint32_t d_stride = get_arg(args::d_stride);
+    const uint32_t n_stride = get_arg(args::n_stride);
+    const uint32_t c_stride = get_arg(args::c_stride);
+    const uint32_t D = get_arg(args::D);
+    const uint32_t N = get_arg(args::N);
+    const uint32_t C = get_arg(args::C);
+    const uint32_t Ht = get_arg(args::Ht);
+    const uint32_t Wt = get_arg(args::Wt);
+    const uint32_t cND = get_arg(args::cND);  // collapsed dims > 5
+    const uint32_t nD_stride_b = get_arg(args::nD_stride_b);
+    const uint32_t d_stride_b = get_arg(args::d_stride_b);
+    const uint32_t n_stride_b = get_arg(args::n_stride_b);
+    const uint32_t c_stride_b = get_arg(args::c_stride_b);
+    const uint32_t src_num_tiles_b = get_arg(args::src_num_tiles_b);
+    // Each operand's own tile-row width. An operand may be padded wider than the output (e.g. a caller
+    // over-pads via tilize_with_val_padding), so its per-row page-id advance must use its own Wt, not the
+    // output's Wt (arg 13, used below only to derive per-core start/end tile coordinates in output space).
+    const uint32_t a_row_wt = get_arg(args::a_row_wt);
+    const uint32_t b_row_wt = get_arg(args::b_row_wt);
 
-    constexpr auto cb_id_src = tt::CBIndex::c_0;
-    constexpr auto cb_id_src_b = tt::CBIndex::c_1;
+    constexpr auto cb_id_src = dfb::in_a;
+    constexpr auto cb_id_src_b = dfb::in_b;
+
+    Noc noc;
+    DataflowBuffer dfb_src(cb_id_src);
+    DataflowBuffer dfb_src_b(cb_id_src_b);
 
 #if SRC_SHARDED
-    cb_reserve_back(cb_id_src, src_num_tiles);
-    cb_push_back(cb_id_src, src_num_tiles);
+    dfb_src.reserve_back(src_num_tiles);
+    dfb_src.push_back(src_num_tiles);
 #else
-    constexpr bool src_is_dram = get_compile_time_arg_val(0) == 1;
-    const uint32_t src_tile_bytes = get_tile_size(cb_id_src);
-    const DataFormat src_data_format = get_dataformat(cb_id_src);
-    const InterleavedAddrGenFast<src_is_dram> src = {
-        .bank_base_address = src_addr, .page_size = src_tile_bytes, .data_format = src_data_format};
+    const uint32_t src_tile_bytes = dfb_src.get_entry_size();
+    const auto src = TensorAccessor(tensor::src_a);
 #endif
 #if SRC_SHARDED_B
-    cb_reserve_back(cb_id_src_b, src_num_tiles_b);
-    cb_push_back(cb_id_src_b, src_num_tiles_b);
+    dfb_src_b.reserve_back(src_num_tiles_b);
+    dfb_src_b.push_back(src_num_tiles_b);
 #else
-    constexpr bool src_is_dram_b = get_compile_time_arg_val(2) == 1;
-    const uint32_t src_tile_bytes_b = get_tile_size(cb_id_src_b);
-    const DataFormat src_data_format_b = get_dataformat(cb_id_src_b);
-
-    const InterleavedAddrGenFast<src_is_dram_b> src_b = {
-        .bank_base_address = src_addr_b, .page_size = src_tile_bytes_b, .data_format = src_data_format_b};
+    const uint32_t src_tile_bytes_b = dfb_src_b.get_entry_size();
+    const auto src_b = TensorAccessor(tensor::src_b);
 #endif
 #if !SRC_SHARDED || !SRC_SHARDED_B
     constexpr uint32_t onetile = 1;
-    constexpr bool has_sharding = get_compile_time_arg_val(1) == 1;
+    constexpr bool has_sharding = get_arg(args::has_sharding) == 1;
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;
@@ -75,15 +79,16 @@ void kernel_main() {
 
     // this is the INPUT tile offset
     uint32_t tile_offset =
-        start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride + start_th * Wt;
-    uint32_t next_c_shift = c_stride - HtWt;
+        start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride + start_th * a_row_wt;
+    uint32_t next_c_shift = c_stride - Ht * a_row_wt;
     uint32_t next_n_shift = n_stride - c_stride * C;
     uint32_t next_d_shift = d_stride - n_stride * N;
     uint32_t next_nd_shift = nD_stride - d_stride * D;
 
     uint32_t tile_offset_b =
-        start_nd * nD_stride_b + start_d * d_stride_b + start_n * n_stride_b + start_c * c_stride_b + start_th * Wt;
-    uint32_t next_c_shift_b = c_stride_b - HtWt;
+        start_nd * nD_stride_b + start_d * d_stride_b + start_n * n_stride_b + start_c * c_stride_b +
+        start_th * b_row_wt;
+    uint32_t next_c_shift_b = c_stride_b - Ht * b_row_wt;
     uint32_t next_n_shift_b = n_stride_b - c_stride_b * C;
     uint32_t next_d_shift_b = d_stride_b - n_stride_b * N;
     uint32_t next_nd_shift_b = nD_stride_b - d_stride_b * D;
@@ -97,32 +102,36 @@ void kernel_main() {
                         for (uint32_t tw = start_tw; tw < end_tw && num_tiles_read < dst_num_tiles;
                              ++tw, ++num_tiles_read) {
 #if !SRC_SHARDED
-                            cb_reserve_back(cb_id_src, onetile);
-                            uint32_t l1_write_addr_src = get_write_ptr(cb_id_src);
-                            noc_async_read_tile(tile_offset + tw, src, l1_write_addr_src);
+                            dfb_src.reserve_back(onetile);
+                            noc.async_read(
+                                src, dfb_src, src_tile_bytes, {.page_id = tile_offset + tw}, {.offset_bytes = 0});
 #endif
 #if !SRC_SHARDED_B
                             // read a tile from src_b
-                            cb_reserve_back(cb_id_src_b, onetile);
-                            uint32_t l1_write_addr_b = get_write_ptr(cb_id_src_b);
-                            noc_async_read_tile(tile_offset_b + tw, src_b, l1_write_addr_b);
+                            dfb_src_b.reserve_back(onetile);
+                            noc.async_read(
+                                src_b,
+                                dfb_src_b,
+                                src_tile_bytes_b,
+                                {.page_id = tile_offset_b + tw},
+                                {.offset_bytes = 0});
 #endif
 #if !SRC_SHARDED || !SRC_SHARDED_B
-                            noc_async_read_barrier();
+                            noc.async_read_barrier();
 #endif
 #if !SRC_SHARDED
-                            cb_push_back(cb_id_src, onetile);
+                            dfb_src.push_back(onetile);
 #endif
 #if !SRC_SHARDED_B
-                            cb_push_back(cb_id_src_b, onetile);
+                            dfb_src_b.push_back(onetile);
 #endif
                         }
                         if constexpr (!has_sharding) {
                             // next row of tiles should start at the first column
                             start_tw = 0;
                         }
-                        tile_offset += Wt;
-                        tile_offset_b += Wt;
+                        tile_offset += a_row_wt;
+                        tile_offset_b += b_row_wt;
                     }
                     tile_offset += next_c_shift;
                     tile_offset_b += next_c_shift_b;

@@ -1,8 +1,11 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moreh_softmax_backward_device_operation.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace ttnn::operations::moreh::moreh_softmax_backward {
 
@@ -14,7 +17,7 @@ bool is_moreh_softmax_backward_w_small_available(const Tensor& tensor) {
 
     tt::DataFormat data_format = tt::tt_metal::datatype_to_dataformat_converter(tensor.dtype());
 
-    auto tile_size = tt::tt_metal::detail::TileSize(data_format);
+    auto tile_size = tt::tile_size(data_format);
 
     int32_t cb_usage = 0;        // bytes
     cb_usage += Wt * tile_size;  // output
@@ -35,7 +38,7 @@ bool is_moreh_softmax_backward_h_small_available(const Tensor& tensor) {
 
     tt::DataFormat data_format = tt::tt_metal::datatype_to_dataformat_converter(tensor.dtype());
 
-    auto tile_size = tt::tt_metal::detail::TileSize(data_format);
+    auto tile_size = tt::tile_size(data_format);
 
     int32_t cb_usage = 0;        // bytes
     cb_usage += Ht * tile_size;  // output
@@ -69,28 +72,53 @@ void MorehSoftmaxBackwardOperation::validate_inputs(
     const auto& output_grad_tensor = tensor_args.output_grad_tensor;
     TT_FATAL(output_tensor.storage_type() == StorageType::DEVICE, "Operands to softmax need to be on device!");
     TT_FATAL(output_grad_tensor.storage_type() == StorageType::DEVICE, "Operands to softmax need to be on device!");
-    TT_FATAL(output_tensor.buffer() != nullptr, "Operands to softmax need to be allocated in buffers on device!");
-    TT_FATAL(output_grad_tensor.buffer() != nullptr, "Operands to softmax need to be allocated in buffers on device!");
+    TT_FATAL(output_tensor.is_allocated(), "Operands to softmax need to be allocated in buffers on device!");
+    TT_FATAL(output_grad_tensor.is_allocated(), "Operands to softmax need to be allocated in buffers on device!");
     TT_FATAL((output_tensor.layout() == Layout::TILE), "Output to softmax must be tilized");
     TT_FATAL((output_grad_tensor.layout() == Layout::TILE), "Output_grad to softmax must be tilized");
-    TT_FATAL(
-        output_tensor.dtype() == DataType::BFLOAT16 || output_tensor.dtype() == DataType::BFLOAT8_B,
-        "Output_tensor dtype should be bfloat16 or bfloat8_b");
-    TT_FATAL(
-        output_grad_tensor.dtype() == DataType::BFLOAT16 || output_grad_tensor.dtype() == DataType::BFLOAT8_B,
-        "Output_tensor_grad dtype should be bfloat16 or bfloat8_b");
-
     const auto rank = output_tensor.logical_shape().rank();
     const auto dim = operation_attributes.dim;
     TT_FATAL(dim >= 0 && dim < rank, "dim {} should be less than output tensor rank {}", dim, rank);
+
+    if (get_parallelization_strategy(operation_attributes, tensor_args) !=
+        MorehSoftmaxBackwardOpParallelizationStrategy::LARGE_C) {
+        // The H/W readers fill the scaler/mask buffers (sized in the input_grad format) with raw bfloat16 tiles,
+        // so block-float formats are not supported.
+        TT_FATAL(output_tensor.dtype() == DataType::BFLOAT16, "Output_tensor dtype should be bfloat16");
+        TT_FATAL(output_grad_tensor.dtype() == DataType::BFLOAT16, "Output_tensor_grad dtype should be bfloat16");
+    } else {
+        // The C kernel sizes the output/output_grad buffers in the input_grad format, so all dtypes must match.
+        TT_FATAL(
+            output_tensor.dtype() == DataType::BFLOAT16 || output_tensor.dtype() == DataType::BFLOAT8_B,
+            "Output_tensor dtype should be bfloat16 or bfloat8_b");
+        TT_FATAL(
+            output_grad_tensor.dtype() == output_tensor.dtype(),
+            "Output_tensor_grad dtype {} should match output_tensor dtype {}",
+            output_grad_tensor.dtype(),
+            output_tensor.dtype());
+    }
+    TT_FATAL(
+        output_tensor.logical_volume() > 0,
+        "Output to softmax backward must be non-empty, got shape {}",
+        output_tensor.logical_shape());
+    if (tensor_args.input_grad_tensor.has_value()) {
+        // The factories take every buffer format from input_grad, so it must match the incoming gradient.
+        const auto& input_grad = tensor_args.input_grad_tensor.value();
+        TT_FATAL(
+            input_grad.dtype() == output_grad_tensor.dtype(),
+            "input_grad dtype {} must match the output_grad dtype {}",
+            input_grad.dtype(),
+            output_grad_tensor.dtype());
+        TT_FATAL(input_grad.layout() == Layout::TILE, "input_grad must be tilized");
+        TT_FATAL(
+            input_grad.logical_shape() == output_tensor.logical_shape(),
+            "input_grad shape {} must match the output shape {}",
+            input_grad.logical_shape(),
+            output_tensor.logical_shape());
+    }
 }
 
 void MorehSoftmaxBackwardOperation::validate_on_program_cache_miss(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
-    validate_inputs(operation_attributes, tensor_args);
-}
-
-void MorehSoftmaxBackwardOperation::validate_on_program_cache_hit(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     validate_inputs(operation_attributes, tensor_args);
 }
@@ -100,7 +128,7 @@ MorehSoftmaxBackwardOperation::spec_return_value_t MorehSoftmaxBackwardOperation
     if (tensor_args.input_grad_tensor.has_value()) {
         return tensor_args.input_grad_tensor->tensor_spec();
     }
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         tensor_args.output_tensor.logical_shape(),
         tt::tt_metal::TensorLayout(
             tensor_args.output_tensor.dtype(),
@@ -117,27 +145,6 @@ MorehSoftmaxBackwardOperation::tensor_return_value_t MorehSoftmaxBackwardOperati
 
     return create_device_tensor(
         compute_output_specs(operation_attributes, tensor_args), tensor_args.output_tensor.device());
-}
-
-std::tuple<MorehSoftmaxBackwardOperation::operation_attributes_t, MorehSoftmaxBackwardOperation::tensor_args_t>
-MorehSoftmaxBackwardOperation::invoke(
-    const Tensor& output_tensor,
-    const Tensor& output_grad_tensor,
-    uint32_t dim,
-    const std::optional<Tensor>& input_grad_tensor,
-    const MorehSoftmaxBackwardOp op,
-    const MorehSoftmaxBackwardOpParallelizationStrategy strategy,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    return {
-        operation_attributes_t{
-            dim,
-            op,
-            strategy,
-            memory_config.value_or(output_tensor.memory_config()),
-            init_device_compute_kernel_config(
-                output_grad_tensor.device()->arch(), compute_kernel_config, MathFidelity::HiFi4)},
-        tensor_args_t{output_tensor, output_grad_tensor, input_grad_tensor}};
 }
 
 MorehSoftmaxBackwardOpParallelizationStrategy MorehSoftmaxBackwardOperation::get_parallelization_strategy(
@@ -199,3 +206,29 @@ MorehSoftmaxBackwardOpParallelizationStrategy MorehSoftmaxBackwardOperation::get
 }
 
 }  // namespace ttnn::operations::moreh::moreh_softmax_backward
+
+namespace ttnn::prim {
+ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOperation::tensor_return_value_t
+moreh_softmax_backward(
+    const Tensor& output_tensor,
+    const Tensor& output_grad_tensor,
+    uint32_t dim,
+    const std::optional<Tensor>& input_grad_tensor,
+    const ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp op,
+    const ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy strategy,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    using OperationType = ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOperation;
+    operations::check_tensor_on_device(output_tensor, "moreh_softmax_backward", "output_tensor");
+    operations::check_tensor_on_device(output_grad_tensor, "moreh_softmax_backward", "output_grad_tensor");
+    auto operation_attributes = OperationType::operation_attributes_t{
+        dim,
+        op,
+        strategy,
+        memory_config.value_or(output_tensor.memory_config()),
+        init_device_compute_kernel_config(
+            output_grad_tensor.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4)};
+    auto tensor_args = OperationType::tensor_args_t{output_tensor, output_grad_tensor, input_grad_tensor};
+    return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
+}
+}  // namespace ttnn::prim

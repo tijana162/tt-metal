@@ -1,52 +1,61 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/endpoints.h"
 #include "hostdevcommon/common_values.hpp"
+#include "experimental/kernel_args.h"
 
 // split REDUCE across cores
 void kernel_main() {
-    constexpr uint32_t reduce_receiver_semaphore_id = get_compile_time_arg_val(0);
-    constexpr uint32_t reduce_sender_semaphore_id = get_compile_time_arg_val(1);
-    constexpr uint32_t num_blocks = get_compile_time_arg_val(2);
-    constexpr uint32_t num_x = get_compile_time_arg_val(3);
-    constexpr uint32_t num_y = get_compile_time_arg_val(4);
-    constexpr bool use_two_stage_reduce = (bool)get_compile_time_arg_val(5);
-    constexpr uint32_t num_blocks_first_stage = get_compile_time_arg_val(6);
-    constexpr uint32_t num_blocks_second_stage = get_compile_time_arg_val(7);
-    constexpr uint32_t reduce_second_stage_semaphore_id = get_compile_time_arg_val(8);
-    constexpr uint32_t single_tile_size_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_ex_partial2 = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_ex2 = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_ex_external2 = get_compile_time_arg_val(12);
-    constexpr uint32_t post_reduce_sender_semaphore_id = get_compile_time_arg_val(13);
-    constexpr uint32_t cb_stats_reduced = get_compile_time_arg_val(14);  // [E[x], E[x^2]] local to sender
-    constexpr uint32_t cb_ex_global = get_compile_time_arg_val(15);      // [E[x], E[X^2]] global to all cores
+    constexpr uint32_t num_blocks = get_arg(args::num_blocks);
+    constexpr uint32_t num_x = get_arg(args::num_x);
+    constexpr uint32_t num_y = get_arg(args::num_y);
+    constexpr bool use_two_stage_reduce = get_arg(args::use_two_stage_reduce);
+    constexpr uint32_t num_blocks_first_stage = get_arg(args::num_blocks_first_stage);
+    constexpr uint32_t num_blocks_second_stage = get_arg(args::num_blocks_second_stage);
+    constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
+    // num_mcast_dests = num_x * num_y, the cell count of the multicast bounding
+    // box. For non-rectangular shard grids this differs from num_blocks (the
+    // worker count). The NoC ack counter must be credited against the
+    // rectangle size or noc_async_write_barrier() will wait forever.
+    constexpr uint32_t num_mcast_dests = get_arg(args::num_mcast_dests);
 
-    uint32_t post_reduce_sender_semaphore_addr = get_semaphore(post_reduce_sender_semaphore_id);
-    const uint32_t mcast_dest_noc_start_x = get_arg_val<uint32_t>(0);
-    const uint32_t mcast_dest_noc_start_y = get_arg_val<uint32_t>(1);
-    const uint32_t mcast_dest_noc_end_x = get_arg_val<uint32_t>(2);
-    const uint32_t mcast_dest_noc_end_y = get_arg_val<uint32_t>(3);
-    const uint32_t start_x = get_arg_val<uint32_t>(4);
-    const uint32_t start_y = get_arg_val<uint32_t>(5);
+    Noc noc_obj;
+    UnicastEndpoint remote_ep;
+    DataflowBuffer cb_ex_partial2_obj(dfb::ex_partial2);
+    DataflowBuffer cb_ex2_obj(dfb::ex2);
+    DataflowBuffer cb_ex_external2_obj(dfb::ex_external2);
+    DataflowBuffer cb_stats_reduced_obj(dfb::stats_reduced);  // [E[x], E[x^2]] local to sender
+    DataflowBuffer cb_ex_global_obj(dfb::ex_global);          // [E[x], E[X^2]] global to all cores
 
-    tt_l1_ptr uint32_t* in0_remote_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(6));
-    tt_l1_ptr uint32_t* in0_remote_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(6 + num_x));
+    Semaphore<> post_reduce_sender_sem(sem::post_reduce_sender);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
+    Semaphore<> reduce_second_stage_sem(sem::reduce_second_stage);
 
-    uint32_t reduce_receiver_semaphore_addr = get_semaphore(reduce_receiver_semaphore_id);
-    uint32_t reduce_sender_semaphore_addr = get_semaphore(reduce_sender_semaphore_id);
-    uint32_t reduce_second_stage_semaphore_addr = get_semaphore(reduce_second_stage_semaphore_id);
+    const uint32_t mcast_dest_noc_start_x = get_arg(args::mcast_dest_noc_start_x);
+    const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
+    const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
+    const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
+    const uint32_t start_x = get_arg(args::start_x);
+    const uint32_t start_y = get_arg(args::start_y);
 
-    const DataFormat data_format = get_dataformat(cb_ex_partial2);
+    const auto in0_remote_noc_x = get_arg(args::mcast_noc_x);
+    const auto in0_remote_noc_y = get_arg(args::mcast_noc_y);
 
-    uint64_t remote_noc_addrs[num_blocks];
+    uint32_t remote_noc_x[num_blocks];
+    uint32_t remote_noc_y[num_blocks];
 
     uint32_t x = start_x, y = start_y;
     for (uint32_t i = 0; i < num_blocks; ++i) {
-        remote_noc_addrs[i] = get_noc_addr(in0_remote_noc_x[x], in0_remote_noc_y[y], 0);
+        remote_noc_x[i] = in0_remote_noc_x[x];
+        remote_noc_y[i] = in0_remote_noc_y[y];
         ++x;
         if (x == num_x) {
             x = 0;
@@ -57,100 +66,115 @@ void kernel_main() {
         }
     }
 
-    const uint64_t multicast_data_noc = get_noc_multicast_addr(
-        mcast_dest_noc_start_x, mcast_dest_noc_start_y, mcast_dest_noc_end_x, mcast_dest_noc_end_y, 0);
-
-    const uint64_t reduce_sender_semaphore_noc_addr = multicast_data_noc | reduce_sender_semaphore_addr;
-
-    volatile tt_l1_ptr uint32_t* reduce_sender_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reduce_sender_semaphore_addr);
-    volatile tt_l1_ptr uint32_t* reduce_receiver_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reduce_receiver_semaphore_addr);
-    volatile tt_l1_ptr uint32_t* reduce_second_stage_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reduce_second_stage_semaphore_addr);
-
-    const auto& global_reduce_sender = [&](const uint32_t cb_partial,
-                                           const uint32_t cb_external,
-                                           const uint32_t cb_reduce_first_stage) __attribute__((always_inline)) {
+    const auto& global_reduce_sender = [&](auto& cb_partial,
+                                           auto& cb_external,
+                                           auto& cb_reduce_first_stage) __attribute__((always_inline)) {
         // global reduce
         // wait for local data ready
-        cb_wait_front(cb_partial, 1);  // TODO test for layernorm
+        cb_partial.wait_front(1);  // TODO test for layernorm
 
         // inc semaphore of other cores, tell other all-to-all workers to start
         if constexpr (num_blocks > 1) {
-            *reduce_sender_semaphore_addr_ptr = VALID;
-            noc_semaphore_wait(reduce_receiver_semaphore_addr_ptr, num_blocks - 1);
-            noc_semaphore_set(reduce_receiver_semaphore_addr_ptr, 0);
-            noc_semaphore_set_multicast(reduce_sender_semaphore_addr, reduce_sender_semaphore_noc_addr, num_blocks - 1);
+            reduce_sender_sem.set(VALID);
+            reduce_receiver_sem.wait(num_blocks - 1);
+            reduce_receiver_sem.set(0);
+            // num_dests counts the multicast bounding-box cells excluding self,
+            // not the worker count.
+            reduce_sender_sem.set_multicast(
+                noc_obj,
+                mcast_dest_noc_start_x,
+                mcast_dest_noc_start_y,
+                mcast_dest_noc_end_x,
+                mcast_dest_noc_end_y,
+                num_mcast_dests - 1);
         }
 
         // read data from other cores - first stage reduce
-        uint32_t l1_read_addr_ex_par = get_read_ptr(cb_partial);
+        uint32_t l1_read_addr_ex_par = cb_partial.get_read_ptr();
         // read from both stage
         // first stage
-        cb_reserve_back(cb_external, num_blocks_first_stage);
-        uint32_t l1_write_addr_external = get_write_ptr(cb_external);
+        cb_external.reserve_back(num_blocks_first_stage);
+        uint32_t write_offset = 0;
         for (uint32_t block = 0; block < num_blocks_first_stage; ++block) {
-            uint64_t noc_addr_ex_par = remote_noc_addrs[block] | (l1_read_addr_ex_par);
-            noc_async_read_one_packet(noc_addr_ex_par, l1_write_addr_external, single_tile_size_bytes);
-            l1_write_addr_external += single_tile_size_bytes;
+            noc_obj.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                remote_ep,
+                cb_external,
+                single_tile_size_bytes,
+                {.noc_x = remote_noc_x[block], .noc_y = remote_noc_y[block], .addr = l1_read_addr_ex_par},
+                {.offset_bytes = write_offset});
+            write_offset += single_tile_size_bytes;
         }
         l1_read_addr_ex_par += single_tile_size_bytes;
-        noc_async_read_barrier();
-        cb_push_back(cb_external, num_blocks_first_stage);
+        noc_obj.async_read_barrier();
+        cb_external.push_back(num_blocks_first_stage);
+        // The push moved the write pointer past the first-stage partials.
+        write_offset = 0;
 
         // sync with second-stage all-to-all workers
         if constexpr (use_two_stage_reduce) {
-            uint32_t l1_read_addr_ex = get_read_ptr(cb_reduce_first_stage);
+            uint32_t l1_read_addr_ex = cb_reduce_first_stage.get_read_ptr();
             uint32_t block_index_stride = num_x;
-            noc_semaphore_wait(reduce_second_stage_semaphore_addr_ptr, num_blocks_second_stage - 1);
-            noc_semaphore_set(reduce_second_stage_semaphore_addr_ptr, 0);
+            reduce_second_stage_sem.wait(num_blocks_second_stage - 1);
+            reduce_second_stage_sem.set(0);
 
             uint32_t curr_block_index = block_index_stride;
             for (uint32_t block = 0; block < num_blocks_second_stage - 1; ++block) {
-                uint64_t noc_addr_ex = remote_noc_addrs[curr_block_index] | (l1_read_addr_ex);
-                noc_async_read_one_packet(noc_addr_ex, l1_write_addr_external, single_tile_size_bytes);
-                l1_write_addr_external += single_tile_size_bytes;
+                noc_obj.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                    remote_ep,
+                    cb_external,
+                    single_tile_size_bytes,
+                    {.noc_x = remote_noc_x[curr_block_index],
+                     .noc_y = remote_noc_y[curr_block_index],
+                     .addr = l1_read_addr_ex},
+                    {.offset_bytes = write_offset});
+                write_offset += single_tile_size_bytes;
                 curr_block_index += block_index_stride;
             }
             l1_read_addr_ex += single_tile_size_bytes;
-            noc_async_read_barrier();
-            cb_push_back(
-                cb_external,
+            noc_obj.async_read_barrier();
+            cb_external.push_back(
                 (num_blocks_second_stage - 1));  // push back partials from all cores -> compute can start reducing now
         }
-        cb_pop_front(cb_partial, 1);
+        cb_partial.pop_front(1);
     };
-    global_reduce_sender(cb_ex_partial2, cb_ex_external2, cb_ex2);
+    global_reduce_sender(cb_ex_partial2_obj, cb_ex_external2_obj, cb_ex2_obj);
 
-    const uint64_t post_reduce_sender_semaphore_noc_addr = multicast_data_noc | post_reduce_sender_semaphore_addr;
-
-    volatile tt_l1_ptr uint32_t* post_reduce_sender_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(post_reduce_sender_semaphore_addr);
     const auto& global_semaphore_set = [&]() __attribute__((always_inline)) {
-        *post_reduce_sender_semaphore_addr_ptr = VALID;
+        post_reduce_sender_sem.set(VALID);
 
-        noc_semaphore_set_multicast_loopback_src(
-            post_reduce_sender_semaphore_addr, post_reduce_sender_semaphore_noc_addr, num_blocks, false);
-        noc_async_write_barrier();
+        // num_dests counts the multicast bounding-box cells (loopback includes
+        // self), not the worker count.
+        post_reduce_sender_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
+            noc_obj,
+            mcast_dest_noc_start_x,
+            mcast_dest_noc_start_y,
+            mcast_dest_noc_end_x,
+            mcast_dest_noc_end_y,
+            num_mcast_dests);
+        noc_obj.async_write_barrier();
     };
 
-    const auto& post_global_reduce_sender = [&](const uint32_t cb_ex, const uint32_t cb_ex_global)
+    const auto& post_global_reduce_sender = [&](auto& cb_ex, auto& cb_ex_global_arg)
                                                 __attribute__((always_inline)) {
-                                                    uint32_t l1_read_addr_ex = get_read_ptr(cb_ex);
-                                                    uint32_t l1_read_addr_ex_global = get_read_ptr(cb_ex_global);
-                                                    noc_async_write_multicast_loopback_src(
-                                                        l1_read_addr_ex,
-                                                        multicast_data_noc | l1_read_addr_ex_global,
+                                                    // num_dests counts the multicast bounding-box cells
+                                                    // (loopback includes self), not the worker count.
+                                                    noc_obj.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                                                        cb_ex,
+                                                        read_ptr_view(cb_ex_global_arg),
                                                         single_tile_size_bytes,
-                                                        num_blocks,
+                                                        num_mcast_dests,
+                                                        {},
+                                                        {.noc_x_start = mcast_dest_noc_start_x,
+                                                         .noc_y_start = mcast_dest_noc_start_y,
+                                                         .noc_x_end = mcast_dest_noc_end_x,
+                                                         .noc_y_end = mcast_dest_noc_end_y},
                                                         false);
-                                                    noc_async_write_barrier();
+                                                    noc_obj.async_write_barrier();
                                                 };
-    cb_wait_front(cb_stats_reduced, 1);
-    cb_reserve_back(cb_ex_global, 1);
-    post_global_reduce_sender(cb_stats_reduced, cb_ex_global);
-    cb_push_back(cb_ex_global, 1);
-    cb_pop_front(cb_stats_reduced, 1);
+    cb_stats_reduced_obj.wait_front(1);
+    cb_ex_global_obj.reserve_back(1);
+    post_global_reduce_sender(cb_stats_reduced_obj, cb_ex_global_obj);
+    cb_ex_global_obj.push_back(1);
+    cb_stats_reduced_obj.pop_front(1);
     global_semaphore_set();
 }

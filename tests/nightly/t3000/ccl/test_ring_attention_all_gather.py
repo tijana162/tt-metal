@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -7,6 +7,7 @@ import pytest
 from loguru import logger
 import ttnn
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
+from tests.tests_common.cache_entries_counter import CacheEntriesCounter
 
 
 def create_global_semaphores(mesh_device, cores, initial_value):
@@ -39,6 +40,7 @@ def create_ring_attention_submesh(mesh_device, rp_axis, rp_factor, up_factor):
     submesh_shape[rp_axis] = rp_factor
     submesh_shape[1 - rp_axis] = up_factor
     submesh_device = mesh_device.create_submesh(ttnn.MeshShape(submesh_shape[0], submesh_shape[1]))
+    submesh_device.cache_entries_counter = CacheEntriesCounter(submesh_device)
     return submesh_device
 
 
@@ -57,8 +59,16 @@ def run_ring_attention_all_gather_impl(
     all_gather_topology,
     num_iters=1,
     enable_trace=True,
+    pcc_threshold=0.99,
+    check_semaphore_realloc_cache_hit=False,
 ):
     torch.manual_seed(0)
+
+    if check_semaphore_realloc_cache_hit and enable_trace:
+        # The cache-hit freeze regression must re-apply the hash-excluded GlobalSemaphore addresses on
+        # every dispatch via override_runtime_arguments. A captured trace bakes the addresses at capture
+        # time and would never exercise the per-dispatch re-apply path, so it must run un-traced.
+        pytest.fail("check_semaphore_realloc_cache_hit requires enable_trace=False")
 
     sequence_index = 2
     head_index = 1
@@ -132,20 +142,21 @@ def run_ring_attention_all_gather_impl(
     tt_all_gather_out_tensor_list = []
 
     def run_op(i):
-        tt_all_gather_out_tensors = ttnn.experimental.ring_attention_all_gather_async(
-            ag_input_tensor_mesh_list[i],
-            persistent_output_buffer=persistent_output_buffers[i],
-            dim=sequence_index,
-            multi_device_global_semaphore=ccl_semaphore_handles[i],
-            cluster_axis=rp_axis,
-            mesh_device=mesh_device,
-            num_links=num_links,
-            memory_config=mem_config_ag,
-            topology=all_gather_topology,
-            subdevice_id=worker_sub_device_id,
-        )
+        with mesh_device.cache_entries_counter.measure():
+            tt_all_gather_out_tensors = ttnn.experimental.ring_attention_all_gather_async(
+                ag_input_tensor_mesh_list[i],
+                persistent_output_buffer=persistent_output_buffers[i],
+                dim=sequence_index,
+                multi_device_global_semaphore=ccl_semaphore_handles[i],
+                cluster_axis=rp_axis,
+                mesh_device=mesh_device,
+                num_links=num_links,
+                memory_config=mem_config_ag,
+                topology=all_gather_topology,
+                subdevice_id=worker_sub_device_id,
+            )
 
-        return tt_all_gather_out_tensors
+            return tt_all_gather_out_tensors
 
     if enable_trace:
         # Compile the op
@@ -167,7 +178,22 @@ def run_ring_attention_all_gather_impl(
             tt_all_gather_out_tensor_list.append(tt_all_gather_out_tensors)
         logger.info(f"Done executing trace")
     else:
+        # Cache-hit freeze regression bookkeeping: every iteration gets its own freshly-allocated
+        # semaphore set (all kept alive above so the allocator never reuses an address). We assert the
+        # addresses are actually distinct across iterations, otherwise a cache HIT could reuse iter 0's
+        # stale address without the test noticing — the exact bug override_runtime_arguments must prevent.
+        seen_sem_addrs = []
         for i in range(num_iters):
+            if check_semaphore_realloc_cache_hit:
+                iter_sem_addrs = [ttnn.get_global_semaphore_address(sem) for sem in ccl_semaphore_handles[i]]
+                for addr in iter_sem_addrs:
+                    assert addr not in seen_sem_addrs, (
+                        f"Iteration {i}: fresh global semaphore reused a prior address ({addr}); "
+                        "cannot prove the cache-hit path re-applied a NEW semaphore address."
+                    )
+                seen_sem_addrs.extend(iter_sem_addrs)
+                logger.info(f"[cache-hit iter {i}] semaphore addresses: {iter_sem_addrs}")
+
             tt_all_gather_out_tensors = run_op(i)
             tt_all_gather_out_tensor_list.append(tt_all_gather_out_tensors)
 
@@ -180,11 +206,30 @@ def run_ring_attention_all_gather_impl(
     output_dims = [None, None]
     output_dims[rp_axis] = sequence_index
     output_dims[1 - rp_axis] = head_index
+
+    seq_len = ag_output_shape[sequence_index]
+    seq_len_per_device = seq_len // mesh_device.shape[rp_axis]
+
     for i in range(num_iters):
         tt_ag_out_tensors = tt_all_gather_out_tensor_list[i]
         torch_ag_out_tensors = ag_output_tensor_list[i if not enable_trace else 0]
 
         for j in range(ag_num_inputs):
+            # Output TensorTopology: each input is ShardTensor2dMesh dims=input_dims on the (ring, ulysses) submesh;
+            # gathering the sequence along the ring axis makes that axis Replicate and leaves the other axis's
+            # placement alone -- the layout ConcatMesh2dToTensor dims=output_dims composes below.
+            expected_placements = [
+                (
+                    "PlacementReplicate()"
+                    if axis == rp_axis or input_dims[axis] is None
+                    else f"PlacementShard({input_dims[axis]})"
+                )
+                for axis in range(2)
+            ]
+            assert [repr(p) for p in tt_ag_out_tensors[j].tensor_topology().placements()] == expected_placements
+            assert tuple(int(d) for d in tt_ag_out_tensors[j].tensor_topology().distribution_shape()) == tuple(
+                mesh_device.shape
+            )
             tt_ag_out = ttnn.to_torch(
                 tt_ag_out_tensors[j],
                 mesh_composer=ttnn.ConcatMesh2dToTensor(
@@ -193,13 +238,25 @@ def run_ring_attention_all_gather_impl(
                     dims=output_dims,
                 ),
             )
-            tt_ag_out = torch.narrow(tt_ag_out, sequence_index, 0, torch_ag_out_tensors[j].shape[sequence_index])
-            if ag_input_dtype == ttnn.bfloat16:
-                eq, output = comp_equal(tt_ag_out, torch_ag_out_tensors[j])
-            else:
-                eq, output = comp_pcc(tt_ag_out, torch_ag_out_tensors[j])
-            logger.info(f"{output}, iteration {i}, tensor {j}")
-            assert eq, f"{i}{j} FAILED ag: {output}"
+            tt_ag_tensors = torch.chunk(tt_ag_out, mesh_device.shape[rp_axis], dim=sequence_index)
+            for ring_idx, tt_ag_tensor in enumerate(tt_ag_tensors):
+                # AG does not write local slice to output, so compare all other datums by zeroing out the local slice
+                tt_ag_tensor_check = tt_ag_tensor.clone()
+                tt_ag_tensor_zero = torch.narrow(
+                    tt_ag_tensor, sequence_index, ring_idx * seq_len_per_device, seq_len_per_device
+                )
+                tt_ag_tensor_zero.zero_()
+                torch_ag_tensor_check = torch_ag_out_tensors[j].clone()
+                torch_ag_tensor_zero = torch.narrow(
+                    torch_ag_tensor_check, sequence_index, ring_idx * seq_len_per_device, seq_len_per_device
+                )
+                torch_ag_tensor_zero.zero_()
+
+                if ag_input_dtype == ttnn.bfloat16:
+                    eq, output = comp_equal(tt_ag_tensor_check, torch_ag_tensor_check)
+                else:
+                    eq, output = comp_pcc(tt_ag_tensor_check, torch_ag_tensor_check, pcc_threshold)
+                assert eq, f"{i}{j} FAILED ag: {output}, iteration {i}, tensor {j}, ring {ring_idx}"
 
     mesh_device.reset_sub_device_stall_group()
     mesh_device.clear_loaded_sub_device_manager()
@@ -207,22 +264,34 @@ def run_ring_attention_all_gather_impl(
 
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
 @pytest.mark.parametrize("num_links", [1], ids=["1link"])
-@pytest.mark.parametrize("layout, ag_input_dtype", [(ttnn.TILE_LAYOUT, ttnn.bfloat16)])
 @pytest.mark.parametrize(
-    "ag_output_shape, ag_num_inputs, rp_axis, rp_factor, up_factor",
+    "layout, ag_input_dtype, pcc_threshold",
     [
-        ([1, 1, 4096, 2560], 1, 1, 4, 1),
-        ([1, 5, 4096, 64], 1, 1, 4, 1),
-        ([1, 5, 4096, 64], 2, 0, 2, 1),
-        ([1, 10, 4096, 64], 2, 1, 4, 1),
-        ([1, 40, 4096, 64], 2, 1, 4, 2),
+        (ttnn.TILE_LAYOUT, ttnn.bfloat16, 1.0),
+        (ttnn.TILE_LAYOUT, ttnn.bfloat8_b, 0.99),
+        (ttnn.TILE_LAYOUT, ttnn.bfloat4_b, 0.985),
     ],
     ids=[
-        "shape1_1input_rp4",
-        "shape2_1input_rp4",
-        "shape2_2input_rp2",
-        "shape3_2input_rp4",
-        "shape4_2input_rp4_up2",
+        "tile_bfloat16",
+        "tile_bfloat8_b",
+        "tile_bfloat4_b",
+    ],
+)
+@pytest.mark.parametrize(
+    "ag_output_shape, ag_num_inputs, rp_axis, rp_factor, up_factor, enable_trace, num_iters",
+    [
+        ([1, 1, 4096, 2560], 1, 1, 4, 1, True, 10),  # perf
+        ([1, 5, 4096, 64], 1, 1, 4, 1, False, 1),  # check
+        ([1, 5, 4096, 64], 2, 0, 2, 1, True, 10),  # perf
+        ([1, 10, 4096, 64], 2, 1, 4, 1, False, 1),  # check
+        ([1, 40, 4096, 64], 2, 1, 4, 2, True, 10),  # perf
+    ],
+    ids=[
+        "shape1_1input_rp4-perf",
+        "shape2_1input_rp4-check",
+        "shape2_2input_rp2-perf",
+        "shape3_2input_rp4-check",
+        "shape4_2input_rp4_up2-perf",
     ],
 )
 @pytest.mark.parametrize(
@@ -235,41 +304,30 @@ def run_ring_attention_all_gather_impl(
     ],
 )
 @pytest.mark.parametrize(
-    "enable_trace, num_iters",
-    [
-        (True, 10),
-        (False, 1),
-    ],
-    ids=["perf", "check"],
-)
-@pytest.mark.parametrize(
     "device_params, all_gather_topology",
     [
-        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 90112}, ttnn.Topology.Ring),
         ({"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112}, ttnn.Topology.Linear),
     ],
-    ids=["ring ", "line"],
+    ids=["line"],
     indirect=["device_params"],
 )
 def test_ring_attention_all_gather(
     mesh_device,
+    num_links,
+    layout,
+    ag_input_dtype,
+    pcc_threshold,
     ag_output_shape,
     ag_num_inputs,
     rp_axis,
     rp_factor,
     up_factor,
-    num_links,
-    ag_input_dtype,
-    layout,
-    mem_config_input,
-    mem_config_ag,
     enable_trace,
     num_iters,
+    mem_config_input,
+    mem_config_ag,
     all_gather_topology,
 ):
-    if all_gather_topology == ttnn.Topology.Ring:
-        pytest.skip("Ring topology not supported on T3K - requires 2D torus")
-
     submesh_device = create_ring_attention_submesh(mesh_device, rp_axis, rp_factor, up_factor)
 
     run_ring_attention_all_gather_impl(
@@ -287,12 +345,25 @@ def test_ring_attention_all_gather(
         all_gather_topology=all_gather_topology,
         enable_trace=enable_trace,
         num_iters=num_iters,
+        pcc_threshold=pcc_threshold,
     )
 
 
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
 @pytest.mark.parametrize("num_links", [1], ids=["1link"])
-@pytest.mark.parametrize("layout, ag_input_dtype", [(ttnn.TILE_LAYOUT, ttnn.bfloat16)])
+@pytest.mark.parametrize(
+    "layout, ag_input_dtype, pcc_threshold",
+    [
+        (ttnn.TILE_LAYOUT, ttnn.bfloat16, 1.0),
+        (ttnn.TILE_LAYOUT, ttnn.bfloat8_b, 0.99),
+        (ttnn.TILE_LAYOUT, ttnn.bfloat4_b, 0.985),
+    ],
+    ids=[
+        "tile_bfloat16",
+        "tile_bfloat8_b",
+        "tile_bfloat4_b",
+    ],
+)
 @pytest.mark.parametrize(
     "ag_output_shape, ag_num_inputs, rp_axis, rp_factor, up_factor",
     [
@@ -316,7 +387,7 @@ def test_ring_attention_all_gather(
 @pytest.mark.parametrize(
     "enable_trace, num_iters",
     [
-        (False, 1),
+        (False, 3),
     ],
     ids=["check"],
 )
@@ -340,6 +411,7 @@ def test_ring_attention_all_gather_program_cache(
     num_links,
     ag_input_dtype,
     layout,
+    pcc_threshold,
     mem_config_input,
     mem_config_ag,
     enable_trace,
@@ -348,35 +420,136 @@ def test_ring_attention_all_gather_program_cache(
 ):
     submesh_device = create_ring_attention_submesh(mesh_device, rp_axis, rp_factor, up_factor)
 
-    dummy_tensors = []
-    for i in range(3):
-        dummy_tensors.append(
-            ttnn.from_torch(
-                torch.rand(ag_output_shape),
-                device=submesh_device,
-                layout=layout,
-                dtype=ag_input_dtype,
-                mesh_mapper=ttnn.ShardTensor2dMesh(
-                    submesh_device, mesh_shape=tuple(submesh_device.shape), dims=[None, None]
-                ),
-            )
-        )
-        run_ring_attention_all_gather_impl(
-            submesh_device,
-            ag_output_shape,
-            ag_num_inputs,
-            rp_axis,
-            rp_factor,
-            up_factor,
-            num_links,
-            ag_input_dtype,
-            layout,
-            mem_config_input,
-            mem_config_ag,
-            all_gather_topology=all_gather_topology,
-            enable_trace=enable_trace,
-            num_iters=num_iters,
-        )
-        ttnn.synchronize_device(submesh_device)
+    # Run the op num_iters (>1) times within a SINGLE run_ring_attention_all_gather_impl invocation. The op
+    # must be exercised under one sub-device-manager lifetime: run_ring_attention_all_gather_impl loads a
+    # sub-device manager on entry, which clears the program cache (mesh_device.cpp clear_program_cache on
+    # manager switch), so looping the whole helper would clear the cache between calls and defeat the reuse
+    # check. The impl's internal loop runs the op num_iters times with distinct per-iter persistent buffers
+    # and global semaphores, so cache reuse is still validated against address variation.
+    run_ring_attention_all_gather_impl(
+        submesh_device,
+        ag_output_shape,
+        ag_num_inputs,
+        rp_axis,
+        rp_factor,
+        up_factor,
+        num_links,
+        ag_input_dtype,
+        layout,
+        mem_config_input,
+        mem_config_ag,
+        all_gather_topology=all_gather_topology,
+        enable_trace=enable_trace,
+        num_iters=num_iters,
+        pcc_threshold=pcc_threshold,
+    )
 
-    assert submesh_device.num_program_cache_entries() == 1
+    assert submesh_device.cache_entries_counter.total == 1
+
+
+@pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
+@pytest.mark.parametrize("num_links", [1], ids=["1link"])
+@pytest.mark.parametrize(
+    "layout, ag_input_dtype, pcc_threshold",
+    [
+        (ttnn.TILE_LAYOUT, ttnn.bfloat16, 1.0),
+    ],
+    ids=[
+        "tile_bfloat16",
+    ],
+)
+@pytest.mark.parametrize(
+    "ag_output_shape, ag_num_inputs, rp_axis, rp_factor, up_factor",
+    [
+        ([1, 5, 4096, 64], 2, 1, 4, 1),
+    ],
+    ids=[
+        "shape2_2input_rp4",
+    ],
+)
+@pytest.mark.parametrize(
+    "mem_config_input, mem_config_ag",
+    [
+        (
+            ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+            ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+        )
+    ],
+)
+@pytest.mark.parametrize(
+    "enable_trace, num_iters",
+    [
+        (False, 3),
+    ],
+    ids=["check"],
+)
+@pytest.mark.parametrize(
+    "device_params, all_gather_topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112}, ttnn.Topology.Linear),
+    ],
+    ids=[
+        "line",
+    ],
+    indirect=["device_params"],
+)
+def test_ring_attention_all_gather_semaphore_realloc_cache_hit(
+    mesh_device,
+    ag_output_shape,
+    ag_num_inputs,
+    rp_axis,
+    rp_factor,
+    up_factor,
+    num_links,
+    ag_input_dtype,
+    layout,
+    pcc_threshold,
+    mem_config_input,
+    mem_config_ag,
+    enable_trace,
+    num_iters,
+    all_gather_topology,
+):
+    """
+    Cache-hit freeze regression for the hash-excluded out_ready GlobalSemaphore addresses.
+
+    ring_attention_all_gather_async excludes the per-link out_ready GlobalSemaphore L1 addresses from
+    its program-cache hash, so calls that differ only in which semaphores they pass still cache-HIT.
+    That makes the addresses DYNAMIC: the factory bakes them on the cache-miss build, and
+    RingAttentionAllGatherAsyncDeviceOperation::override_runtime_arguments() must re-apply them on every
+    dispatch. If an address froze on the cache-hit fast path, a later dispatch reusing the cached
+    program with a freshly-allocated semaphore set would sync on iteration 0's stale semaphore and
+    either hang or produce a wrong result.
+
+    This dispatches the SAME cached program num_iters times un-traced (so the cache-hit re-apply path
+    runs per dispatch), each with a fresh (distinct address, all kept alive) global-semaphore set, and
+    asserts:
+      - the semaphore addresses are distinct across iterations (the freeze scenario is real), and
+      - exactly one program-cache entry is created total (iterations 1+ genuinely cache-HIT — the
+        semaphore addresses are hash-excluded), and
+      - every iteration matches the reference output.
+    A frozen semaphore address fails one or both device checks.
+    """
+    submesh_device = create_ring_attention_submesh(mesh_device, rp_axis, rp_factor, up_factor)
+
+    run_ring_attention_all_gather_impl(
+        submesh_device,
+        ag_output_shape,
+        ag_num_inputs,
+        rp_axis,
+        rp_factor,
+        up_factor,
+        num_links,
+        ag_input_dtype,
+        layout,
+        mem_config_input,
+        mem_config_ag,
+        all_gather_topology=all_gather_topology,
+        enable_trace=enable_trace,
+        num_iters=num_iters,
+        pcc_threshold=pcc_threshold,
+        check_semaphore_realloc_cache_hit=True,
+    )
+
+    # Exactly one cache entry created across all dispatches → iterations 1+ were genuine cache HITs.
+    assert submesh_device.cache_entries_counter.total == 1

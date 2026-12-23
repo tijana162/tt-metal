@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+>
+> **This tech report is outdated.**
+>
+> Users no longer need to program Ethernet cores directly. The fabric infrastructure manages Ethernet cores and provides a more user-friendly interface for this functionality.
+
 # Basic Ethernet Multichip
 
 Contact for questions/comments: [Sean Nijjar](mailto:snijjar@tenstorrent.com)
@@ -29,16 +35,12 @@ This documentation is intended to be used as a guide for a new developer, lookin
   key differences between programming single chip and multichip workloads
 * recommendations and best practices for writing custom multichip workloads
 
-It is recommended to also review the [CCL Developer Guide](CclDeveloperGuide.md) to learn about the CCL op library, what ops are available and how are they implemented.
-
 The document describes the multichip software stack bottom-up in the following sequence:
 
 1. How cores and ethernet are connected to build multi-chip clusters
 2. Sending data between chips and the APIs to accomplish those tasks
 3. How multichip workloads interact with the kernel dispatcher and the new challenges this brings
 4. Writing kernels to send data over ethernet
-5. A library of software components that can be used to build higher level (CCL) operations
-6. Incorporating the above to build CCL operations, such as *all-gather*
 
 Prior to reading this document, it is recommended the reader is familiar with Tenstorrent single chip programming concepts. This foundational information can be found here in the [TT-Metalium developer guide](https://tenstorrent.github.io/tt-metal/latest/tt-metalium/tt_metal/apis/index.html).
 
@@ -451,7 +453,7 @@ std::vector<CoreCoord> logical_eth_core_coords =
 // aggregate, connect to multiple other devices. We can filter for a connection
 // to a specific device, if desired. In this example, we arbitrarily decide we
 // want a link connected to device 1 from local device
-chip_id_t target_remote_device_id = 1;
+ChipId target_remote_device_id = 1;
 
 // Find an ethernet core on the desired target device that connects to our local chip
 auto match_iter = std::find_first_if(
@@ -516,14 +518,17 @@ if (is_master_in_handshake) {
 
 ## Ethernet Kernel Teardown
 
-In this example, the ERISC kernel is using the built in `ERISC_info->channels` for flow control over the ethernet link. For a number of these channels, the ERISC kernel is acting as a sender. This code excerpt is intended to be run at the end of the kernel.
+In this example, the ERISC kernel is using the built in `erisc_info->channels` for flow control over the ethernet link. For a number of these channels, the ERISC kernel is acting as a sender. This code excerpt is intended to be run at the end of the kernel.
 
 ```c++
 for (std::size_t i = sender_channels_start;
      i < sender_channels_start + num_sender_channels;
      i++
 ) {
-    while(not eth_is_receiver_channel_done(i)) {
+    while(not eth_is_receiver_channel_send_done(i)) {
+        // Re-read bytes_sent from L1 on the next check (needed on Blackhole,
+        // where ERISC L1 reads are cached)
+        invalidate_l1_cache();
         // For better performance, don’t call this every iteration. Instead,
         // consider calling after after a large number of idle loop iterations
         // are completed, due to large performance overhead of the run_routing()
@@ -577,7 +582,7 @@ The implementation of each device kernel is described in further detail in this 
 
 ### Receiver Kernel
 
-Intialization: initialize local data-structures and wait for go signal from setup kernel
+Initialization: initialize local data-structures and wait for go signal from setup kernel
 
 ```c++
 // This address resides in the eth_channel_sync data-structure for the Ethernet
@@ -789,7 +794,7 @@ std::vector<hop_eth_sockets> build_eth_sockets_list(
            if (edge_link_idx[pair_edge] == conn) {
              CoreCoord eth_sender_core = *eth_sender_core_iter;
              CoreCoord eth_receiver_core = receiver_core;
-             chip_id_t receiver_device_id = device_id;
+             ChipId receiver_device_id = device_id;
              sockets.push_back({
                receiver_device_id,
                eth_receiver_core,curr_device->id(),
@@ -838,7 +843,7 @@ void build_and_run_roundtrip_latency_test(
    receiver_kernel_ids.reserve(n_hops);
    sender_kernel_ids.reserve(n_hops);
 
-   // In case we want a 12-hop ring, we maps from device to program incase two
+   // In case we want a 12-hop ring, we maps from device to program in case two
    // different hops land on the same device (though use different sockets.
    std::unordered_map<Device*,Program*> device_program_map;
    for (std::size_t i = 0; i < n_hops; i++) {

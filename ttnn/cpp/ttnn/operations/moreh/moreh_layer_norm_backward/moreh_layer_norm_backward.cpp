@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,6 +6,7 @@
 
 #include "device/moreh_layer_norm_backward_gamma_beta_grad_device_operation.hpp"
 #include "device/moreh_layer_norm_backward_input_grad_device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 using namespace tt::tt_metal;
 
@@ -20,9 +21,11 @@ std::vector<std::optional<Tensor>> moreh_layer_norm_backward_gamma_beta_grad(
     const std::optional<const Tensor>& beta_grad,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    auto device = input.device();
+    ttnn::operations::check_tensor_on_device(output_grad, "moreh_layer_norm_backward", "output_grad");
+    ttnn::operations::check_tensor_on_device(input, "moreh_layer_norm_backward", "input");
+    auto* device = input.device();
     auto compute_kernel_config_val =
-        init_device_compute_kernel_config(device->arch(), compute_kernel_config, MathFidelity::HiFi4);
+        init_device_compute_kernel_config(device->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4);
 
     std::vector<std::optional<Tensor>> outputs(2);
     if (!gamma_grad.has_value() && !beta_grad.has_value()) {
@@ -42,7 +45,11 @@ std::vector<std::optional<Tensor>> moreh_layer_norm_backward_gamma_beta_grad(
     return ret;
 }
 
-std::vector<std::optional<Tensor>> MorehLayerNormBackward::invoke(
+}  // namespace ttnn::operations::moreh::moreh_layer_norm_backward
+
+namespace ttnn {
+
+std::vector<std::optional<Tensor>> moreh_layer_norm_backward(
     const Tensor& output_grad,
     const Tensor& input,
     const Tensor& mean,
@@ -64,12 +71,21 @@ std::vector<std::optional<Tensor>> MorehLayerNormBackward::invoke(
         outputs.push_back(std::nullopt);
     }
 
-    const auto& gamma_beta_grad = moreh_layer_norm_backward_gamma_beta_grad(
-        output_grad, input, mean, rstd, normalized_dims, gamma_grad, beta_grad, memory_config, compute_kernel_config);
+    const auto& gamma_beta_grad =
+        ttnn::operations::moreh::moreh_layer_norm_backward::moreh_layer_norm_backward_gamma_beta_grad(
+            output_grad,
+            input,
+            mean,
+            rstd,
+            normalized_dims,
+            gamma_grad,
+            beta_grad,
+            memory_config,
+            compute_kernel_config);
     outputs.push_back(gamma_beta_grad[0]);
     outputs.push_back(gamma_beta_grad[1]);
 
     return outputs;
 }
 
-}  // namespace ttnn::operations::moreh::moreh_layer_norm_backward
+}  // namespace ttnn

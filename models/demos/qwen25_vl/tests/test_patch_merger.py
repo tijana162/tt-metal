@@ -1,28 +1,23 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from models.demos.qwen25_vl.tt.model_config import VisionModelArgs
+from models.common.utility_functions import comp_allclose, comp_pcc
+from models.demos.qwen25_vl.tt.model_config import VisionModelArgs, qwen25_vl_mesh_shape
 from models.demos.qwen25_vl.tt.patch_merger import PatchMerger
 from models.tt_transformers.tt.load_checkpoints import convert_hf_to_meta
-from models.utility_functions import comp_allclose, comp_pcc
 
 
 @torch.no_grad()
 @pytest.mark.parametrize(
     "mesh_device",
-    [
-        {"N150": (1, 1), "N300": (1, 2), "T3K": (1, 8), "TG": (8, 4)}.get(
-            os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids())
-        )
-    ],
+    [qwen25_vl_mesh_shape()],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -33,7 +28,9 @@ from models.utility_functions import comp_allclose, comp_pcc
     "batch_size",
     (1,),
 )
-def test_patch_merger_inference(rows, batch_size, mesh_device, use_program_cache, reset_seeds, ensure_gc):
+@pytest.mark.parametrize("device_params", [{"fabric_config": True}], indirect=True)
+def test_patch_merger_inference(rows, batch_size, mesh_device, qwen25_vl_mesh_device, reset_seeds, ensure_gc):
+    mesh_device = qwen25_vl_mesh_device
     dtype = ttnn.bfloat8_b
 
     model_args = VisionModelArgs(mesh_device, dummy_weights=True, max_batch_size=batch_size, max_seq_len=rows)
@@ -55,6 +52,8 @@ def test_patch_merger_inference(rows, batch_size, mesh_device, use_program_cache
 
     # Input shape should match context_dim
     torch_input = torch.randn(batch_size, 1, rows, model_args.hf_config.vision_config.hidden_size)
+    ref_dtype = next(reference_model.parameters()).dtype
+    torch_input = torch_input.to(ref_dtype)
     reference_output = reference_model(torch_input)
 
     tt_input = ttnn.from_torch(

@@ -1,55 +1,56 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/eltwise_binary.h"
-#include "compute_kernel_api/eltwise_binary_sfpu.h"
-#include "compute_kernel_api/tile_move_copy.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-#include "compute_kernel_api/eltwise_unary/sfpu_split_includes.h"
-#include "compute_kernel_api.h"
-#include "compute_kernel_api/eltwise_unary/activations.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/activations.hpp"  // Hardsigmoid
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"  // Optional
+#include "experimental/kernel_args.h"
+#include "dram_read.hpp"
 
-namespace NAMESPACE {
-void MAIN {
-    uint32_t per_core_block_cnt = get_compile_time_arg_val(0);
-    uint32_t per_core_block_dim = get_compile_time_arg_val(1);
+namespace ckl = compute_kernel_lib;
 
-    constexpr auto cb_input = tt::CBIndex::c_0;
-    constexpr auto cb_output = tt::CBIndex::c_2;
-    init_sfpu(cb_input, cb_output);
+constexpr bool kIsFloat32 = get_arg(args::is_float32) == 1;
+constexpr bool kIsInt = get_arg(args::is_int) == 1;
+constexpr bool kIsFloat = !kIsFloat32 && !kIsInt;
 
-    // x⋅hardsigmoid(x)
-    for (uint32_t block_index = 0; block_index < per_core_block_cnt; block_index++) {
-        cb_reserve_back(cb_output, per_core_block_dim);
-        for (uint32_t tile_index = 0; tile_index < per_core_block_dim; ++tile_index) {
-            cb_wait_front(cb_input, 1);
-            tile_regs_acquire();
+void kernel_main() {
+    uint32_t num_tiles = get_arg(args::num_tiles);
 
-            // Pop tile after tile, copy to DST and pack
-            copy_tile_to_dst_init_short(cb_input);
-            copy_tile(cb_input, 0, 0);
+    DataflowBuffer dfb_in_obj(dfb::in);
+    DataflowBuffer dfb_out_obj(dfb::out);
+    compute_kernel_hw_startup(dfb::in, dfb::out);
 
-            hardsigmoid_tile_init();
-            hardsigmoid_tile(0);
-
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_input);
-            binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                cb_input, 0, 0);
-
-            tile_regs_commit();
-
-            tile_regs_wait();
-
-            pack_tile(0, cb_output);
-
-            tile_regs_release();
-
-            cb_pop_front(cb_input, 1);
-        }
-        cb_push_back(cb_output, per_core_block_dim);
-    }
+    dram_read::for_each_chunk(num_tiles, [&](uint32_t count) {
+        ckl::eltwise_chain(
+            ckl::IterationShape::tiles(count),
+            ckl::CopyTile<
+                ckl::input(
+                    dfb::in,
+                    ckl::WaitPolicy::PerTile,
+                    kIsInt ? ckl::PopPolicy::PerTile : ckl::PopPolicy::None,
+                    ckl::DataFormatReconfig::Disabled),
+                ckl::Dst::D0>{dfb_in_obj},
+            ckl::Hardsigmoid<ckl::Dst::D0>{},
+            ckl::Optional<
+                kIsFloat32,
+                ckl::CopyTile<
+                    ckl::input(
+                        dfb::in, ckl::WaitPolicy::None, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
+                    ckl::Dst::D1>>{dfb_in_obj},
+            ckl::Optional<kIsFloat32, ckl::MulBinary<ckl::Dst::D0, ckl::Dst::D1, ckl::Dst::D0>>{},
+            ckl::Optional<
+                kIsFloat,
+                ckl::DestReuseBinary<
+                    ckl::BinaryFpuOp::Mul,
+                    ckl::input(
+                        dfb::in, ckl::WaitPolicy::None, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
+                    ckl::DestReuseType::DEST_TO_SRCA>>{dfb_in_obj},
+            ckl::PackTile<ckl::output(
+                dfb::out, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>{
+                dfb_out_obj});
+    });
 }
-}  // namespace NAMESPACE

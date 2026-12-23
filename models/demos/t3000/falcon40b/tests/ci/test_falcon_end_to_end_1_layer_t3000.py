@@ -1,15 +1,18 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+
 import pytest
 
+import ttnn
 from models.demos.t3000.falcon40b.tests.test_falcon_end_to_end import run_test_FalconCausalLM_end_to_end
 from models.demos.t3000.falcon40b.tt.model_config import get_model_config
-from models.utility_functions import disable_persistent_kernel_cache, skip_for_grayskull
+from models.tt_transformers.tt.common import get_hf_tt_cache_path
 
 
-@skip_for_grayskull("Requires eth connected devices to run")
+@pytest.mark.falcon40b_config
 @pytest.mark.parametrize("num_devices", (8,), ids=["8chips"])
 @pytest.mark.parametrize(
     "llm_mode, batch, seq_len, kv_cache_len",
@@ -57,6 +60,8 @@ from models.utility_functions import disable_persistent_kernel_cache, skip_for_g
         ),
     ),
 )
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
 def test_FalconCausalLM_end_to_end_with_program_cache(
     num_devices,
     model_version,
@@ -68,15 +73,9 @@ def test_FalconCausalLM_end_to_end_with_program_cache(
     request,
     data_type,
     memcfg,
-    model_location_generator,
-    get_tt_cache_path,
-    t3k_mesh_device,
+    mesh_device,
 ):
     model_config_str = f"{data_type}-{memcfg}"
-    if llm_mode == "prefill" and memcfg != "DRAM" or num_devices != 8:
-        pytest.skip("Prefill is only supported for DRAM memory config and 8 chips!")
-    if llm_mode == "decode" and memcfg != "SHARDED":
-        pytest.skip("Decode is only supported for SHARDED memory config!")
 
     out_pcc = 0.99
     k_cache_pcc = 0.99
@@ -85,18 +84,14 @@ def test_FalconCausalLM_end_to_end_with_program_cache(
 
     input_shape = [batch, seq_len]
     model_config = get_model_config(model_config_str, llm_mode, input_shape, num_devices)
-    compute_grid_size = t3k_mesh_device.compute_with_storage_grid_size()
+    compute_grid_size = mesh_device.compute_with_storage_grid_size()
     if compute_grid_size.x < model_config["MAX_GRID_SIZE"][0] or compute_grid_size.y < model_config["MAX_GRID_SIZE"][1]:
         pytest.skip(f"Requires grid size of at least {model_config['MAX_GRID_SIZE']} to run")
 
-    tt_cache_path = get_tt_cache_path(
-        model_version, model_subdir="Falcon", default_dir=model_config["DEFAULT_CACHE_PATH"]
-    )
-
-    disable_persistent_kernel_cache()
+    tt_cache_path = Path(get_hf_tt_cache_path(model_version))
 
     run_test_FalconCausalLM_end_to_end(
-        t3k_mesh_device,
+        mesh_device,
         model_version,
         llm_mode,
         batch,
@@ -110,5 +105,4 @@ def test_FalconCausalLM_end_to_end_with_program_cache(
         model_config,
         1,
         tt_cache_path,
-        model_location_generator,
     )

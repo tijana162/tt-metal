@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -20,7 +20,8 @@ import ttnn.torch_tracer
 
 import ttnn
 
-TracedTensor = ttnn.torch_tracer.TracedTensor
+# TracedTensor = ttnn.torch_tracer.TracedTensor
+TAG_TRACEDTENSOR = ttnn.torch_tracer.TAG_TRACEDTENSOR
 TracedTorchTensor = ttnn.torch_tracer.TracedTorchTensor
 
 TorchTensor = ttnn.torch_tracer.TorchTensor
@@ -62,7 +63,9 @@ class TTNNOperation:
     __repr__ = to_string
 
 
-class TracedTTNNTensor(ttnn.Tensor, ttnn.torch_tracer.TracedTensor):
+class TracedTTNNTensor(ttnn.Tensor):
+    TRACEDTENSOR = None  # tag as an alternative to multiple inheritance
+
     def __init__(self, tensor: ttnn.Tensor, *, graph: nx.MultiDiGraph, node: ttnn.torch_tracer.Node, output_index: int):
         super().__init__(tensor)
         self.graph: nx.MultiDiGraph = graph
@@ -95,7 +98,7 @@ def preprocess_args_and_kwargs(*function_args, **function_kwargs) -> Any:
     import torch
 
     def preprocess_arg(arg: Any) -> Any:
-        if isinstance(arg, ttnn.torch_tracer.TracedTensor):
+        if hasattr(arg, TAG_TRACEDTENSOR):
             return arg
         elif isinstance(arg, ttnn.Tensor):
             return create_ttnn_input_tensor(arg)
@@ -121,7 +124,7 @@ def preprocess_return_value(return_value):
         output_tensors.append(return_value)
     elif isinstance(return_value, ttnn.Tensor) and not isinstance(return_value, TracedTTNNTensor):
         output_tensors.append(create_ttnn_input_tensor(return_value))
-    elif isinstance(return_value, ttnn.torch_tracer.TracedTensor):
+    elif hasattr(return_value, TAG_TRACEDTENSOR):
         output_tensors.append(return_value)
     elif isinstance(return_value, (tuple, list)):
         for value in return_value:
@@ -130,6 +133,8 @@ def preprocess_return_value(return_value):
         for value in return_value.values():
             output_tensors += preprocess_return_value(value)
     elif return_value is None:
+        pass
+    elif isinstance(return_value, int):
         pass
     else:
         raise ValueError(f"Unexpected type {type(return_value)}")
@@ -155,22 +160,19 @@ def trace_ttnn_operation(pretty_operation_name, operation):
     import torch
 
     def call_wrapper(*function_args, **function_kwargs):
-        operation_id = ttnn._ttnn.get_python_operation_id()
+        operation_id = ttnn.decorators.get_current_operation_id()
 
         original_function_args = function_args
         original_function_kwargs = function_kwargs
         function_args, function_kwargs = preprocess_args_and_kwargs(*function_args, **function_kwargs)
         input_tensors = get_input_tensors(function_args) + get_input_tensors(function_kwargs)
 
-        GRAPH_STACK.append(nx.MultiDiGraph())
-
         node_name = f"{pretty_operation_name}_{ttnn.torch_tracer.get_unique_id()}"
 
-        operation_return_type = operation(*function_args, **function_kwargs)
+        with ttnn.torch_tracer.pushed_graph():
+            operation_return_type = operation(*function_args, **function_kwargs)
 
-        output_tensors = preprocess_return_value(operation_return_type)
-
-        GRAPH_STACK.pop()
+            output_tensors = preprocess_return_value(operation_return_type)
 
         shapes = tuple(tensor.shape for tensor in output_tensors)
         dtypes = tuple(tensor.dtype for tensor in output_tensors)
@@ -448,28 +450,24 @@ def visualize(*function_args, file_name=None, visualize_node=visualize_node, **f
 
 get_graph = ttnn.torch_tracer.get_graph
 
-GRAPH_STACK = None
 ENABLE_TRACER = False
 
 
 def enable_tracing():
     global ENABLE_TRACER
-    global GRAPH_STACK
     if ttnn.CONFIG.enable_fast_runtime_mode:
         raise ValueError("Tracing is not supported in fast runtime mode.")
     if ENABLE_TRACER:
         raise ValueError("Tracing is already enabled.")
-    ENABLE_TRACER = True
+    # Only claim the flag once the torch side is actually on, or a failure here leaves tracing half-enabled.
     ttnn.torch_tracer.enable_tracing()
-    GRAPH_STACK = ttnn.torch_tracer.GRAPH_STACK
+    ENABLE_TRACER = True
 
 
 def disable_tracing():
     global ENABLE_TRACER
-    global GRAPH_STACK
     ENABLE_TRACER = False
     ttnn.torch_tracer.disable_tracing()
-    GRAPH_STACK = ttnn.torch_tracer.GRAPH_STACK
 
 
 def is_tracing_enabled():
@@ -479,8 +477,11 @@ def is_tracing_enabled():
 @contextmanager
 def trace():
     enable_tracing()
-    yield
-    disable_tracing()
+    try:
+        yield
+    finally:
+        # Without this, an error escaping the block leaves the tracer enabled process-wide.
+        disable_tracing()
 
 
 def get_module_input_nodes(module_operation):

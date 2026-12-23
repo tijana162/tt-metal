@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 import torch
@@ -8,22 +8,20 @@ import ttnn
 from models.demos.llama3_70b_galaxy.tt.llama_attention import TtLlamaAttention
 from models.demos.llama3_70b_galaxy.tt.llama_rope import TtLlamaRotarySetup
 from models.demos.llama3_70b_galaxy.tt.model_config import TtModelArgs
+from models.tt_transformers.tests.test_utils import get_ref_model_dype
 from models.demos.llama3_70b_galaxy.tt.llama_common import (
     precompute_freqs,
     PagedAttentionConfig,
 )
-from models.demos.t3000.llama2_70b.reference.llama.llama31_8b.model import Attention
-from models.utility_functions import (
+from models.common.utility_functions import (
     comp_pcc,
     comp_allclose,
 )
-from models.utility_functions import skip_for_grayskull
 from models.demos.llama3_70b_galaxy.tt.prefetcher_common import TtLlamaPrefetcherSetup
 from models.demos.llama3_70b_galaxy.tt.llama_ccl import TT_CCL
 
 
 @torch.no_grad()
-@skip_for_grayskull("Requires wormhole_b0 to run")
 @pytest.mark.parametrize(
     "device_params",
     [
@@ -64,11 +62,17 @@ from models.demos.llama3_70b_galaxy.tt.llama_ccl import TT_CCL
     "max_seq_len",
     (256,),  # For decode-only unit test, there's no need to run with large sequence lengths
 )
+@pytest.mark.parametrize(
+    "generation_start_pos",
+    (0, 127),  # 127 exercises decode at the 127->128 KV-cache tile boundary
+    ids=("start_pos_0", "start_pos_127"),
+)
 def test_llama_attention_inference(
     max_seq_len,
     batch_size,
     paged_attention,
     page_params,
+    generation_start_pos,
     mesh_device,
     reset_seeds,
 ):
@@ -86,12 +90,12 @@ def test_llama_attention_inference(
         k[len(first_layer_prefix) :]: v for k, v in state_dict.items() if (k.startswith(first_layer_prefix))
     }
 
-    reference_model = Attention(args=model_args)
+    reference_model = model_args.reference_attention()
     reference_model.load_state_dict(partial_state_dict)
+    ref_dtype = get_ref_model_dype(reference_model, model_args.model_name)
 
     seq_len = 1
 
-    generation_start_pos = 127
     generation_length = 1
     all_tests_pass = True
 
@@ -125,16 +129,30 @@ def test_llama_attention_inference(
             model_args.batch_size_per_device_group,
             paged_attention_config.max_num_blocks // model_args.batch_size_per_device_group,
         )
+        page_table = page_table.repeat(model_args.sub_core_grids.num_cores(), 1)
+        page_table_shard_spec = ttnn.ShardSpec(
+            model_args.sub_core_grids,
+            (
+                model_args.batch_size_per_device_group,
+                paged_attention_config.max_num_blocks // model_args.batch_size_per_device_group,
+            ),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )
+        page_table_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, page_table_shard_spec
+        )
+
         page_table_tt = ttnn.from_torch(
             page_table,
             device=mesh_device,
-            dtype=ttnn.int32,
+            dtype=ttnn.uint16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(
                 mesh_device,
                 dims=(None, None),
                 mesh_shape=model_args.cluster_shape,
             ),
+            memory_config=page_table_memory_config,
         )
 
     prefetcher_setup = TtLlamaPrefetcherSetup(
@@ -171,16 +189,27 @@ def test_llama_attention_inference(
     freqs_cis = torch.complex(cos, sin)
 
     # Initial positions
-    current_pos = torch.tensor([generation_start_pos for _ in range(batch_size)])
+    current_pos_dram = torch.tensor([generation_start_pos for _ in range(batch_size)])
+    is_cur_pos_sharded = True
+    cur_pos_mesh_shard_dim = 1 if is_cur_pos_sharded else 0
+    if is_cur_pos_sharded:
+        current_pos_sram = torch.tensor(
+            [[generation_start_pos for _ in range(batch_size)]] * model_args.sub_core_grids.num_cores()
+        )
+        cur_pos_shard_spec = ttnn.ShardSpec(model_args.sub_core_grids, (1, batch_size), ttnn.ShardOrientation.ROW_MAJOR)
+        cur_pos_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, cur_pos_shard_spec
+        )
     current_pos_tensor = ttnn.from_torch(
-        current_pos,
+        current_pos_sram if is_cur_pos_sharded else current_pos_dram,
         device=mesh_device,
         dtype=ttnn.int32,
         mesh_mapper=ttnn.ShardTensor2dMesh(
             mesh_device,
-            dims=(None, 0) if (model_args.is_galaxy and batch_size > 1) else (None, None),
+            dims=(None, cur_pos_mesh_shard_dim) if (model_args.is_galaxy and batch_size > 1) else (None, None),
             mesh_shape=model_args.cluster_shape,
         ),
+        memory_config=cur_pos_memory_config if is_cur_pos_sharded else None,
     )
     # Explicitly allocate global CB to avoid memory fragmentation
     prefetcher_setup.create_global_cb()
@@ -198,7 +227,7 @@ def test_llama_attention_inference(
         )
 
         # Get cos/sin matrices for the current position of each user
-        rot_mats = rope_setup.get_rm_rot_mats(current_pos)
+        rot_mats = rope_setup.get_rm_rot_mats(current_pos_dram)
 
         ttnn.dram_prefetcher(
             prefetcher_setup.get_input_tensors(),
@@ -222,33 +251,24 @@ def test_llama_attention_inference(
         tt_output_torch = tt_out[:, 0:1, : model_args.max_batch_size, : model_args.dim].view(-1, 1, model_args.dim)
 
         # In this test all users have the same position (if using batch > 1)
-        freqs_cis_i = freqs_cis[current_pos[0], :].unsqueeze(0)
+        freqs_cis_i = freqs_cis[current_pos_dram[0], :].unsqueeze(0)
 
-        reference_output = reference_model(pt_attention_input, current_pos[0], freqs_cis_i, mask=None)
+        reference_output = reference_model(
+            pt_attention_input.to(ref_dtype), current_pos_dram[0], freqs_cis_i, mask=None
+        )
 
         passing, pcc_message = comp_pcc(reference_output, tt_output_torch, pcc)
 
         logger.info(comp_allclose(reference_output, tt_output_torch))
         logger.info(f"PCC: {pcc_message}")
         if passing:
-            logger.info(f"[pos={current_pos[0]}] Llama_Attention Passed!")
+            logger.info(f"[pos={current_pos_dram[0]}] Llama_Attention Passed!")
         else:
-            logger.warning(f"[pos={current_pos[0]}] Llama_Attention Failed!")
+            logger.warning(f"[pos={current_pos_dram[0]}] Llama_Attention Failed!")
             all_tests_pass = False
 
         # Increment position
-        current_pos = torch.tensor([generation_start_pos + i + 1 for _ in range(batch_size)])
-        current_pos_tensor = ttnn.from_torch(
-            current_pos,
-            device=mesh_device,
-            dtype=ttnn.int32,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh_device,
-                dims=(None, 0) if (model_args.is_galaxy and batch_size > 1) else (None, None),
-                mesh_shape=model_args.cluster_shape,
-            ),
-        )
-
+        ttnn.plus_one(current_pos_tensor, sub_core_grids=model_args.sub_core_grids, skip_negative_entries=True)
         check_kv_cache = True
         if check_kv_cache:
             # PyTorch output --------------------------------------------------------------------
@@ -309,9 +329,13 @@ def test_llama_attention_inference(
                 ]
 
             for i, (cache_pt, cache_tt) in enumerate(zip(pytorch_layer_present, tt_layer_present)):
-                cache_length_to_check = min(model_args.max_seq_len, generation_start_pos + generation_length + 1)
-                cache_pt = cache_pt[:, :, generation_start_pos:cache_length_to_check, :]
-                cache_tt = cache_tt[:, :, generation_start_pos:cache_length_to_check, :]
+                # The HF reference DynamicCache only stores the positions actually written by this
+                # test (appended order 0..generation_length-1), whereas the TT cache is a fixed
+                # buffer indexed by absolute position. Compare the written window in each so we can
+                # exercise a non-zero start position (e.g. the 127->128 tile boundary).
+                num_written = min(generation_length, model_args.max_seq_len - generation_start_pos)
+                cache_pt = cache_pt[:, :, 0:num_written, :]
+                cache_tt = cache_tt[:, :, generation_start_pos : generation_start_pos + num_written, :]
                 does_pass, output_pcc = comp_pcc(cache_pt, cache_tt, pcc)
                 if i == 0:
                     logger.info(f"K cache output: {output_pcc}")

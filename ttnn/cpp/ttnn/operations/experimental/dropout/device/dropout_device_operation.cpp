@@ -1,35 +1,33 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dropout_device_operation.hpp"
 
-#include <magic_enum/magic_enum.hpp>
-#include <tt-metalium/constants.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 
 using namespace tt::tt_metal;
 
-namespace ttnn::operations::experimental::dropout {
+namespace ttnn::experimental::prim {
 
 DropoutDeviceOperation::program_factory_t DropoutDeviceOperation::select_program_factory(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& args, const tensor_args_t& /*tensor_args*/) {
     if (args.use_per_device_seed) {
-        return program::DropoutMeshWorkloadFactory{};
-    } else {
-        return program::DropoutProgramFactory{};
+        return DropoutMeshWorkloadFactory{};
     }
-}
-
-void DropoutDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    validate_on_program_cache_miss(args, tensor_args);
+    return DropoutProgramFactory{};
 }
 
 void DropoutDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input;
     const auto& preallocated_output_tensor = tensor_args.preallocated_output;
+
+    // torch rejects a dropout probability outside [0, 1]. The program factory bakes
+    // (uint32_t)(INT_MAX * prob) as a compile-time arg, which wraps for out-of-range or NaN
+    // values, so a bad probability silently changes which elements are dropped.
+    TT_FATAL(args.prob >= 0.0f && args.prob <= 1.0f, "Dropout probability must be in [0, 1], got {}", args.prob);
 
     auto out_memory_config = args.output_memory_config;
     auto output_datatype = args.output_dtype;
@@ -49,7 +47,7 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
         static_cast<int>(input_tensor.storage_type()));
 
     TT_FATAL(
-        input_tensor.buffer() != nullptr,
+        input_tensor.is_allocated(),
         "Operands to dropout need to be allocated in buffers on the device. Buffer is null.");
 
     TT_FATAL(
@@ -73,13 +71,13 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
     }
 
     if (preallocated_output_tensor.has_value()) {
-        const auto computed_output_shape = compute_output_specs(args, tensor_args).logical_shape();
-        const auto preallocated_output_shape = preallocated_output_tensor.value().logical_shape();
+        // Match the input. compute_output_specs returns the preallocated tensor.
+        const auto preallocated_output_shape = preallocated_output_tensor->logical_shape();
         TT_FATAL(
-            preallocated_output_shape == computed_output_shape,
-            "When preallocted output tensor is used, Dropout operation requires its shape to match the computed "
-            "shape. Computed shape: {}, Shape in preallocated output tensor: {}",
-            computed_output_shape,
+            preallocated_output_shape == input_tensor.logical_shape(),
+            "When preallocated output tensor is used, Dropout operation requires its shape to match the input "
+            "shape. Input shape: {}, Shape in preallocated output tensor: {}",
+            input_tensor.logical_shape(),
             preallocated_output_shape);
 
         if (!input_tensor.is_sharded()) {
@@ -90,7 +88,7 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
-spec_return_value_t DropoutDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec DropoutDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();
@@ -102,10 +100,11 @@ spec_return_value_t DropoutDeviceOperation::compute_output_specs(
     }
 
     const auto output_shape = tensor_args.input.logical_shape();
-    return TensorSpec(output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
+    return tt::tt_metal::TensorSpec(
+        output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
 }
 
-tensor_return_value_t DropoutDeviceOperation::create_output_tensors(
+Tensor DropoutDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return *tensor_args.preallocated_output;
@@ -113,43 +112,36 @@ tensor_return_value_t DropoutDeviceOperation::create_output_tensors(
     return create_device_tensor(compute_output_specs(args, tensor_args), tensor_args.input.device());
 }
 
-tt::stl::hash::hash_t DropoutDeviceOperation::compute_program_hash(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input_tensor = tensor_args.input;
-    const auto& input_shape = input_tensor.padded_shape();
-    auto args_without_seed = args;
-    args_without_seed.seed = 0;
-    auto program_factory = select_program_factory(args, tensor_args);
-    operation::Hash hash = operation::hash_operation<DropoutDeviceOperation>(
-        args_without_seed,
-        program_factory.index(),
-        input_tensor.dtype(),
-        input_tensor.memory_config(),
-        input_shape.volume());
+}  // namespace ttnn::experimental::prim
 
-    return hash;
-}
+namespace ttnn::prim {
 
-std::tuple<DropoutDeviceOperation::operation_attributes_t, DropoutDeviceOperation::tensor_args_t>
-DropoutDeviceOperation::invoke(
+ttnn::experimental::prim::DropoutDeviceOperation::tensor_return_value_t dropout(
     const Tensor& input,
     float prob,
     float scale,
     uint32_t seed,
     bool use_per_device_seed,
     DataType output_dtype,
-    const MemoryConfig& output_memory_config,
+    const std::optional<MemoryConfig>& output_memory_config,
     const std::optional<Tensor>& preallocated_output) {
-    return {
-        operation_attributes_t{
-            .output_dtype = output_dtype,
-            .output_memory_config = output_memory_config,
-            .seed = seed,
-            .use_per_device_seed = use_per_device_seed,
-            .prob = prob,
-            .scale = scale,
-        },
-        tensor_args_t{.input = input, .preallocated_output = preallocated_output}};
+    using OperationType = ttnn::experimental::prim::DropoutDeviceOperation;
+
+    auto resolved_memory_config = preallocated_output.has_value()
+                                      ? preallocated_output.value().memory_config()
+                                      : output_memory_config.value_or(input.memory_config());
+
+    auto operation_attributes = OperationType::operation_attributes_t{
+        .output_dtype = output_dtype,
+        .output_memory_config = resolved_memory_config,
+        .seed = seed,
+        .use_per_device_seed = use_per_device_seed,
+        .prob = prob,
+        .scale = scale,
+    };
+    auto tensor_args = OperationType::tensor_args_t{.input = input, .preallocated_output = preallocated_output};
+
+    return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 
-}  // namespace ttnn::operations::experimental::dropout
+}  // namespace ttnn::prim

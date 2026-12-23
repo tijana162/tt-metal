@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -8,8 +8,9 @@
 
 using namespace tt::tt_metal;
 
-namespace ttnn::operations::moreh::moreh_group_norm {
-std::vector<std::optional<Tensor>> MorehGroupNorm::invoke(
+namespace ttnn {
+
+std::vector<std::optional<Tensor>> moreh_group_norm(
     const Tensor& input,
     const uint32_t num_groups,
     const float eps,
@@ -23,6 +24,10 @@ std::vector<std::optional<Tensor>> MorehGroupNorm::invoke(
     const std::optional<MemoryConfig>& mean_memory_config,
     const std::optional<MemoryConfig>& rstd_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    TT_FATAL(
+        are_required_outputs.size() == 3,
+        "moreh_group_norm: are_required_outputs must have 3 entries (output, mean, rstd), got {}",
+        are_required_outputs.size());
     return ttnn::prim::moreh_group_norm(
         input,
         num_groups,
@@ -39,4 +44,4 @@ std::vector<std::optional<Tensor>> MorehGroupNorm::invoke(
         compute_kernel_config);
 }
 
-}  // namespace ttnn::operations::moreh::moreh_group_norm
+}  // namespace ttnn

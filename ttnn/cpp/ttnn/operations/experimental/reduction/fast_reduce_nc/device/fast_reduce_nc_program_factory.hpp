@@ -1,19 +1,32 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/work_split.hpp>
-#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
-#include "ttnn/run_operation.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/util.hpp>
+#pragma once
 
-namespace ttnn::operations::experimental::reduction::detail {
+#include <optional>
+#include <vector>
 
-tt::tt_metal::operation::ProgramWithCallbacks reduce_nc_factory(
-    const ttnn::Tensor& input,
-    const ttnn::Tensor& output,
-    int64_t dim,
-    const ttnn::DeviceComputeKernelConfig& compute_kernel_config);
+#include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"  // ttnn::MeshCoordinate in override_runtime_arguments()
+#include "ttnn/metal_v2_artifacts.hpp"
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
-}  // namespace ttnn::operations::experimental::reduction::detail
+#include "fast_reduce_nc_device_operation_types.hpp"
+
+namespace ttnn::experimental::prim {
+
+struct FastReduceNCProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const FastReduceNCParams& operation_attributes,
+        const FastReduceNCInputs& tensor_args,
+        std::vector<Tensor>& outputs);
+
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const FastReduceNCParams& operation_attributes,
+        const FastReduceNCInputs& tensor_args,
+        std::vector<Tensor>& outputs,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
+}  // namespace ttnn::experimental::prim

@@ -1,57 +1,60 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
-#include <cstring>
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/eltwise_binary.h"
-#include "compute_kernel_api/eltwise_binary_sfpu.h"
-#include "compute_kernel_api/tile_move_copy.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-#include "compute_kernel_api/eltwise_unary/sfpu_split_includes.h"
-#include "compute_kernel_api/eltwise_unary/fill.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/special.hpp"    // Where
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/generators/fill.hpp"  // FillBitcast / FillInt
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"    // Optional
+#include "experimental/kernel_args.h"
 
-namespace NAMESPACE {
-void MAIN {
-    const uint32_t packed_scalar1 = get_arg_val<uint32_t>(0);
-    const uint32_t packed_scalar2 = get_arg_val<uint32_t>(1);
-    const auto true_value = reinterpret_cast<const float*>(&packed_scalar1);
-    const auto false_value = reinterpret_cast<const float*>(&packed_scalar2);
-    uint32_t per_core_block_cnt = get_compile_time_arg_val(0);
-    uint32_t per_core_block_dim = get_compile_time_arg_val(1);
-    constexpr auto cb_input = tt::CBIndex::c_0;
-    constexpr auto cb_output = tt::CBIndex::c_2;
+namespace ckl = compute_kernel_lib;
 
-    init_sfpu(cb_input, cb_output);
-    for (uint32_t block_index = 0; block_index < per_core_block_cnt; block_index++) {
-        cb_reserve_back(cb_output, per_core_block_dim);
-        for (uint32_t tile_index = 0; tile_index < per_core_block_dim; ++tile_index) {
-            cb_wait_front(cb_input, 1);
-            tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_input);
-            copy_tile(cb_input, 0, 0);
-
-            fill_tile_init();
-#ifdef FILL_FLOAT
-            FILL_FLOAT(1, *true_value);
-            FILL_FLOAT(2, *false_value);
+#if defined(INP_INT32)
+constexpr auto kWhereDF = DataFormat::Int32;
+#elif defined(INP_UINT32)
+constexpr auto kWhereDF = DataFormat::UInt32;
+#elif defined(INP_FLOAT32)
+constexpr auto kWhereDF = DataFormat::Float32;
+#else
+// The legacy kernel used Float16_b for BF16 and both BFP input dtypes.
+constexpr auto kWhereDF = DataFormat::Float16_b;
 #endif
-#ifdef FILL_INT
-            FILL_INT(1, packed_scalar1);
-            FILL_INT(2, packed_scalar2);
+
+#if defined(INP_UINT32)
+constexpr bool kIsInt = kWhereDF == DataFormat::Int32 || kWhereDF == DataFormat::UInt32;
+#else
+// No UInt32 reference here: Quasar's DataFormat has no UInt32, and kWhereDF is never UInt32 unless INP_UINT32.
+constexpr bool kIsInt = kWhereDF == DataFormat::Int32;
 #endif
-            SFPU_OP_CHAIN_0
-            tile_regs_commit();
 
-            tile_regs_wait();
+void kernel_main() {
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t packed_scalar1 = get_arg(args::packed_scalar1);
+    const uint32_t packed_scalar2 = get_arg(args::packed_scalar2);
 
-            pack_tile(0, cb_output);
-            tile_regs_release();
+    DataflowBuffer dfb_in_obj(dfb::in);
+    DataflowBuffer dfb_out_obj(dfb::out);
+    compute_kernel_hw_startup(dfb::in, dfb::out);
 
-            cb_pop_front(cb_input, 1);
-        }
-        cb_push_back(cb_output, per_core_block_dim);
-    }
+    ckl::eltwise_chain(
+        ckl::IterationShape::tiles(num_tiles),
+        // cond -> D0. Single DFB read: Streaming (wait 1 / pop 1 per iter), Scalar index.
+        ckl::CopyTile<
+            ckl::input(dfb::in, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
+            ckl::Dst::D0>{dfb_in_obj},
+        // true_value -> D1 (inactive flavor folds to a FillTileTag no-op).
+        // kWhereDF carries main's #48602 fix: Int32 for int32 inputs, UInt32 for uint32 inputs.
+        ckl::Optional<kIsInt, ckl::FillInt<kWhereDF, ckl::Dst::D1>>{packed_scalar1},
+        ckl::Optional<!kIsInt, ckl::FillBitcast<ckl::Dst::D1>>{packed_scalar1},
+        // false_value -> D2.
+        ckl::Optional<kIsInt, ckl::FillInt<kWhereDF, ckl::Dst::D2>>{packed_scalar2},
+        ckl::Optional<!kIsInt, ckl::FillBitcast<ckl::Dst::D2>>{packed_scalar2},
+        // where(D0, D1, D2) -> D0.
+        ckl::Where<kWhereDF, ckl::Dst::D0, ckl::Dst::D1, ckl::Dst::D2, ckl::Dst::D0>{},
+        ckl::PackTile<ckl::output(
+            dfb::out, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>{
+            dfb_out_obj});
 }
-}  // namespace NAMESPACE

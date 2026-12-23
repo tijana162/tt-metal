@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -17,7 +17,7 @@ from tests.sweep_framework.sweep_utils.utils import (
 from tests.tt_eager.python_api_testing.sweep_tests.generation_funcs import gen_func_with_cast_tt
 
 from tests.ttnn.utils_for_testing import check_with_pcc, start_measuring_time, stop_measuring_time
-from models.utility_functions import torch_random
+from models.common.utility_functions import torch_random
 
 # Override the default timeout in seconds for hang detection.
 TIMEOUT = 30
@@ -30,7 +30,7 @@ random.seed(0)
 # Each suite has a key name (in this case "suite_1" and "suite_2") which will associate the test vectors to this specific suite of inputs.
 # Developers can create their own generator functions and pass them to the parameters as inputs.
 parameters = {
-    "xfail": {
+    "suite_1": {
         "input_shape": gen_shapes([1, 1, 1, 1], [6, 12, 256, 256], [1, 1, 1, 1], 8)
         + gen_shapes([1, 1, 1], [12, 256, 256], [1, 1, 1], 8)
         + gen_shapes([1, 1], [256, 256], [1, 1], 8),
@@ -94,7 +94,8 @@ def run(
     torch_input_tensor_a.retain_grad()
     torch_input_tensor_b.retain_grad()
 
-    intermediate_result = torch.sub(torch_input_tensor_a, torch_input_tensor_b)
+    alpha = 1.0
+    intermediate_result = torch.sub(torch_input_tensor_a, torch_input_tensor_b, alpha=alpha)
     intermediate_result.backward(gradient=torch_grad_tensor)
     torch_output_tensors = [torch_input_tensor_a.grad, torch_input_tensor_b.grad]
 
@@ -122,7 +123,7 @@ def run(
 
     start_time = start_measuring_time()
     output_tensors = ttnn.sub_bw(
-        grad_tensor, input_tensor_a, input_tensor_b, alpha=0.0, memory_config=output_memory_config
+        grad_tensor, input_tensor_a, input_tensor_b, alpha=alpha, memory_config=output_memory_config
     )
     e2e_perf = stop_measuring_time(start_time)
 

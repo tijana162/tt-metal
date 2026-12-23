@@ -1,6 +1,7 @@
-set(DETAIL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/reports/memory_reporter.cpp)
+include(sources.cmake)
 
 add_library(detail OBJECT ${DETAIL_SRC})
+tt_reuse_precompile_headers(detail metal_common_pch)
 target_link_libraries(
     detail
     PUBLIC

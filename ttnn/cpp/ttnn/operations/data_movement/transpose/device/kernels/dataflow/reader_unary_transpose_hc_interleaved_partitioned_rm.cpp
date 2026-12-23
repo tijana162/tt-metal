@@ -1,53 +1,47 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/operations/data_movement/common/kernels/common.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t src_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_sticks_per_core_read = get_arg_val<uint32_t>(1);
-    uint32_t num_read_per_barrier = get_arg_val<uint32_t>(2);
-    uint32_t start_id = get_arg_val<uint32_t>(3);
-    uint32_t curr_c = get_arg_val<uint32_t>(4);
-    uint32_t curr_h = get_arg_val<uint32_t>(5);
-    uint32_t curr_n = get_arg_val<uint32_t>(6);
+    uint32_t num_sticks_per_core_read = get_arg(args::num_sticks_per_core_read);
+    uint32_t num_read_per_barrier = get_arg(args::num_read_per_barrier);
+    uint32_t start_id = get_arg(args::start_id);
+    uint32_t curr_c = get_arg(args::curr_c);
+    uint32_t curr_h = get_arg(args::curr_h);
+    uint32_t curr_n = get_arg(args::curr_n);
 
-    constexpr bool src_is_dram = get_compile_time_arg_val(0) == 1;
-    constexpr uint32_t N = get_compile_time_arg_val(1);
-    constexpr uint32_t H = get_compile_time_arg_val(2);
-    constexpr uint32_t C = get_compile_time_arg_val(3);
-    constexpr uint32_t W_size_bytes = get_compile_time_arg_val(4);
+    constexpr auto H = get_arg(args::H);
+    constexpr auto C = get_arg(args::C);
+    constexpr auto W_size_bytes = get_arg(args::W_size_bytes);
 
     constexpr uint32_t CH = C * H;
 
-    constexpr auto cb_in0 = tt::CBIndex::c_0;
-
     const uint32_t stick_size_bytes = W_size_bytes;
 
-    constexpr bool stick_size_is_pow2 = get_compile_time_arg_val(5) == 1;
-#if (stick_size_is_pow2)
-    constexpr uint32_t log_base_2_of_page_size = get_compile_time_arg_val(6);
-#else
-    constexpr uint32_t page_size = get_compile_time_arg_val(6);
-#endif
-#if (stick_size_is_pow2)
-    const InterleavedPow2AddrGen<src_is_dram> s = {
-        .bank_base_address = src_addr, .log_base_2_of_page_size = log_base_2_of_page_size};
-#else
-    const InterleavedAddrGen<src_is_dram> s = {.bank_base_address = src_addr, .page_size = page_size};
-#endif
+    const auto s = TensorAccessor(tensor::src);
+
+    Noc noc;
+    DataflowBuffer dfb(dfb::in0);
 
     uint32_t i_stick = start_id;
     for (uint32_t iter = 0; iter < num_sticks_per_core_read; ++iter) {
-        cb_reserve_back(cb_in0, num_read_per_barrier);
-        uint32_t l1_write_addr = get_write_ptr(cb_in0);
+        dfb.reserve_back(num_read_per_barrier);
+        const uint32_t dfb_write_ptr = dfb.get_write_ptr();
+        uint32_t l1_write_offset = 0;
 
         for (uint32_t i = 0; i < num_read_per_barrier; ++i) {
-            uint64_t read_noc_addr = get_noc_addr(i_stick, s);
-            noc_async_read(read_noc_addr, l1_write_addr, stick_size_bytes);
-            l1_write_addr += stick_size_bytes;
+            // Restored native sharded multi-page split (see common.hpp helper).
+            tt::data_movement::common::noc_async_read_sharded(
+                noc, dfb_write_ptr + l1_write_offset, s, i_stick, 0, stick_size_bytes);
+            l1_write_offset += stick_size_bytes;
 
             curr_c++;
             i_stick += H;
@@ -64,7 +58,7 @@ void kernel_main() {
                 }
             }
         }
-        noc_async_read_barrier();
-        cb_push_back(cb_in0, num_read_per_barrier);
+        noc.async_read_barrier();
+        dfb.push_back(num_read_per_barrier);
     }
 }

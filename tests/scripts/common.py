@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -25,11 +25,6 @@ def is_wormhole_b0():
     return "wormhole_b0" in ARCH_NAME
 
 
-def is_grayskull():
-    ARCH_NAME = os.getenv("ARCH_NAME")
-    return "grayskull" in ARCH_NAME
-
-
 class TestSuiteType(Enum):
     BUILD_KERNELS_FOR_RISCV = auto()
     LLRT = auto()
@@ -44,10 +39,6 @@ TestEntry = namedtuple("TestEntry", ["test_name", "executable_name", "extra_para
 
 def void_for_whb0(x):
     return (not is_wormhole_b0()) and x or None
-
-
-def void_for_gs(x):
-    return (not is_grayskull()) and x or None
 
 
 def void_for_bh(x):
@@ -83,7 +74,13 @@ def is_test_suite_type_that_uses_silicon(test_suite_type: TestSuiteType) -> bool
 
 def run_process_and_get_result(command, extra_env={}, capture_output=True):
     full_env = copy.deepcopy(os.environ)
-    full_env.update(extra_env)
+
+    # Handle None values in extra_env - remove keys with None values
+    for key, value in extra_env.items():
+        if value is None:
+            full_env.pop(key, None)  # Remove the key if it exists
+        else:
+            full_env[key] = value
 
     result = sp.run(command, shell=True, capture_output=capture_output, env=full_env)
 
@@ -93,6 +90,15 @@ def run_process_and_get_result(command, extra_env={}, capture_output=True):
 def get_git_home_dir_str():
     result = run_process_and_get_result("git rev-parse --show-toplevel")
     git_home_dir_str = result.stdout.decode("utf-8").replace("\n", "")
+
+    # A source tree without .git (a prebuilt test image, an export) leaves git with
+    # no answer; TT_METAL_HOME is the repo root by contract and is what this feeds.
+    if not git_home_dir_str:
+        git_home_dir_str = os.environ.get("TT_METAL_HOME", "")
+
+    # Without this, an empty string becomes Path("") == Path("."), which passes both
+    # checks below and silently yields paths like /build/test/... at the filesystem root.
+    assert git_home_dir_str, "Could not find the repo root: git rev-parse failed and TT_METAL_HOME is not set"
 
     git_home_dir = pathlib.Path(git_home_dir_str)
 
@@ -203,7 +209,7 @@ def run_single_test(
     namespace: str,
     test_entry: TestEntry,
     timeout,
-    tt_arch="grayskull",
+    tt_arch="wormhole_b0",
     capture_output=False,
     build_full_path_to_test=default_build_full_path_to_test,
 ):
@@ -227,9 +233,7 @@ def run_single_test(
 
     if reset_tensix:
         logger.warning("Detected error on test that uses silicon - resetting")
-        if tt_arch == "grayskull":
-            run_process_and_get_result("tt-smi -tr all")
-        elif tt_arch == "wormhole_b0":
+        if tt_arch in ("wormhole_b0", "blackhole"):
             run_process_and_get_result("tt-smi -wr all wait")
         else:
             raise Exception(f"Unrecognized arch for tensix-reset: {tt_arch}")
@@ -263,36 +267,3 @@ def error_out_if_test_report_has_failures(test_report):
 
 
 # Device helpers to be shared with top-level conftest.py and other conftest.py files that will handle open/close of devices.
-
-
-def get_dispatch_core_type():
-    import ttnn
-
-    # TODO: 11059 move dispatch_core_type to device_params when all tests are updated to not use WH_ARCH_YAML env flag
-    dispatch_core_type = ttnn.device.DispatchCoreType.WORKER
-    if ("WH_ARCH_YAML" in os.environ) and os.environ["WH_ARCH_YAML"] == "wormhole_b0_80_arch_eth_dispatch.yaml":
-        dispatch_core_type = ttnn.device.DispatchCoreType.ETH
-    return dispatch_core_type
-
-
-def get_updated_device_params(device_params):
-    import ttnn
-
-    dispatch_core_type = get_dispatch_core_type()
-    new_device_params = device_params.copy()
-
-    is_blackhole = ttnn.get_arch_name() == "blackhole"
-    dispatch_core_axis = new_device_params.pop("dispatch_core_axis", None)
-
-    # Set default if not specified
-    if dispatch_core_axis is None:
-        dispatch_core_axis = ttnn.DispatchCoreAxis.COL if is_blackhole else ttnn.DispatchCoreAxis.ROW
-
-    # Force COL for blackhole regardless of user setting
-    if is_blackhole and dispatch_core_axis == ttnn.DispatchCoreAxis.ROW:
-        logger.warning("blackhole arch does not support DispatchCoreAxis.Row, using DispatchCoreAxis.COL instead.")
-        dispatch_core_axis = ttnn.DispatchCoreAxis.COL
-
-    dispatch_core_config = ttnn.DispatchCoreConfig(dispatch_core_type, dispatch_core_axis)
-    new_device_params["dispatch_core_config"] = dispatch_core_config
-    return new_device_params

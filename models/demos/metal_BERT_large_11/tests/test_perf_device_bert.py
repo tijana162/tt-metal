@@ -1,11 +1,11 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
 
+from models.common.utility_functions import is_blackhole, is_wormhole_b0
 from models.perf.device_perf_utils import check_device_perf, prep_device_perf_report, run_device_perf
-from models.utility_functions import is_blackhole, is_wormhole_b0, skip_for_grayskull
 
 
 def run_bert_perf(batch_size, test, expected_perf):
@@ -44,13 +44,13 @@ def test_perf_device_bare_metal(batch_size, test, expected_perf):
     run_bert_perf(batch_size, test, expected_perf)
 
 
-@skip_for_grayskull("Incorrect device metrics for grayskull")
 @pytest.mark.models_device_performance_bare_metal
 @pytest.mark.parametrize(
     "batch_size, test, expected_perf",
     [
-        [7, "BERT_LARGE-batch_8-BFLOAT8_B-SHARDED", 322],
-        [8, "BERT_LARGE-batch_8-BFLOAT8_B-SHARDED", 371],
+        # Batch 8 only: batch 7 runs its own 8x7 sharded plan, which has no device target; the demo covers
+        # its end-to-end time.
+        [8, "BERT_LARGE-batch_8-BFLOAT8_B-SHARDED", 682 if is_blackhole() else 394],
     ],
 )
 def test_perf_device_bare_metal_wh(batch_size, test, expected_perf):

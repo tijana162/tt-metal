@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -7,21 +7,20 @@
 #include <optional>
 #include "ttnn/tensor/tensor.hpp"
 
-namespace ttnn::operations::data_movement::sort {
+namespace ttnn::prim {
 
-struct operation_attributes_t {
+struct SortParams {
     const int8_t dim;
     const bool descending;
     const bool stable;
     const tt::tt_metal::MemoryConfig output_mem_config;
+    // True when ttnn::sort padded the sort dim (pad sentinel: NaN for fp32, 0/65535 for uint16, ±inf otherwise).
+    const bool sort_dim_padded;
 };
 
-struct tensor_args_t {
+struct SortInputs {
     const Tensor& input_tensor;
     std::vector<std::optional<Tensor>> output_tensors;
 };
 
-using spec_return_value_t = std::vector<ttnn::TensorSpec>;
-using tensor_return_value_t = std::vector<Tensor>;
-
-}  // namespace ttnn::operations::data_movement::sort
+}  // namespace ttnn::prim

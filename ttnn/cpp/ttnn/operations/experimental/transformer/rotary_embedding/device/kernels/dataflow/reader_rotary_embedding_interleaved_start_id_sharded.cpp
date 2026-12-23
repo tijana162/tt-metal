@@ -1,102 +1,117 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t cos_addr = get_arg_val<uint32_t>(0);
-    uint32_t sin_addr = get_arg_val<uint32_t>(1);
-    uint32_t num_rows = get_arg_val<uint32_t>(2);
-    uint32_t start_row_id = get_arg_val<uint32_t>(3);
-    uint32_t cos_sin_start_id = get_arg_val<uint32_t>(4);
+    Noc noc;
 
-    constexpr uint32_t input_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t rotated_input_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t cos_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t sin_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t scalar_cb_id = get_compile_time_arg_val(4);
-    constexpr bool cos_is_dram = get_compile_time_arg_val(5) == 1;
-    constexpr bool sin_is_dram = get_compile_time_arg_val(6) == 1;
-    constexpr uint16_t scalar_value = get_compile_time_arg_val(7);
-    constexpr uint32_t Ht = get_compile_time_arg_val(8);
-    constexpr uint32_t Wt = get_compile_time_arg_val(9);
-    constexpr uint32_t HtWt = get_compile_time_arg_val(10);
-    constexpr uint32_t half_Wt_size = get_compile_time_arg_val(11);
+    uint32_t num_rows = get_arg(args::num_rows);
+    uint32_t start_row_id = get_arg(args::start_row_id);
+    uint32_t cos_sin_start_id = get_arg(args::cos_sin_start_id);
+
+    constexpr uint16_t scalar_value = get_arg(args::scalar_value);
+    constexpr uint32_t Ht = get_arg(args::Ht);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t HtWt = get_arg(args::HtWt);
+    constexpr uint32_t half_Wt_size = get_arg(args::half_Wt_size);
 
     constexpr uint32_t onetile = 1;
 
-    cb_reserve_back(input_cb_id, num_rows * Wt);
-    cb_push_back(input_cb_id, num_rows * Wt);
-    uint64_t input_l1_read_addr = get_noc_addr(get_read_ptr(input_cb_id));
+    DataflowBuffer dfb_input(dfb::input);
+    DataflowBuffer dfb_rotated_input(dfb::rotated_input);
+    DataflowBuffer dfb_cos(dfb::cos);
+    DataflowBuffer dfb_sin(dfb::sin);
+    DataflowBuffer dfb_scalar(dfb::scalar);
 
-    const uint32_t cos_tile_bytes = get_tile_size(cos_cb_id);
-    const DataFormat cos_data_format = get_dataformat(cos_cb_id);
+    dfb_input.reserve_back(num_rows * Wt);
+    dfb_input.push_back(num_rows * Wt);
+    uint32_t input_l1_read_addr = dfb_input.get_read_ptr();
 
-    const InterleavedAddrGenFast<cos_is_dram> s1 = {
-        .bank_base_address = cos_addr, .page_size = cos_tile_bytes, .data_format = cos_data_format};
+    const uint32_t cos_tile_bytes = dfb_cos.get_tile_size();
+    const auto s1 = TensorAccessor(tensor::cos);
 
-    const uint32_t sin_tile_bytes = get_tile_size(sin_cb_id);
-    const DataFormat sin_data_format = get_dataformat(sin_cb_id);
-
-    const InterleavedAddrGenFast<sin_is_dram> s2 = {
-        .bank_base_address = sin_addr, .page_size = sin_tile_bytes, .data_format = sin_data_format};
+    const uint32_t sin_tile_bytes = dfb_sin.get_tile_size();
+    const auto s2 = TensorAccessor(tensor::sin);
 
     // Fill tile with zeros
-    const uint32_t scalar_tile_bytes = get_tile_size(scalar_cb_id);
-    cb_reserve_back(scalar_cb_id, onetile);
-    uint32_t l1_zeros_addr_in_scalar = get_write_ptr(scalar_cb_id);
+    const uint32_t scalar_tile_bytes = dfb_scalar.get_tile_size();
+    dfb_scalar.reserve_back(onetile);
+    uint32_t l1_zeros_addr_in_scalar = dfb_scalar.get_write_ptr();
     volatile tt_l1_ptr uint16_t* scalar_buffer =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_zeros_addr_in_scalar);
     scalar_buffer[0] = scalar_value;
-    cb_push_back(scalar_cb_id, onetile);
+    dfb_scalar.push_back(onetile);
 
     uint32_t cos_sin_curr_id = cos_sin_start_id;
 
 #ifdef DECODE_MODE
-    cb_reserve_back(sin_cb_id, Wt);
-    cb_reserve_back(cos_cb_id, Wt);
-    uint32_t sin_l1_write_addr = get_write_ptr(sin_cb_id);
-    uint32_t cos_l1_write_addr = get_write_ptr(cos_cb_id);
+    dfb_sin.reserve_back(Wt);
+    dfb_cos.reserve_back(Wt);
+    uint32_t sin_l1_write_addr = dfb_sin.get_write_ptr();
+    uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
     for (uint32_t i = 0; i < Wt; i++) {
-        noc_async_read_tile(cos_sin_curr_id, s2, sin_l1_write_addr);
-        noc_async_read_tile(cos_sin_curr_id, s1, cos_l1_write_addr);
+        noc.async_read(s2, CoreLocalMem<uint32_t>(sin_l1_write_addr), sin_tile_bytes, {.page_id = cos_sin_curr_id}, {});
+        noc.async_read(s1, CoreLocalMem<uint32_t>(cos_l1_write_addr), cos_tile_bytes, {.page_id = cos_sin_curr_id}, {});
         cos_sin_curr_id++;
         sin_l1_write_addr += sin_tile_bytes;
         cos_l1_write_addr += cos_tile_bytes;
     }
-    noc_async_read_barrier();
-    cb_push_back(sin_cb_id, Wt);
-    cb_push_back(cos_cb_id, Wt);
+    noc.async_read_barrier();
+    dfb_sin.push_back(Wt);
+    dfb_cos.push_back(Wt);
 #else
     uint32_t ht = start_row_id;
 #endif
 
     uint32_t Wt_size = half_Wt_size + half_Wt_size;
-    // read a ublock of tiles from src to CB, and then push the ublock to unpacker
+    // read a ublock of tiles from src to DFB, and then push the ublock to unpacker
     for (uint32_t i = 0; i < num_rows; ++i) {
-        cb_reserve_back(rotated_input_cb_id, Wt);
-        uint32_t rotated_input_l1_write_addr = get_write_ptr(rotated_input_cb_id);
-        noc_async_read(input_l1_read_addr + half_Wt_size, rotated_input_l1_write_addr, half_Wt_size);
-        noc_async_read(input_l1_read_addr, rotated_input_l1_write_addr + half_Wt_size, half_Wt_size);
+        dfb_rotated_input.reserve_back(Wt);
+        uint32_t rotated_input_l1_write_addr = dfb_rotated_input.get_write_ptr();
+        noc.async_read(
+            UnicastEndpoint{},
+            CoreLocalMem<uint32_t>(rotated_input_l1_write_addr),
+            half_Wt_size,
+            {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
+             .noc_y = (uint32_t)my_y[noc.get_noc_id()],
+             .addr = input_l1_read_addr + half_Wt_size},
+            {});
+        noc.async_read(
+            UnicastEndpoint{},
+            CoreLocalMem<uint32_t>(rotated_input_l1_write_addr + half_Wt_size),
+            half_Wt_size,
+            {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
+             .noc_y = (uint32_t)my_y[noc.get_noc_id()],
+             .addr = input_l1_read_addr},
+            {});
         input_l1_read_addr += Wt_size;
-        noc_async_read_barrier();
-        cb_push_back(rotated_input_cb_id, Wt);
+        noc.async_read_barrier();
+        dfb_rotated_input.push_back(Wt);
 
 #ifndef DECODE_MODE
         for (uint32_t j = 0; j < Wt; ++j) {
-            cb_reserve_back(sin_cb_id, onetile);
-            uint32_t sin_l1_write_addr = get_write_ptr(sin_cb_id);
-            noc_async_read_tile(cos_sin_curr_id, s2, sin_l1_write_addr);
-            noc_async_read_barrier();
-            cb_push_back(sin_cb_id, onetile);
+            dfb_sin.reserve_back(onetile);
+            uint32_t sin_l1_write_addr = dfb_sin.get_write_ptr();
+            noc.async_read(
+                s2, CoreLocalMem<uint32_t>(sin_l1_write_addr), sin_tile_bytes, {.page_id = cos_sin_curr_id}, {});
+            noc.async_read_barrier();
+            dfb_sin.push_back(onetile);
 
-            cb_reserve_back(cos_cb_id, onetile);
-            uint32_t cos_l1_write_addr = get_write_ptr(cos_cb_id);
-            noc_async_read_tile(cos_sin_curr_id, s1, cos_l1_write_addr);
-            noc_async_read_barrier();
-            cb_push_back(cos_cb_id, onetile);
+            dfb_cos.reserve_back(onetile);
+            uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
+            noc.async_read(
+                s1, CoreLocalMem<uint32_t>(cos_l1_write_addr), cos_tile_bytes, {.page_id = cos_sin_curr_id}, {});
+            noc.async_read_barrier();
+            dfb_cos.push_back(onetile);
             cos_sin_curr_id++;
         }
         ht++;

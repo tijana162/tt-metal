@@ -1,62 +1,52 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include <optional>
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
 #include "dropout_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
-namespace ttnn::operations::experimental::dropout::program {
-
-struct DropoutSharedVariables {
-    tt::tt_metal::KernelHandle dropout_reader_kernel_id = 0;
-    tt::tt_metal::KernelHandle dropout_writer_kernel_id = 0;
-    tt::tt_metal::KernelHandle dropout_kernel_group_1_id = 0;
-    tt::tt_metal::KernelHandle dropout_kernel_group_2_id = 0;
-    CoreRangeSet core_group_1;
-    CoreRangeSet core_group_2;
-    uint32_t num_cores = 0;
-    uint32_t num_cores_y = 0;
-};
-
+namespace ttnn::experimental::prim {
 struct DropoutProgramFactory {
-    using shared_variables_t = DropoutSharedVariables;
-    using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const DropoutParams& args, const DropoutInputs& tensor_args, Tensor& output);
 
-    static cached_program_t create(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
-
-    // operation_attributes_t with some seed value
-    static void override_runtime_arguments(
-        cached_program_t& cached_program,
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+    // Re-derives ALL per-dispatch state (seed, src/dst tensor bindings, per-core tile counts/offsets)
+    // on every cache hit -- applied to the cached program in place, no spec rebuild. seed is
+    // hash-excluded (per-device offset applied when use_per_device_seed); supersedes the framework's
+    // tensor-binding refresh, so both tensor bindings are re-supplied here.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const DropoutParams& operation_attributes,
+        const DropoutInputs& tensor_args,
+        Tensor& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
 struct DropoutMeshWorkloadFactory {
-    using shared_variables_t = DropoutSharedVariables;
-    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
+    // The devices' programs differ only in the compute kernels' per-core seeds (each device offsets the seed by its
+    // id), so each range runs one program with those seeds as per-device run args.
+    static constexpr bool uses_per_device_run_args = true;
 
-    // Dropout generates N different programs, but they differ only in the per-device seed set as a runtime argument.
-    // TODO: when heterogenous runtime arguments are supported, create a single program for all devices, and only
-    // override the runtime arguments for each device. In addition, use `CachedMeshWorkload` instead of
-    // `AdaptedCachedMeshWorkload`, as only a single `shared_variables_t` is needed.
-    static cached_mesh_workload_t create_mesh_workload(
-        const operation_attributes_t& operation_attributes,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
+        const DropoutParams& args,
+        const DropoutInputs& tensor_args,
+        Tensor& output,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    static void override_runtime_arguments(
-        cached_mesh_workload_t& cached_workload,
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+    // Called once per range: DropoutProgramFactory's run args for the range's first device as the base, plus every
+    // device's per-core seeds.
+    static ttnn::device_operation::RangeRunArgs override_runtime_arguments(
+        const DropoutParams& operation_attributes,
+        const DropoutInputs& tensor_args,
+        Tensor& tensor_return_value,
+        const ttnn::MeshCoordinateRange& range);
 };
 
-}  // namespace ttnn::operations::experimental::dropout::program
+}  // namespace ttnn::experimental::prim

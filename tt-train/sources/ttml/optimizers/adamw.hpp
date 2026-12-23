@@ -1,53 +1,39 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <core/ttnn_all_includes.hpp>
+#pragma once
 
-#include "optimizer_base.hpp"
+#include <string>
+#include <vector>
+
+#include "optimizers/adamw_utils.hpp"
+#include "optimizers/optimizer_base.hpp"
 #include "serialization/serializable.hpp"
 
 namespace ttml::optimizers {
 
+// Defaults for every param group. Groups can override lr, beta1, beta2, epsilon and weight_decay;
+// amsgrad and stochastic_rounding apply to the whole optimizer.
 struct AdamWConfig {
     float lr{1e-3F};
     float beta1{0.9F};
     float beta2{0.999F};
     float epsilon{1e-8F};
-    float weight_decay{0.01F};
-    // TODO: add amsgrad
-
-    // flag to enable kahan summation to reduce floating point errors
-    bool use_kahan_summation{false};
-};
-
-class MorehAdamW : public OptimizerBase {
-public:
-    MorehAdamW(serialization::NamedParameters parameters, const AdamWConfig& config);
-
-    void zero_grad() override;
-
-    void step() override;
-
-    [[nodiscard]] serialization::StateDict get_state_dict() const override;
-    void set_state_dict(const serialization::StateDict& dict) override;
-
-    [[nodiscard]] size_t get_steps() const override;
-    void set_steps(size_t steps) override;
-
-    [[nodiscard]] float get_lr() const override;
-    void set_lr(float lr) override;
-
-private:
-    size_t m_steps{0};
-    AdamWConfig m_config;
-    serialization::NamedParameters m_first_moment;
-    serialization::NamedParameters m_second_moment;
+    float weight_decay{1e-2F};
+    bool amsgrad{false};
+    // Applies to bf16 parameters only: an fp32 parameter keeps the low bits that rounding would lose.
+    bool stochastic_rounding{false};
 };
 
 class AdamW : public OptimizerBase {
 public:
-    AdamW(serialization::NamedParameters parameters, const AdamWConfig& config);
+    [[nodiscard]] std::string get_name() const override;
+
+    explicit AdamW(
+        ttml::serialization::NamedParameters parameters,
+        const AdamWConfig& config,
+        std::vector<ParamGroup> param_groups = {});
 
     void zero_grad() override;
 
@@ -59,16 +45,24 @@ public:
     [[nodiscard]] size_t get_steps() const override;
     void set_steps(size_t steps) override;
 
-    [[nodiscard]] float get_lr() const override;
+    void set_param_group_option(size_t group_idx, const std::string& key, float value) override;
 
-    void set_lr(float lr) override;
+    [[nodiscard]] bool get_amsgrad() const;
+    void set_amsgrad(bool amsgrad);
+
+    [[nodiscard]] bool get_stochastic_rounding() const;
+    void set_stochastic_rounding(bool stochastic_rounding);
 
 private:
+    void init_max_exp_avg_sq();
+
     size_t m_steps{0};
-    AdamWConfig m_config;
-    serialization::NamedParameters m_first_moment;
-    serialization::NamedParameters m_second_moment;
-    serialization::NamedParameters m_kahan_compensation;
+    BetaPowers m_beta_pows;
+    bool m_amsgrad{false};
+    bool m_stochastic_rounding{false};
+    ttml::serialization::NamedParameters m_exp_avg;
+    ttml::serialization::NamedParameters m_exp_avg_sq;
+    ttml::serialization::NamedParameters m_max_exp_avg_sq;
 };
 
 }  // namespace ttml::optimizers

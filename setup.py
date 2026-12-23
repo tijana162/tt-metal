@@ -1,9 +1,10 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
 import os
 import glob
+import platform
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,9 @@ from collections import namedtuple
 from pathlib import Path
 from setuptools import setup, Extension, find_packages
 from setuptools.command.build_ext import build_ext
+from setuptools.command.editable_wheel import editable_wheel
+from setuptools_scm.version import guess_next_dev_version as _guess_next_dev
+from wheel.wheelfile import WheelFile
 
 readme = None
 
@@ -22,14 +26,25 @@ readme_path = Path(__file__).absolute().parent / "README.md"
 readme = readme_path.read_text(encoding="utf-8")
 
 
-# Get the platform-specific lib directory name
-def get_lib_dir():
-    if sys.platform == "win32":
-        return "bin"  # Windows DLLs go in bin directory
-    elif sys.platform.startswith("linux"):
-        return "lib64" if os.path.exists("/usr/lib64") else "lib"
-    else:  # macOS and others
-        return "lib"
+def get_lib_dir() -> str:
+    """
+    Inspired by GNUInstallDirs logic:
+    default = 'lib'
+    upgrade to 'lib64' only on 64-bit Linux that is not Debian/Arch/Alpine.
+    """
+    libdir = "lib"
+
+    if platform.system() == "Linux":
+        # skip lib64 on Debian/Arch/Alpine
+        if not (
+            Path("/etc/debian_version").exists()
+            or Path("/etc/arch-release").exists()
+            or Path("/etc/alpine-release").exists()
+        ):
+            if platform.architecture()[0] == "64bit":
+                libdir = "lib64"
+
+    return libdir
 
 
 BUNDLE_SFPI = False
@@ -105,19 +120,16 @@ def get_metal_local_version_scheme(metal_build_config, version):
 
 
 def get_metal_main_version_scheme(metal_build_config, version):
-    is_release_version = version.distance is None or version.distance == 0
-    is_dirty = version.dirty
-    is_clean_prod_build = (not is_dirty) and is_release_version
+    # Safety net
+    if version is None:
+        return "0.0.0.dev0"
 
-    if is_clean_prod_build:
+    if getattr(version, "exact", False):
+        # Exact tag (release/rc/dev*) already normalized by packaging
         return version.format_with("{tag}")
-    elif is_dirty and not is_release_version:
-        return version.format_with("{tag}.dev{distance}")
-    elif is_dirty and is_release_version:
-        return version.format_with("{tag}")
-    else:
-        assert not is_dirty and not is_release_version
-        return version.format_with("{tag}.dev{distance}")
+
+    # Untagged commit → let setuptools_scm choose X.Y.Z.devN
+    return _guess_next_dev(version)
 
 
 def get_version(metal_build_config):
@@ -141,13 +153,55 @@ class MetaliumBuildConfig:
 metal_build_config = MetaliumBuildConfig()
 
 
+# WORKAROUND: make editable installation work
+#
+# The setuptools generates `MetaPathFinder` and hooks them to the python import machinery (via `sys.meta_path`),
+# to be able to resolve imports of packages in editable installation. These finders are used as a fallback
+# when python isn't able to find the package from the `sys.path`.
+#
+# However, their logic isn't able to resolve `import ttnn` properly. The problem is that the `ttnn` package
+# is contained in the `ttnn` directory, which is a subdirectory of the root of the repository. If we execute
+# `import ttnn` from the root of the repository, the `importlib` will find the top-level directory `ttnn` and
+# won't fallback to the `MetaPathFinder` logic.
+#
+# To workaround this, we create our `.pth` file and add it to the editable wheel. Python will automatically
+# load this file and populate the `sys.path` with the paths specified in the `.pth` file.
+#
+# NOTE: Needs `wheel` to be installed.
+class EditableWheel(editable_wheel):
+    def run(self):
+        # Build the editable wheel first.
+        super().run()
+
+        # Create a .pth file with paths to the repo root, ttnn, tools and tt-llk/tools/python directories.
+        # This file gets loaded automatically by the python interpreter and its content gets populated into `sys.path`;
+        # i.e. as if these paths were added to the PYTHONPATH.
+        pth_filename = "ttnn-custom.pth"
+        pth_content = (
+            f"{Path(__file__).parent}\n{Path(__file__).parent / 'ttnn'}\n{Path(__file__).parent / 'tools'}\n"
+            f"{Path(__file__).parent / 'tt_metal' / 'tt-llk' / 'tools' / 'python'}\n"
+        )
+
+        print(f"EditableWheel.run: adding {pth_filename} to the wheel")
+
+        # Find .whl file in the dist_dir (e.g. `ttnn-0.59.0rc42.dev21+gg66363d962a-0.editable-cp310-cp310-linux_x86_64.whl`)
+        wheel = next((f for f in os.listdir(self.dist_dir) if f.endswith(".whl") and "editable" in f), None)
+
+        assert wheel, f"Expected to see editable wheel in dist dir: {self.dist_dir}, but didn't find one"
+
+        # Add the .pth file to the wheel archive.
+        WheelFile(os.path.join(self.dist_dir, wheel), mode="a").writestr(pth_filename, pth_content)
+
+
 class CMakeBuild(build_ext):
     @staticmethod
     def get_build_env():
-        return {
-            **os.environ.copy(),
-            "CXX": "clang++-17",
-        }
+        env = os.environ.copy()
+        # clang-20 is the default toolchain on x86_64/aarch64; on hosts without it
+        # (e.g. riscv64) leave CXX alone so build_metal.sh picks its per-arch toolchain file.
+        if shutil.which("clang++-20"):
+            env["CXX"] = "clang++-20"
+        return env
 
     @staticmethod
     def get_working_dir():
@@ -177,7 +231,9 @@ class CMakeBuild(build_ext):
             ).exists(), "The precompiled option is selected via `TT_FROM_PRECOMPILED` \
             env var. Please place files into `build/lib` and `runtime` folders."
         else:
-            build_dir = source_dir / "build_Release"
+            # Determine desired build type for wheel builds (e.g., Release, Debug, RelWithDebInfo)
+            build_type = os.environ.get("CIBW_BUILD_TYPE", "Release")
+            build_dir = source_dir / f"build_{build_type}"
             # We indirectly set a wheel build for our CMake build by using BUILD_SHARED_LIBS. This does the following things:
             # - Bundles (most) of our libraries into a static library to deal with a potential singleton bug error with tt_cluster (to fix)
             build_script_args = ["--build-static-libs", "--release"]
@@ -189,8 +245,8 @@ class CMakeBuild(build_ext):
                     build_dir,
                     "-G",
                     "Ninja",
-                    "-DCMAKE_BUILD_TYPE=Release",
-                    "-DCMAKE_INSTALL_PREFIX=build_Release",
+                    f"-DCMAKE_BUILD_TYPE={build_type}",
+                    f"-DCMAKE_INSTALL_PREFIX=build_{build_type}",
                     "-DBUILD_SHARED_LIBS=ON",
                     "-DTT_INSTALL=ON",
                     "-DTT_UNITY_BUILDS=ON",
@@ -198,6 +254,8 @@ class CMakeBuild(build_ext):
                     "-DWITH_PYTHON_BINDINGS=ON",
                     "-DTT_USE_SYSTEM_SFPI=ON",
                     "-DENABLE_CCACHE=TRUE",
+                    # The wheel leaves out the matmul config model blob (ttnn/ttnn/matmul_model/__init__.py)
+                    "-DTT_MATMUL_MODEL_FETCH=OFF",
                 ]
 
                 # Add Tracy flags if enabled
@@ -211,6 +269,14 @@ class CMakeBuild(build_ext):
                     cmake_args.extend(
                         [
                             "-DENABLE_TRACY=OFF",
+                        ]
+                    )
+
+                # Add LTO flags if enabled
+                if os.environ.get("CIBW_ENABLE_LTO") == "ON":
+                    cmake_args.extend(
+                        [
+                            "-DTT_ENABLE_LTO=ON",
                         ]
                     )
 
@@ -240,12 +306,7 @@ class CMakeBuild(build_ext):
         subprocess.check_call(["ls", "-hal", "runtime"], cwd=source_dir, env=build_env)
 
         # Copy needed C++ shared libraries and runtime assets into wheel (sfpi, FW etc)
-        lib_patterns = [
-            "_ttnn.so",
-            "_ttnncpp.so",
-            "libtt_metal.so",
-            "libdevice.so",
-        ]
+        lib_patterns = ["_ttnn.so", "_ttnncpp.so", "libtt_metal.so", "libtt-umd.so*", "libtt_stl.so", "libtracy.so*"]
         runtime_patterns = [
             "hw/**/*",
         ]
@@ -278,38 +339,54 @@ class CMakeBuild(build_ext):
             "api/ttnn/tensor/enum_types.hpp",
         ]
         ttnn_cpp_patterns = [
-            "ttnn/deprecated/**/kernels/**/*",
-            "ttnn/operations/**/kernels/**/*",
-            "ttnn/operations/**/kernels_ng/**/*",
+            "ttnn/kernel/**/*",
+            # Every per-op kernel directory (kernels/, kernels_ng/, kernels_dfb/, kernels_qsr/, ...), as the Quasar
+            # ops' CMake kernels FILE_SET globs them: in a wheel, kernel includes resolve against this copy.
+            "ttnn/operations/**/kernels*/**/*",
+            "ttnn/operations/**/shared_with_host/**/*",
+            "ttnn/operations/**/hostdevcommon/**/*",
             "ttnn/operations/kernel_helper_functions/*",
             "ttnn/operations/ccl/**/*",
             "ttnn/operations/data_movement/**/*",
             "ttnn/operations/moreh/**/*",
             "ttnn/kernel/*",
+            # Kernel-library JIT headers are organized into nested API domains (for example,
+            # eltwise/core and eltwise/unary). Keep this recursive so every migrated kernel sees
+            # the same header tree in an installed wheel as it does in a source checkout.
+            "ttnn/kernel_lib/**/*.{hpp,inl}",
+            "ttnn/operations/normalization/kernel_util/**/*",
+            # The matmul config model pin (ttnn/ttnn/matmul_model/__init__.py)
+            "ttnn/operations/matmul/device/config/model/matmul_model.json",
         ]
         tt_metal_patterns = [
             "api/tt-metalium/buffer_constants.hpp",
-            "api/tt-metalium/buffer_types.hpp",
-            "api/tt-metalium/circular_buffer_constants.h",
-            "api/tt-metalium/constants.hpp",
-            "api/tt-metalium/dev_msgs.h",
-            "api/tt-metalium/fabric_host_interface.h",
-            "api/tt-metalium/fabric_edm_types.hpp",
-            "api/tt-metalium/fabric_edm_packet_header.hpp",
-            "api/tt-metalium/edm_fabric_counters.hpp",
+            "api/tt-metalium/experimental/fabric/fabric_edm_types.hpp",
             "core_descriptors/*.yaml",
             "fabric/hw/**/*",
             "fabric/mesh_graph_descriptors/*.yaml",
-            "fabric/impl/kernels/edm_fabric/fabric_erisc_datamover.cpp",
+            "fabric/mesh_graph_descriptors/*.textproto",
+            "fabric/impl/kernels/edm_fabric/fabric_erisc_router.cpp",
             "fabric/impl/kernels/tt_fabric_mux.cpp",
+            "fabric/impl/kernels/tt_fabric_mux_v2.cpp",
+            "fabric/impl/kernels/tt_fabric_mux_v2_forwarder.hpp",
+            "fabric/impl/kernels/tt_fabric_mux_v2_manager.hpp",
+            "fabric/impl/kernels/tt_fabric_mux_v2_kernel_common.hpp",
             "hw/**/*",
             "hostdevcommon/api/hostdevcommon/**/*",
+            # The Tensor prefetcher kernels and the host/device shared headers they include:
+            # a wheel run resolves kernel includes against the wheel, not TT_METAL_HOME.
+            "impl/buffers/kernels/**/*",
+            "impl/buffers/tensor_prefetcher_fifo.hpp",
+            "impl/buffers/tensor_prefetcher_request.hpp",
             "impl/dispatch/kernels/**/*",
+            "impl/streaming_profiler/kernels/**/*",
             "include/**/*",
             "kernels/**/*",
-            "third_party/tt_llk/**/*",
-            "tools/profiler/*",
+            "tt-llk/**/*",
+            "tools/profiler/**/*",
             "soc_descriptors/*.yaml",
+            "sfpi-version",
+            "pre-compiled/**/*",
         ]
         copy_tree_with_patterns(build_dir / get_lib_dir(), self.build_lib + f"/ttnn/build/lib", lib_patterns)
         copy_tree_with_patterns(build_dir, self.build_lib + "/ttnn/build/lib", ["sfpi-version.json"])
@@ -317,7 +394,11 @@ class CMakeBuild(build_ext):
             source_dir / "runtime", self.build_lib + "/ttnn/runtime", runtime_patterns, runtime_exclude_files
         )
         copy_tree_with_patterns(source_dir / "ttnn", self.build_lib + "/ttnn", ttnn_patterns)
-        copy_tree_with_patterns(source_dir / "ttnn/cpp", self.build_lib + "/ttnn/cpp", ttnn_cpp_patterns)
+        copy_tree_with_patterns(source_dir / "ttnn/cpp", self.build_lib + "/ttnn/ttnn/cpp", ttnn_cpp_patterns)
+        matmul_model_pin = (
+            Path(self.build_lib) / "ttnn/ttnn/cpp/ttnn/operations/matmul/device/config/model/matmul_model.json"
+        )
+        assert matmul_model_pin.is_file(), f"{matmul_model_pin} is missing: ttnn can't download the matmul config model"
         copy_tree_with_patterns(source_dir / "tt_metal", self.build_lib + "/ttnn/tt_metal", tt_metal_patterns)
 
         # Move built final built _ttnn SO into appropriate location in ttnn Python tree in wheel
@@ -343,8 +424,9 @@ class CMakeBuild(build_ext):
 
 
 packages = find_packages(where="ttnn", exclude=["ttnn.examples", "ttnn.examples.*"])
-
-print(("packaging: ", packages))
+packages += find_packages("tools")
+# Shared perf counter package owned by tt-llk (header parsers + metric engine), imported by tracy.
+packages += ["tt_llk_perf"]
 
 # Empty sources in order to force extension executions
 ttnn_lib_C = Extension("ttnn._ttnn", sources=[])
@@ -364,10 +446,14 @@ setup(
     packages=packages,
     package_dir={
         "": "ttnn",
+        "tracy": "tools/tracy",
+        "triage": "tools/triage",
+        "tt_llk_perf": "tt_metal/tt-llk/tools/python/tt_llk_perf",
     },
     ext_modules=ext_modules,
-    cmdclass=dict(build_ext=CMakeBuild),
+    cmdclass=dict(build_ext=CMakeBuild, editable_wheel=EditableWheel),
     zip_safe=False,
     long_description=readme,
     long_description_content_type="text/markdown",
+    entry_points={"console_scripts": ["tt-triage = triage.triage:main"]},
 )

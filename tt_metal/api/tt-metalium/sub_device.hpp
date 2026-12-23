@@ -1,41 +1,15 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <array>
-#include <cstdint>
+// DEPRECATED-FORWARDING-HEADER: <tt-metalium/sub_device.hpp> moved to <tt-metalium/mesh/sub_device.hpp>.
+// This forwarding header will be removed after 2027-03-05.
+#ifndef TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+// NOLINTNEXTLINE(clang-diagnostic-#warnings,clang-diagnostic-#pragma-messages)
+#warning \
+    "<tt-metalium/sub_device.hpp> is deprecated and will be removed after 2027-03-05; include <tt-metalium/mesh/sub_device.hpp> instead (define TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS to silence this message)"
+#endif
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt_stl/span.hpp>
-
-namespace tt::tt_metal {
-
-class SubDevice {
-public:
-    SubDevice(const std::array<CoreRangeSet, NumHalProgrammableCoreTypes>& cores);
-    SubDevice(tt::stl::Span<const CoreRangeSet> cores);
-    SubDevice(std::array<CoreRangeSet, NumHalProgrammableCoreTypes>&& cores);
-
-    SubDevice(const SubDevice& sub_device) = default;
-    SubDevice& operator=(const SubDevice& sub_device) = default;
-
-    SubDevice(SubDevice&& sub_device) noexcept = default;
-    SubDevice& operator=(SubDevice&& sub_device) noexcept = default;
-
-    bool has_core_type(HalProgrammableCoreType core_type) const;
-    uint32_t num_cores(HalProgrammableCoreType core_type) const;
-    const std::array<CoreRangeSet, NumHalProgrammableCoreTypes>& cores() const;
-    const CoreRangeSet& cores(HalProgrammableCoreType core_type) const;
-
-private:
-    void validate() const;
-
-    // These are logical coords from the original device grid
-    // There is no remapping of logical coords
-    std::array<CoreRangeSet, NumHalProgrammableCoreTypes> cores_;
-};
-
-}  // namespace tt::tt_metal
+#include <tt-metalium/mesh/sub_device.hpp>  // IWYU pragma: export

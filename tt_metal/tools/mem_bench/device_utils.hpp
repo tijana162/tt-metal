@@ -1,35 +1,32 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
 #include <stdint.h>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <optional>
 #include <vector>
 
 #include "context.hpp"
 
-namespace tt {
-namespace tt_metal {
-class IDevice;
+namespace tt::tt_metal {
 class Program;
-namespace tools {
-namespace mem_bench {
+
+namespace tools::mem_bench {
 struct Context;
-}  // namespace mem_bench
-}  // namespace tools
-}  // namespace tt_metal
-}  // namespace tt
+}  // namespace tools::mem_bench
+
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::tools::mem_bench {
 
-std::vector<uint32_t> read_cores(tt::tt_metal::IDevice* device, const CoreRange& cores, uint32_t addr);
+std::vector<uint32_t> read_cores(distributed::MeshDevice* device, const CoreRange& cores, uint32_t addr);
 
 std::optional<CoreRange> configure_kernels(
-    tt::tt_metal::IDevice* device,
+    distributed::MeshDevice* device,
     tt::tt_metal::Program& program,
     const Context& context,
     uint32_t start_y,

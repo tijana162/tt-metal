@@ -1,32 +1,36 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// eltwise_copy_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <cstdint>
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/tile_move_copy.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
+void kernel_main() {
+    std::uint32_t per_core_tile_cnt = get_arg_val<std::uint32_t>(0);
 
-namespace NAMESPACE {
-void MAIN {
-    uint32_t per_core_tile_cnt = get_arg_val<uint32_t>(0);
+    constexpr auto dfb_in_id = tt::CBIndex::c_0;
+    constexpr auto dfb_out_id = tt::CBIndex::c_16;
+    DataflowBuffer dfb_in(dfb_in_id);
+    DataflowBuffer dfb_out(dfb_out_id);
 
-    unary_op_init_common(tt::CBIndex::c_0, tt::CBIndex::c_16);
-    for (uint32_t b = 0; b < per_core_tile_cnt; ++b) {
-        acquire_dst();
+    compute_kernel_hw_startup(dfb_in_id, dfb_out_id);
 
-        // Pop tile after tile, copy to DST and pack
-        cb_wait_front(tt::CBIndex::c_0, 1);
-        cb_reserve_back(tt::CBIndex::c_16, 1);
-        copy_tile(tt::CBIndex::c_0, 0, 0);
-
-        pack_tile(0, tt::CBIndex::c_16);
-
-        cb_pop_front(tt::CBIndex::c_0, 1);
-        cb_push_back(tt::CBIndex::c_16, 1);
-
-        release_dst();
-    }
+    compute_kernel_lib::copy<
+        compute_kernel_lib::input(
+            dfb_in_id,
+            compute_kernel_lib::WaitPolicy::PerTile,
+            compute_kernel_lib::PopPolicy::PerTile,
+            compute_kernel_lib::DataFormatReconfig::Disabled),
+        compute_kernel_lib::output(
+            dfb_out_id,
+            compute_kernel_lib::ReservePolicy::PerTile,
+            compute_kernel_lib::PushPolicy::PerTile,
+            compute_kernel_lib::DataFormatReconfig::Disabled)>(
+        compute_kernel_lib::IterationShape::tiles(per_core_tile_cnt), dfb_in, dfb_out);
 }
-}  // namespace NAMESPACE

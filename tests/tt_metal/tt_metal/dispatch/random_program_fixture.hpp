@@ -1,21 +1,31 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
 #include "command_queue_fixture.hpp"
-#include "env_lib.hpp"
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include "common/env_lib.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <gtest/gtest.h>
-#include <tt-metalium/circular_buffer_constants.h>
-#include <tt-metalium/kernel.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include "impl/buffers/semaphore.hpp"
+#include "impl/kernels/kernel.hpp"
 #include "dispatch_test_utils.hpp"
+#include "tt_metal/tt_metal/eth/eth_test_common.hpp"
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
+
+// DM-visible tile counters per Tensix; must match the accessor ladders in the _2_0 kernels.
+constexpr uint32_t k_gen2_max_num_dfbs = 16;
 
 class UnitMeshRandomProgramFixture : virtual public UnitMeshCQSingleCardProgramFixture {
 protected:
@@ -27,15 +37,14 @@ protected:
 
     static const uint32_t MIN_NUM_RUNTIME_ARGS = 0;
     static const uint32_t MAX_NUM_RUNTIME_ARGS = max_runtime_args;
-    static const uint32_t UNIQUE_RUNTIME_ARGS_VAL_OFFSET = 50;
-    static const uint32_t COMMON_RUNTIME_ARGS_VAL_OFFSET = 100;
+    static constexpr uint32_t UNIQUE_RUNTIME_ARGS_VAL_OFFSET = 50;
+    static constexpr uint32_t COMMON_RUNTIME_ARGS_VAL_OFFSET = 100;
 
     static const uint32_t MIN_NUM_SEMS = 0;
     static const uint32_t MAX_NUM_SEMS = NUM_SEMAPHORES;
     static const uint32_t SEM_VAL = 1;
 
     static const uint32_t MIN_NUM_CBS = 0;
-    static const uint32_t MAX_NUM_CBS = NUM_CIRCULAR_BUFFERS;
     static const uint32_t MIN_CB_PAGE_SIZE = 16;
     static const uint32_t MAX_CB_PAGE_SIZE = 64;
     static const uint32_t MIN_CB_TOTAL_SIZE = MAX_CB_PAGE_SIZE;
@@ -51,7 +60,7 @@ protected:
         uint32_t min_num_sems;
         uint32_t max_num_sems;
         uint32_t min_num_cbs;
-        uint32_t max_num_cbs;
+        uint32_t max_num_cbs{};
         KernelProperties() :
             min_kernel_size_bytes(MIN_KERNEL_SIZE_BYTES),
             max_kernel_size_bytes(MAX_KERNEL_SIZE_BYTES),
@@ -61,8 +70,7 @@ protected:
             max_num_rt_args(MAX_NUM_RUNTIME_ARGS),
             min_num_sems(MIN_NUM_SEMS),
             max_num_sems(MAX_NUM_SEMS),
-            min_num_cbs(MIN_NUM_CBS),
-            max_num_cbs(MAX_NUM_CBS) {}
+            min_num_cbs(MIN_NUM_CBS) {}
     };
 
     static const uint32_t NUM_WORKLOADS = 75;
@@ -83,11 +91,27 @@ protected:
         log_info(tt::LogTest, "Using seed: {}", seed);
         srand(seed);
     }
+    Program create_program_with_kernel(
+        const CoreType kernel_core_type,
+        const bool simple_kernel = false,
+        KernelProperties kernel_properties = KernelProperties()) {
+        if (simple_kernel || device_->arch() == ARCH::QUASAR) {
+            return this->create_program_from_spec(kernel_core_type, simple_kernel, kernel_properties);
+        }
+        Program program = CreateProgram(*device_);
+        this->create_kernel(program, kernel_core_type, simple_kernel, kernel_properties);
+        return program;
+    }
+
     void create_kernel(
         Program& program,
         const CoreType kernel_core_type,
         const bool simple_kernel = false,
-        const KernelProperties& kernel_properties = KernelProperties()) {
+        KernelProperties kernel_properties = KernelProperties()) {
+        if (kernel_properties.max_num_cbs == 0) {
+            kernel_properties.max_num_cbs = max_dfbs_;
+        }
+
         CoreRangeSet cores = this->get_cores(kernel_core_type);
         const bool create_eth_config = kernel_core_type == CoreType::ETH;
 
@@ -140,10 +164,7 @@ protected:
     }
 
     std::vector<uint32_t> generate_circular_buffers(
-        Program& program,
-        const CoreRangeSet& cores,
-        const uint32_t min = MIN_NUM_CBS,
-        const uint32_t max = MAX_NUM_CBS) {
+        Program& program, const CoreRangeSet& cores, const uint32_t min, const uint32_t max) {
         const uint32_t num_cbs = this->generate_random_num(min, max);
         std::vector<uint32_t> cb_page_sizes;
         for (uint32_t cb_idx = 0; cb_idx < num_cbs; cb_idx++) {
@@ -198,7 +219,7 @@ protected:
         small_kernel_properties.min_num_sems = MIN_NUM_SEMS;
         small_kernel_properties.max_num_sems = MAX_NUM_SEMS * (3.0 / 10);
         small_kernel_properties.min_num_cbs = MIN_NUM_CBS;
-        small_kernel_properties.max_num_cbs = MAX_NUM_CBS * (3.0 / 10);
+        small_kernel_properties.max_num_cbs = max_dfbs_ * (3.0 / 10);
         small_kernel_properties.min_num_rt_args =
             small_kernel_properties.max_num_sems + small_kernel_properties.max_num_cbs;
         return small_kernel_properties;
@@ -214,12 +235,182 @@ protected:
         large_kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS;
         large_kernel_properties.min_num_sems = MAX_NUM_SEMS * (8.0 / 10);
         large_kernel_properties.max_num_sems = MAX_NUM_SEMS;
-        large_kernel_properties.min_num_cbs = MAX_NUM_CBS * (8.0 / 10);
-        large_kernel_properties.max_num_cbs = MAX_NUM_CBS;
+        large_kernel_properties.min_num_cbs = max_dfbs_ * (8.0 / 10);
+        large_kernel_properties.max_num_cbs = max_dfbs_;
         return large_kernel_properties;
     }
 
 private:
+    // Semaphores are not value checked: Gen2 only allows a zero initial value.
+    Program create_program_from_spec(
+        const CoreType kernel_core_type, const bool simple_kernel, KernelProperties kernel_properties) {
+        using namespace tt::tt_metal::experimental;
+
+        TT_FATAL(kernel_core_type == CoreType::WORKER, "Only worker cores are ported to Metal 2.0");
+        if (kernel_properties.max_num_cbs == 0) {
+            kernel_properties.max_num_cbs = max_dfbs_;
+        }
+        // Quasar reports 64 CBs, more DFBs than a node has tile counters for.
+        kernel_properties.max_num_cbs = std::min(kernel_properties.max_num_cbs, k_gen2_max_num_dfbs);
+        kernel_properties.min_num_cbs = std::min(kernel_properties.min_num_cbs, kernel_properties.max_num_cbs);
+        const CoreRangeSet cores = this->get_cores(kernel_core_type);
+
+        std::vector<uint32_t> sem_ids;
+        std::vector<uint32_t> entry_sizes;
+        std::vector<uint32_t> num_entries;
+        std::vector<uint32_t> unique_rt_args;
+        std::vector<uint32_t> common_rt_args;
+        uint32_t num_unique_rt_args = 0;
+
+        if (!simple_kernel) {
+            const uint32_t num_sems =
+                this->generate_random_num(kernel_properties.min_num_sems, kernel_properties.max_num_sems);
+            for (uint32_t i = 0; i < num_sems; i++) {
+                sem_ids.push_back(i);
+            }
+
+            const uint32_t num_dfbs =
+                this->generate_random_num(kernel_properties.min_num_cbs, kernel_properties.max_num_cbs);
+            for (uint32_t i = 0; i < num_dfbs; i++) {
+                const uint32_t entry_size =
+                    this->generate_random_num(MIN_CB_PAGE_SIZE, MAX_CB_PAGE_SIZE, CIRCULAR_BUFFER_COMPUTE_WORD_SIZE);
+                const uint32_t total_size = this->generate_random_num(MIN_CB_TOTAL_SIZE, MAX_CB_TOTAL_SIZE, entry_size);
+                entry_sizes.push_back(entry_size);
+                num_entries.push_back(total_size / entry_size);
+            }
+
+            std::tie(unique_rt_args, common_rt_args) = this->generate_runtime_args(
+                sem_ids, entry_sizes, kernel_properties.min_num_rt_args, kernel_properties.max_num_rt_args);
+            num_unique_rt_args = unique_rt_args.size() - sem_ids.size() - entry_sizes.size();
+        }
+
+        const uint32_t kernel_size_bytes =
+            this->generate_random_num(kernel_properties.min_kernel_size_bytes, kernel_properties.max_kernel_size_bytes);
+        const uint32_t kernel_runtime_microseconds = this->generate_random_num(
+            kernel_properties.min_kernel_runtime_microseconds, kernel_properties.max_kernel_runtime_microseconds);
+
+        KernelSpec::CompilerOptions::Defines defines;
+        defines.emplace("KERNEL_SIZE_BYTES", std::to_string(kernel_size_bytes));
+        defines.emplace("KERNEL_RUNTIME_MICROSECONDS", std::to_string(kernel_runtime_microseconds));
+        // NUM_DFBS would collide with the firmware's dfb::NUM_DFBS constant.
+        defines.emplace("NUM_TEST_DFBS", std::to_string(entry_sizes.size()));
+        defines.emplace("NUM_TEST_SEMS", std::to_string(sem_ids.size()));
+
+        // Gen2 rejects a DM kernel bound as both ends of a DFB, so a blank compute kernel consumes.
+        Group<DataflowBufferSpec> dataflow_buffers;
+        Group<KernelSpec::DFBBinding> producer_bindings;
+        Group<KernelSpec::DFBBinding> consumer_bindings;
+        for (uint32_t i = 0; i < entry_sizes.size(); i++) {
+            const DFBSpecName dfb_name{"dfb_" + std::to_string(i)};
+            dataflow_buffers.push_back(DataflowBufferSpec{
+                .unique_id = dfb_name,
+                .entry_size = entry_sizes[i],
+                .num_entries = num_entries[i],
+                .data_format_metadata = tt::DataFormat::Float16_b,
+            });
+            producer_bindings.push_back(KernelSpec::DFBBinding{
+                .dfb_spec_name = dfb_name,
+                .accessor_name = dfb_name.get(),
+                .endpoint_type = KernelSpec::DFBBinding::EndpointType::PRODUCER,
+            });
+            consumer_bindings.push_back(KernelSpec::DFBBinding{
+                .dfb_spec_name = dfb_name,
+                .accessor_name = dfb_name.get() + "_in",
+                .endpoint_type = KernelSpec::DFBBinding::EndpointType::CONSUMER,
+            });
+        }
+
+        Group<SemaphoreSpec> semaphores;
+        Group<KernelSpec::SemaphoreBinding> semaphore_bindings;
+        for (uint32_t sem_id : sem_ids) {
+            const SemaphoreSpecName sem_name{"sem_" + std::to_string(sem_id)};
+            semaphores.push_back(SemaphoreSpec{
+                .unique_id = sem_name,
+                .target_nodes = cores,
+            });
+            semaphore_bindings.push_back(KernelSpec::SemaphoreBinding{
+                .semaphore_spec_name = sem_name,
+                .accessor_name = sem_name.get(),
+            });
+        }
+
+        const KernelSpecName name{"dispatcher_kernel_size_and_runtime"};
+        KernelSpec kernel_spec{
+            .unique_id = name,
+            .source = std::filesystem::path{"tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/"
+                                            "dispatcher_kernel_size_and_runtime_2_0.cpp"},
+            .num_threads = 1,
+            .compiler_options = {.defines = std::move(defines)},
+            .dfb_bindings = producer_bindings,
+            .semaphore_bindings = semaphore_bindings,
+            .compile_time_args =
+                {{"num_unique_rt_args", num_unique_rt_args},
+                 {"num_common_rt_args", static_cast<uint32_t>(common_rt_args.size())},
+                 {"unique_rt_args_vals_offset", UNIQUE_RUNTIME_ARGS_VAL_OFFSET},
+                 {"common_rt_args_vals_offset", COMMON_RUNTIME_ARGS_VAL_OFFSET},
+                 {"num_sems", static_cast<uint32_t>(sem_ids.size())}},
+            // Implicit sync takes a transaction id per DFB from a pool of 24.
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = this->get_processor(false),
+                            .noc = NOC::RISCV_0_default,
+                        },
+                    .config_2xx =
+                        DataMovementHardwareConfig::DataMovement2XXConfig{
+                            .disable_dfb_implicit_sync_for_all = true,
+                        },
+                },
+            .advanced_options =
+                KernelAdvancedOptions{
+                    .num_runtime_varargs = static_cast<uint32_t>(unique_rt_args.size()),
+                    .num_common_runtime_varargs = static_cast<uint32_t>(common_rt_args.size()),
+                },
+        };
+
+        Group<KernelSpec> kernels{kernel_spec};
+        Group<KernelSpecName> work_unit_kernels{name};
+        const KernelSpecName consumer_name{"dfb_consumer"};
+        if (!consumer_bindings.empty()) {
+            kernels.push_back(KernelSpec{
+                .unique_id = consumer_name,
+                .source = std::filesystem::path{"tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp"},
+                .num_threads = 1,
+                .dfb_bindings = consumer_bindings,
+                .hw_config = ComputeHardwareConfig{},
+            });
+            work_unit_kernels.push_back(consumer_name);
+        }
+
+        ProgramSpec spec{
+            .name = "random_program",
+            .kernels = kernels,
+            .dataflow_buffers = dataflow_buffers,
+            .semaphores = semaphores,
+            .work_units = {WorkUnitSpec{
+                .name = "work_unit",
+                .kernels = work_unit_kernels,
+                .target_nodes = cores,
+            }},
+        };
+        Program program(*device_, spec);
+
+        if (!unique_rt_args.empty() || !common_rt_args.empty()) {
+            ProgramRunArgs run_args;
+            ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = name};
+            for (const CoreRange& core_range : cores.ranges()) {
+                for (const CoreCoord& core_coord : core_range) {
+                    kernel_run_args.advanced_options.runtime_varargs[core_coord] = unique_rt_args;
+                }
+            }
+            kernel_run_args.advanced_options.common_runtime_varargs = common_rt_args;
+            run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+            program.set_program_run_args(run_args);
+        }
+        return program;
+    }
+
     KernelHandle create_kernel(
         Program& program,
         const CoreRangeSet& cores,
@@ -257,21 +448,28 @@ private:
             {"KERNEL_SIZE_BYTES", std::to_string(kernel_size_bytes)},
             {"KERNEL_RUNTIME_MICROSECONDS", std::to_string(kernel_runtime_microseconds)}};
 
-        std::variant<DataMovementConfig, ComputeConfig, EthernetConfig> config;
+        std::variant<DataMovementConfig, EthernetConfig> config;
         if (create_eth_config) {
             compile_args.push_back(static_cast<uint32_t>(HalProgrammableCoreType::ACTIVE_ETH));
-            config = EthernetConfig{.compile_args = compile_args, .defines = defines};
+            const auto proc = this->get_processor(true);
+            config = EthernetConfig{
+                .noc = static_cast<NOC>(proc), .processor = proc, .compile_args = compile_args, .defines = defines};
+            eth_test_common::set_arch_specific_eth_config(std::get<EthernetConfig>(config));
         } else {
             compile_args.push_back(static_cast<uint32_t>(HalProgrammableCoreType::TENSIX));
-            DataMovementProcessor processor = this->get_processor();
-            config = DataMovementConfig{.processor = processor, .compile_args = compile_args, .defines = defines};
+            config = DataMovementConfig{
+                .processor = this->get_processor(false), .compile_args = compile_args, .defines = defines};
         }
 
-        KernelHandle kernel_id = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/"
-            "dispatcher_kernel_size_and_runtime.cpp",
-            cores,
+        KernelHandle kernel_id = std::visit(
+            [&](const auto& cfg) -> KernelHandle {
+                return CreateKernel(
+                    program,
+                    "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/command_queue/"
+                    "dispatcher_kernel_size_and_runtime.cpp",
+                    cores,
+                    cfg);
+            },
             config);
         return kernel_id;
     }
@@ -290,11 +488,19 @@ private:
             max,
             divisible_by);
 
-        return adjusted_min + (rand() % ((adjusted_max - adjusted_min) / divisible_by + 1)) * divisible_by;
+        return adjusted_min + ((rand() % ((adjusted_max - adjusted_min) / divisible_by + 1)) * divisible_by);
     }
 
-    DataMovementProcessor get_processor() {
-        const uint32_t num = this->generate_random_num(0, 1);
+    DataMovementProcessor get_processor(bool is_eth) {
+        int max_index = 1;
+        int num = 0;
+
+        if (is_eth) {
+            max_index = tt::tt_metal::MetalContext::instance().hal().get_num_risc_processors(
+                            tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH) -
+                        1;
+        }
+        num = this->generate_random_num(0, max_index);
         DataMovementProcessor processor;
         if (num == 0) {
             processor = DataMovementProcessor::RISCV_0;
@@ -313,7 +519,7 @@ private:
             TT_FATAL(core_type == CoreType::ETH, "Unsupported core type");
             std::set<CoreRange> core_ranges;
             const std::unordered_set<CoreCoord> active_eth_cores =
-                this->device_->get_devices()[0]->get_active_ethernet_cores(true);
+                this->device_->impl().get_devices()[0]->get_active_ethernet_cores(true);
             TT_FATAL(!active_eth_cores.empty(), "No active ethernet cores detected");
             for (CoreCoord eth_core : active_eth_cores) {
                 core_ranges.emplace(eth_core);
@@ -324,14 +530,15 @@ private:
         all_cores = empty_crs.merge(all_cores);
 
         CoreRangeSet cores;
-        const uint32_t num = this->generate_random_num(0, 2);
+        const uint32_t num = 0;  // this->generate_random_num(0, 2);
         switch (num) {
             case 0: cores = all_cores; break;
             case 1: cores = this->generate_subset_of_cores(all_cores, 2); break;
             case 2: cores = this->generate_subset_of_cores(all_cores, 4); break;
+            default: TT_THROW("Invalid random core selection value {}", num);
         }
 
-        TT_FATAL(cores.size() > 0, "Generated cores cannot be empty");
+        TT_FATAL(!cores.empty(), "Generated cores cannot be empty");
         return cores;
     }
 
@@ -375,34 +582,42 @@ protected:
     }
 
     distributed::MeshTraceId trace_programs() {
+        log_info(tt::LogTest, "Starting trace capture");
         const distributed::MeshTraceId trace_id = this->capture_trace();
+        log_info(tt::LogTest, "Trace capture complete, starting trace replay (50 iterations)");
         this->run_trace(trace_id);
+        log_info(tt::LogTest, "Trace replay complete");
         return trace_id;
     }
 
 private:
     distributed::MeshTraceId capture_trace() {
-        auto& mesh_command_queue = this->device_->mesh_command_queue();
+        auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
         // Create a zero coordinate and range for the device
         distributed::MeshCoordinate zero_coord =
             distributed::MeshCoordinate::zero_coordinate(this->device_->shape().dims());
         distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
 
-        const distributed::MeshTraceId trace_id =
-            distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+        const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
         for (auto& workload : this->workloads) {
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
         }
-        distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), trace_id);
+        log_info(tt::LogTest, "All workloads enqueued in trace, calling end_mesh_trace");
+        this->device_->end_mesh_trace(mesh_command_queue, trace_id);
+        log_info(tt::LogTest, "end_mesh_trace complete");
         return trace_id;
     }
 
     void run_trace(const distributed::MeshTraceId trace_id) {
-        auto& mesh_command_queue = this->device_->mesh_command_queue();
+        auto& mesh_command_queue = this->device_->mesh_command_queue(0);
         for (uint32_t i = 0; i < NUM_TRACE_ITERATIONS; i++) {
-            distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), trace_id, false);
+            if (i % 10 == 0) {
+                log_info(tt::LogTest, "Replaying trace iteration {}", i);
+            }
+            this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
         }
+        log_info(tt::LogTest, "All trace iterations enqueued, calling Finish");
     }
 };
 

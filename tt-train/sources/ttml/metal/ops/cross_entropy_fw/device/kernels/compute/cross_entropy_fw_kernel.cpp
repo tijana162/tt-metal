@@ -1,33 +1,34 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <compute_kernel_api/cb_api.h>
-#include <compute_kernel_api/pack.h>
-#include <compute_kernel_api/reconfig_data_format.h>
-#include <compute_kernel_api/reg_api.h>
-#include <debug/dprint.h>
+#include <api/compute/cb_api.h>
+#include <api/compute/pack.h>
+#include <api/compute/reconfig_data_format.h>
+#include <api/compute/reg_api.h>
+#include <api/debug/dprint.h>
 #include <hostdevcommon/kernel_structs.h>
 #include <tensix.h>
 
 #include <cstdint>
 
-#include "compute_kernel_api.h"
-#include "compute_kernel_api/bcast.h"
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/eltwise_binary.h"
-#include "compute_kernel_api/eltwise_binary_sfpu.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-#include "compute_kernel_api/eltwise_unary/exp.h"
-#include "compute_kernel_api/eltwise_unary/negative.h"
-#include "compute_kernel_api/eltwise_unary/recip.h"
-#include "compute_kernel_api/eltwise_unary/sfpu_split_includes.h"
-#include "compute_kernel_api/eltwise_unary/sqrt.h"
-#include "compute_kernel_api/mask.h"
-#include "compute_kernel_api/reduce.h"
-#include "compute_kernel_api/tile_move_copy.h"
-
-namespace NAMESPACE {
+#include "api/compute/bcast.h"
+#include "api/compute/binary_max_min.h"
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/negative.h"
+#include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/mask.h"
+#include "api/compute/matmul.h"
+#include "api/compute/reduce.h"
+#include "api/compute/tile_move_copy.h"
+#include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
 
 constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);  // rows to process in this kernel
 constexpr uint32_t block_size = get_compile_time_arg_val(1);         // size of block
@@ -43,6 +44,7 @@ constexpr auto cb_max_value_after_reduction = tt::CBIndex::c_8;
 constexpr auto cb_exp_sum_before_reduction = tt::CBIndex::c_9;
 constexpr auto cb_exp_sum_after_reduction = tt::CBIndex::c_10;
 constexpr auto cb_output = tt::CBIndex::c_11;
+constexpr auto cb_mat_mul_reduce = tt::CBIndex::c_12;
 
 constexpr uint32_t onetile = 1;
 
@@ -62,7 +64,7 @@ void find_max_value_in_row() {
     tile_regs_acquire();
     for (uint32_t col = 0; col < Wt; ++col) {
         auto working_register = col == 0 ? max_value_register : tile_register;
-        copy_tile_init(cb_input);
+        copy_init(cb_input);
         copy_tile(cb_input, /* tile_idx */ col, /* register_idx */ working_register);
 
         if constexpr (do_mask_w) {
@@ -74,22 +76,22 @@ void find_max_value_in_row() {
                 // the next 4 lines are important because we overwrite what's in the trash padding.
                 // it's possible that the padding contains a NaN, and operations like NaN + (-inf) = NaN,
                 // instead of the expected -inf. similarly, -inf * 0 = NaN.
-                copy_tile_init(cb_mask);
+                copy_init(cb_mask);
                 copy_tile(cb_mask, /* tile_idx */ 0, /* register idx */ mask_register);
                 mask_tile_init();
                 mask_tile(working_register, mask_register);  // mask should be next to tile register.
 
-                copy_tile_init(cb_max_mask);
+                copy_init(cb_max_mask);
                 copy_tile(cb_max_mask, /* tile_idx */ 0, /* register idx */ mask_register);
 
                 add_binary_tile_init();
-                add_binary_tile(working_register, mask_register);
+                add_binary_tile(working_register, mask_register, working_register);
             }
         }
 
         if (col > 0) {
-            max_tile_init();
-            max_tile(max_value_register, tile_register);
+            binary_max_tile_init();
+            binary_max_tile(max_value_register, tile_register, max_value_register);
         }
     }
     tile_regs_commit();
@@ -112,7 +114,7 @@ void find_max_value_in_row() {
         cb_wait_front(cb_input, block_size);  // wait until reader kernel has written block_size tiles to input buffer
         for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx, ++col) {
             auto working_register = col == 0 ? max_value_register : tile_register;
-            copy_tile_init(cb_input);
+            copy_init(cb_input);
             copy_tile(cb_input, /* tile_idx */ block_idx, /* register_idx */ working_register);
 
             if constexpr (do_mask_w) {
@@ -125,22 +127,22 @@ void find_max_value_in_row() {
                     // the next 4 lines are important because we overwrite what's in the trash padding.
                     // it's possible that the padding contains a NaN, and operations like NaN + (-inf) = NaN,
                     // instead of the expected -inf. similarly, -inf * 0 = NaN.
-                    copy_tile_init(cb_mask);
+                    copy_init(cb_mask);
                     copy_tile(cb_mask, /* tile_idx */ 0, /* register idx */ mask_register);
                     mask_tile_init();
                     mask_tile(working_register, mask_register);  // mask should be next to tile register.
 
-                    copy_tile_init(cb_max_mask);
+                    copy_init(cb_max_mask);
                     copy_tile(cb_max_mask, /* tile_idx */ 0, /* register idx */ mask_register);
 
                     add_binary_tile_init();
-                    add_binary_tile(working_register, mask_register);
+                    add_binary_tile(working_register, mask_register, working_register);
                 }
             }
 
             if (col > 0) {
-                max_tile_init();
-                max_tile(max_value_register, tile_register);
+                binary_max_tile_init();
+                binary_max_tile(max_value_register, tile_register, max_value_register);
             }
         }
         cb_pop_front(cb_input, block_size);  // delete block_size tiles from input buffer
@@ -199,27 +201,32 @@ void calculate_sum_exp_x() {
     tile_regs_acquire();
 
     const uint32_t max_value_register = 3U;
-    unary_bcast_init<BroadcastType::COL>(cb_max_value_after_reduction, cb_max_value_after_reduction);
+    // TODO(#52395): compute_kernel_hw_startup is a call-once API; this mid-kernel re-init (preserving the pre-cleanup full-init behaviour) should become a targeted DST re-arm.
+    compute_kernel_hw_startup(cb_max_value_after_reduction, cb_max_value_after_reduction);
+    unary_bcast_init<BroadcastType::COL>(cb_max_value_after_reduction);
     unary_bcast<BroadcastType::COL>(
         cb_max_value_after_reduction, /* tile idx */ 0, /* reg tile idx */ max_value_register);
     for (uint32_t col = 0; col < Wt; ++col) {
         auto working_register = col == 0 ? accum_register : tile_register;
 
-        copy_tile_init(cb_input);
+        copy_init(cb_input);
         copy_tile(cb_input, /* tile_idx */ col, /* register_idx */ working_register);
 
         sub_binary_tile_init();
-        sub_binary_tile(working_register, max_value_register);  // subtract max value from each tile
+        sub_binary_tile(working_register, max_value_register, working_register);  // subtract max value from each tile
 
-        exp_tile_init();
-        exp_tile</* approx */ false>(working_register);  // calculate exp for each tile in tile register
+        // exp via the shared SDPA path: on Blackhole this dispatches to the hand-scheduled
+        // TTI exp (~3x cheaper on the SFPU than the generic accurate exp_tile at bf16
+        // output precision); on Wormhole it falls back to the same accurate sfpi exp.
+        sdpa_exp_tile_init();
+        sdpa_exp_tile(working_register);  // calculate exp for each tile in tile register
 
         if constexpr (do_mask_w) {
             if (col + 1 == Wt) {
                 // this is limitation of the function mask_tile
                 // mask tile currently does not work for mask register that is not next to data register
                 const uint32_t mask_register = working_register + 1U;  // mask register should be next to data register
-                copy_tile_init(cb_mask);
+                copy_init(cb_mask);
                 copy_tile(cb_mask, /* tile_idx */ 0, /* register idx */ mask_register);
 
                 mask_tile_init();
@@ -229,7 +236,7 @@ void calculate_sum_exp_x() {
 
         if (col > 0) {
             add_binary_tile_init();
-            add_binary_tile(accum_register, working_register);
+            add_binary_tile(accum_register, working_register, accum_register);
         }
     }
     tile_regs_commit();
@@ -256,7 +263,9 @@ void calculate_sum_exp_x() {
     tile_regs_acquire();
 
     const uint32_t max_value_register = 3U;
-    unary_bcast_init<BroadcastType::COL>(cb_max_value_after_reduction, cb_max_value_after_reduction);
+    // TODO(#52395): compute_kernel_hw_startup is a call-once API; this mid-kernel re-init (preserving the pre-cleanup full-init behaviour) should become a targeted DST re-arm.
+    compute_kernel_hw_startup(cb_max_value_after_reduction, cb_max_value_after_reduction);
+    unary_bcast_init<BroadcastType::COL>(cb_max_value_after_reduction);
     unary_bcast<BroadcastType::COL>(
         cb_max_value_after_reduction, /* tile idx */ 0, /* reg tile idx */ max_value_register);
     for (uint32_t col = 0; col < Wt;) {
@@ -265,14 +274,15 @@ void calculate_sum_exp_x() {
         for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx, ++col) {
             auto working_register = col == 0 ? accum_register : tile_register;
 
-            copy_tile_init(cb_input);
+            copy_init(cb_input);
             copy_tile(cb_input, /* tile_idx */ block_idx, /* register_idx */ working_register);
 
             sub_binary_tile_init();
-            sub_binary_tile(working_register, max_value_register);  // subtract max value from each tile
+            sub_binary_tile(
+                working_register, max_value_register, working_register);  // subtract max value from each tile
 
-            exp_tile_init();
-            exp_tile</* approx */ false>(working_register);  // calculate exp for each tile in tile register
+            sdpa_exp_tile_init();
+            sdpa_exp_tile(working_register);  // calculate exp for each tile in tile register
 
             if constexpr (do_mask_w) {
                 if (col + 1 == Wt) {
@@ -280,7 +290,7 @@ void calculate_sum_exp_x() {
                     // mask tile currently does not work for mask register that is not next to data register
                     const uint32_t mask_register =
                         working_register + 1U;  // mask register should be next to data register
-                    copy_tile_init(cb_mask);
+                    copy_init(cb_mask);
                     copy_tile(cb_mask, /* tile_idx */ 0, /* register idx */ mask_register);
 
                     mask_tile_init();
@@ -290,7 +300,7 @@ void calculate_sum_exp_x() {
 
             if (col > 0) {
                 add_binary_tile_init();
-                add_binary_tile(accum_register, working_register);
+                add_binary_tile(accum_register, working_register, accum_register);
             }
         }
         cb_pop_front(cb_input, block_size);
@@ -312,18 +322,17 @@ void reduce_log_sum_exp_x() {
     cb_wait_front(cb_exp_sum_before_reduction, onetile);
     cb_reserve_back(cb_exp_sum_after_reduction, onetile);
 
+    cb_wait_front(cb_mat_mul_reduce, onetile);
+
     tile_regs_acquire();
     const uint32_t reduction_register = 0;
-    reconfig_data_format(cb_exp_sum_before_reduction, cb_scaler);
-    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(
-        cb_exp_sum_before_reduction, cb_scaler, cb_exp_sum_after_reduction);
-    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(
-        cb_exp_sum_before_reduction,
-        cb_scaler,
-        /* tile_idx */ 0,
-        /* tile_idx */ 0,
-        /* reduction_register */ reduction_register);
-    reduce_uninit();
+
+    // Row-reduce via matmul against a ones-column tile rather than reduce_tile: reduce_tile
+    // loses precision on large-vocab exp sums (same approach as cross_entropy_bw).
+    reconfig_data_format(cb_mat_mul_reduce, cb_exp_sum_before_reduction);
+    matmul_init(cb_exp_sum_before_reduction, cb_mat_mul_reduce, 0);
+    matmul_tiles(
+        cb_exp_sum_before_reduction, cb_mat_mul_reduce, /* tile_idx */ 0, /* tile_idx */ 0, reduction_register);
 
     // log(sum(exp(x - max(x))))
     log_tile_init();
@@ -338,15 +347,15 @@ void reduce_log_sum_exp_x() {
     cb_pop_front(cb_exp_sum_before_reduction, onetile);
 }
 
-void MAIN {
+void kernel_main() {
     if constexpr (do_mask_w) {
         cb_wait_front(cb_mask, onetile);
         cb_wait_front(cb_max_mask, onetile);
     }
     cb_wait_front(cb_scaler, onetile);
 
-    init_sfpu(cb_input, cb_output);
-    binary_op_init_common(cb_input, cb_target_logits, cb_output);
+    compute_kernel_hw_startup(cb_input, cb_target_logits, cb_output);
+    copy_init(cb_input);
 
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         find_max_value_in_row();  // find max value in each row
@@ -363,14 +372,14 @@ void MAIN {
         tile_regs_acquire();
         // calculate result as: -target_logits + max_value + log(sum(exp(x - max(x))))
         // -(target_logits - max_value) == -target_logits + max_value
-        copy_tile_init(cb_target_logits);
+        copy_init(cb_target_logits);
         copy_tile(cb_target_logits, /* tile_idx */ 0, /* register_idx */ result_register);
 
         negative_tile_init();
         negative_tile(result_register);
 
         reconfig_data_format(cb_max_value_after_reduction, cb_exp_sum_after_reduction);
-        add_tiles_init(cb_max_value_after_reduction, cb_exp_sum_after_reduction, /* acc_to_dest */ true);
+        add_init(cb_max_value_after_reduction, cb_exp_sum_after_reduction, /* acc_to_dest */ true);
         add_tiles(
             cb_max_value_after_reduction,
             cb_exp_sum_after_reduction,
@@ -402,5 +411,3 @@ void MAIN {
     }
     cb_pop_front(cb_scaler, onetile);
 }
-
-}  // namespace NAMESPACE

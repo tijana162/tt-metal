@@ -1,61 +1,68 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const auto gamma_grad_addr = get_arg_val<uint32_t>(0);
-    const auto beta_grad_addr = get_arg_val<uint32_t>(1);
+    const auto num_cols_per_core = get_arg(args::num_cols_per_core);
+    const auto tile_offset = get_arg(args::tile_offset);
 
-    const auto num_cols_per_core = get_arg_val<uint32_t>(2);
-    const auto tile_offset = get_arg_val<uint32_t>(3);
+    // GAMMA_GRAD_HAS_VALUE / BETA_GRAD_HAS_VALUE arrive as preprocessor defines rather than as
+    // arguments: each selects whether the host binds the matching output tensor and its buffer, and
+    // an optional output that is absent has nothing to bind at all.
 
-    constexpr bool gamma_grad_is_dram = get_compile_time_arg_val(0) == 1;
-    constexpr bool beta_grad_is_dram = get_compile_time_arg_val(1) == 1;
-    constexpr bool gamma_grad_has_value = get_compile_time_arg_val(2) == 1;
-    constexpr bool beta_grad_has_value = get_compile_time_arg_val(3) == 1;
-
-    constexpr uint32_t cb_id_gamma_grad = 16;
-    constexpr uint32_t cb_id_beta_grad = 17;
-
-    const uint32_t gamma_grad_tile_bytes = get_tile_size(cb_id_gamma_grad);
-    const auto gamma_grad_data_format = get_dataformat(cb_id_gamma_grad);
-
-    const InterleavedAddrGenFast<gamma_grad_is_dram> gamma_grad_addrg = {
-        .bank_base_address = gamma_grad_addr,
-        .page_size = gamma_grad_tile_bytes,
-        .data_format = gamma_grad_data_format};
-
-    const uint32_t beta_grad_tile_bytes = get_tile_size(cb_id_beta_grad);
-    const auto beta_grad_data_format = get_dataformat(cb_id_beta_grad);
-
-    const InterleavedAddrGenFast<beta_grad_is_dram> beta_grad_addrg = {
-        .bank_base_address = beta_grad_addr, .page_size = beta_grad_tile_bytes, .data_format = beta_grad_data_format};
+#ifdef GAMMA_GRAD_HAS_VALUE
+    const auto gamma_grad_addrg = TensorAccessor(tensor::gamma_grad);
+#endif
+#ifdef BETA_GRAD_HAS_VALUE
+    const auto beta_grad_addrg = TensorAccessor(tensor::beta_grad);
+#endif
 
     constexpr uint32_t onetile = 1;
 
     const auto start_tile_idx = tile_offset;
 
-    const auto gamma_grad_l1_read_addr = get_read_ptr(cb_id_gamma_grad);
-    const auto beta_grad_l1_read_addr = get_read_ptr(cb_id_beta_grad);
+    Noc noc;
+#ifdef GAMMA_GRAD_HAS_VALUE
+    DataflowBuffer dfb_gamma_grad(dfb::gamma_grad);
+    const auto gamma_grad_tile_bytes = dfb_gamma_grad.get_tile_size();
+#endif
+#ifdef BETA_GRAD_HAS_VALUE
+    DataflowBuffer dfb_beta_grad(dfb::beta_grad);
+    const auto beta_grad_tile_bytes = dfb_beta_grad.get_tile_size();
+#endif
 
     for (uint32_t w_idx = 0; w_idx < num_cols_per_core; w_idx++) {
-        if (gamma_grad_has_value) {
-            // gamma_grad (1, 1, 1, W)
-            cb_wait_front(cb_id_gamma_grad, onetile);
-            noc_async_write_tile(w_idx + start_tile_idx, gamma_grad_addrg, gamma_grad_l1_read_addr);
-            noc_async_write_barrier();
-            cb_pop_front(cb_id_gamma_grad, onetile);
-        }  // gamma_grad_has_value
+#ifdef GAMMA_GRAD_HAS_VALUE
+        // gamma_grad (1, 1, 1, W)
+        dfb_gamma_grad.wait_front(onetile);
+        noc.async_write(
+            dfb_gamma_grad,
+            gamma_grad_addrg,
+            gamma_grad_tile_bytes,
+            {.offset_bytes = 0},
+            {.page_id = w_idx + start_tile_idx});
+        noc.async_write_barrier();
+        dfb_gamma_grad.pop_front(onetile);
+#endif  // GAMMA_GRAD_HAS_VALUE
 
-        if (beta_grad_has_value) {
-            // beta_grad (1, 1, 1, W)
-            cb_wait_front(cb_id_beta_grad, onetile);
-            noc_async_write_tile(w_idx + start_tile_idx, beta_grad_addrg, beta_grad_l1_read_addr);
-            noc_async_write_barrier();
-            cb_pop_front(cb_id_beta_grad, onetile);
-        }  // beta_grad_has_value
+#ifdef BETA_GRAD_HAS_VALUE
+        // beta_grad (1, 1, 1, W)
+        dfb_beta_grad.wait_front(onetile);
+        noc.async_write(
+            dfb_beta_grad,
+            beta_grad_addrg,
+            beta_grad_tile_bytes,
+            {.offset_bytes = 0},
+            {.page_id = w_idx + start_tile_idx});
+        noc.async_write_barrier();
+        dfb_beta_grad.pop_front(onetile);
+#endif  // BETA_GRAD_HAS_VALUE
 
     }  // num_cols_per_core loop
 }  // void kernel_main()

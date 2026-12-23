@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -7,8 +7,8 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.utility_functions import skip_for_grayskull, torch2tt_tensor, tt2torch_tensor
-from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
+from models.common.utility_functions import torch2tt_tensor, tt2torch_tensor
+from tt_py_test_utils_common.comparison_funcs import comp_pcc
 
 
 class PytorchFalconCreateQKVHeads(torch.nn.Module):
@@ -131,15 +131,13 @@ def run_test_FalconMLP_inference(
         assert all_pass, f"PCC value is lower than {pcc}"
 
 
-@skip_for_grayskull("Requires eth connected devices to run")
 @pytest.mark.parametrize("pcc", [(0.99)])
+@pytest.mark.parametrize("mesh_device", [pytest.param((1, 1), id="1x1_grid")], indirect=True)
 def test_FalconMatmul_inference(
     pcc,
-    all_devices,
+    mesh_device,
 ):
-    device = all_devices[0]
-
     run_test_FalconMLP_inference(
         pcc,
-        device,
+        mesh_device,
     )

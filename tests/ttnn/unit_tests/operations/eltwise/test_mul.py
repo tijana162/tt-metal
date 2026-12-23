@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -8,54 +8,9 @@ import torch
 
 import ttnn
 
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_equal, assert_with_ulp
 
-
-# fmt: off
-@pytest.mark.parametrize("scalar", [3.0])
-# fmt: on
-def test_multiply_not_4D(device, scalar):
-    torch_input_tensor_a = torch.arange(32).to(dtype=torch.bfloat16)
-    torch_input_tensor_b = torch.arange(32).to(dtype=torch.bfloat16)
-
-    torch_output_tensor = torch_input_tensor_a * torch_input_tensor_b * scalar
-
-    input_tensor_a = ttnn.from_torch(torch_input_tensor_a, layout=ttnn.TILE_LAYOUT, device=device)
-    input_tensor_b = ttnn.from_torch(torch_input_tensor_b, layout=ttnn.TILE_LAYOUT, device=device)
-
-    output = input_tensor_a * input_tensor_b * scalar
-    output = ttnn.to_torch(output, torch_rank=1)
-
-    assert_with_pcc(torch_output_tensor, output, 0.9999)
-
-
-@pytest.mark.parametrize("h", [32])
-@pytest.mark.parametrize("w", [64])
-def test_mul_4D(device, h, w):
-    torch_input_tensor_a = torch.rand((5, 64, h, w), dtype=torch.bfloat16)
-    torch_input_tensor_b = torch.rand((5, 64, h, w), dtype=torch.bfloat16)
-    torch_output_tensor = torch.mul(torch_input_tensor_a, torch_input_tensor_b)
-
-    input_tensor_a = ttnn.from_torch(torch_input_tensor_a, layout=ttnn.TILE_LAYOUT, device=device)
-    input_tensor_b = ttnn.from_torch(torch_input_tensor_b, layout=ttnn.TILE_LAYOUT, device=device)
-    output = ttnn.mul(input_tensor_a, input_tensor_b)
-    output = ttnn.to_torch(output)
-
-    assert_with_pcc(torch_output_tensor, output, 0.9999)
-
-
-# fmt: off
-@pytest.mark.parametrize("scalar", [3.0, 0.125])
-# fmt: on
-def test_multiply_with_scalar(device, scalar):
-    torch_input_tensor_a = torch.arange(1024).reshape(32, 32).to(dtype=torch.bfloat16)
-    torch_output_tensor = scalar * torch_input_tensor_a
-
-    input_tensor_a = ttnn.from_torch(torch_input_tensor_a, layout=ttnn.TILE_LAYOUT, device=device)
-    output = scalar * input_tensor_a
-    output = ttnn.to_torch(output)
-
-    assert_with_pcc(torch_output_tensor, output, 0.9999)
+pytestmark = pytest.mark.use_module_device
 
 
 @pytest.mark.parametrize("output_memory_config", [ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG])
@@ -79,10 +34,9 @@ def test_multiply_with_scalar_sharded(device, scalar, input_shard_orientation, o
     output = ttnn.mul(input_tensor_a, scalar, memory_config=output_memory_config)
     output = ttnn.to_torch(output)
 
-    assert_with_pcc(torch_output_tensor, output, 0.9999)
+    assert_with_ulp(expected_result=torch_output_tensor, actual_result=output, ulp_threshold=0)
 
 
-@pytest.mark.skip(reason="Unable to multiply scalar to tensor with int")
 # fmt: off
 @pytest.mark.parametrize("input_a,scalar", [
         ([13, 16, 42, 42], 0.125)
@@ -95,23 +49,33 @@ def test_multiply_int32_with_scalar(device, input_a, scalar):
     output = scalar * input_tensor_a
     output = ttnn.to_torch(output)
 
-    assert_with_pcc(torch_output_tensor, output, 0.9999)
+    assert_equal(torch_output_tensor, output)
 
 
-#  #14840: use DRAM config
-@pytest.mark.parametrize("output_memory_config", [ttnn.DRAM_MEMORY_CONFIG])
-@pytest.mark.parametrize("scalar", [0.125])
-@pytest.mark.parametrize("batch_size", [6, 7, 8])
-def test_multiply_float32_with_scalar_sharded(device, scalar, batch_size, output_memory_config):
-    torch.manual_seed(0)
-    torch_input_tensor_a = torch.rand((batch_size, 16, 384, 384), dtype=torch.float32)
-    torch_output_tensor = scalar * torch_input_tensor_a
+def test_binary_mul_bf16_scalar(device):
+    torch_dtype = torch.bfloat16
+    ttnn_dtype = ttnn.bfloat16
 
-    # GS has smaller L1 than WH
-    input_tensor_a = ttnn.from_torch(
-        torch_input_tensor_a, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=device
-    )
-    output = ttnn.mul(input_tensor_a, scalar, memory_config=output_memory_config)
-    output = ttnn.to_torch(output)
+    x_torch = torch.tensor(
+        [
+            [
+                10,
+                10.0625,
+                10.125,
+                100,
+                1000,
+            ]
+        ],
+        dtype=torch_dtype,
+    ).repeat(32, 8)
+    y_torch = 0.1
 
-    assert_with_pcc(torch_output_tensor, output, 0.9999)
+    z_torch_mul = torch.mul(x_torch, y_torch)
+
+    x_tt = ttnn.from_torch(x_torch, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    y_tt = y_torch
+    z_tt_mul = ttnn.mul(x_tt, y_tt)
+
+    tt_out_mul = ttnn.to_torch(z_tt_mul)
+
+    assert_with_ulp(expected_result=z_torch_mul, actual_result=tt_out_mul, ulp_threshold=0)

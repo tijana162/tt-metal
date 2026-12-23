@@ -1,24 +1,20 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mesh_partition_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tuple>
 #include <vector>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/device_pool.hpp>
 #include "ttnn/distributed/types.hpp"
-#include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_op.hpp"
-#include "cpp/ttnn/operations/ccl/shared_with_host/sharded_tensor_addr_gen.hpp"
-#include "cpp/ttnn/operations/ccl/sharding_addrgen_helper.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/erisc_datamover_builder.hpp>
-#include "cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/fabric.hpp>
-#include "ttnn/operations/data_movement/slice/device/slice_op.hpp"
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
+#include "ttnn/operations/data_movement/slice/device/slice_metal2_names.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 namespace ttnn::operations::ccl {
 namespace detail {
@@ -32,44 +28,33 @@ uint32_t get_cluster_axis_index(
 }
 }  // namespace detail
 
-MeshPartitionDeviceOperation::MeshPartition::cached_mesh_workload_t
-MeshPartitionDeviceOperation::MeshPartition::create_mesh_workload(
-    const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    tt::tt_metal::distributed::MeshWorkload workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
-    for (const auto& coord : tensor_coords.coords()) {
-        auto cached_program = create_at(operation_attributes, coord, tensor_args, tensor_return_value);
-        workload.add_program(ttnn::MeshCoordinateRange(coord), std::move(cached_program.program));
-        shared_variables.emplace(coord, std::move(cached_program.shared_variables));
-    }
-    return cached_mesh_workload_t(std::move(workload), std::move(shared_variables));
-}
+namespace {
 
-ttnn::device_operation::CachedProgram<MeshPartitionDeviceOperation::MeshPartition::shared_variables_t>
-MeshPartitionDeviceOperation::MeshPartition::create_at(
-    const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinate& mesh_coordinate,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+using SliceOp = ttnn::prim::SliceDeviceOperation;
+
+// Helper function to compute slice parameters for a given mesh coordinate
+auto compute_slice_parameters(
+    const MeshPartitionDeviceOperation::operation_attributes_t& operation_attributes,
+    const MeshPartitionDeviceOperation::tensor_args_t& tensor_args,
+    const ttnn::MeshCoordinate& mesh_coordinate) {
     const auto& input_tensor = tensor_args.input_tensor;
 
     const uint32_t cluster_size = detail::get_cluster_axis_size(input_tensor, operation_attributes.cluster_axis);
     uint32_t cluster_index =
-        detail::get_cluster_axis_index(input_tensor.mesh_device()->get_view(), mesh_coordinate, operation_attributes);
+        detail::get_cluster_axis_index(input_tensor.device()->get_view(), mesh_coordinate, operation_attributes);
+
     TT_FATAL(
         cluster_index < cluster_size,
         "cluster_index ({}) must be less than cluster_size ({})",
         cluster_index,
         cluster_size);
 
-    auto input_shape = input_tensor.logical_shape();
+    auto input_shape = input_tensor.padded_shape();
     uint32_t dim = operation_attributes.dim;
     uint32_t rank = input_shape.size();
     auto partitioned_dim_size = input_shape[dim] / cluster_size;
     uint64_t begin_pos = static_cast<uint64_t>(cluster_index) * partitioned_dim_size;
+
     TT_FATAL(
         begin_pos <= std::numeric_limits<uint32_t>::max() - partitioned_dim_size,
         "Integer overflow: cluster_index ({}) * partitioned_dim_size ({}) = {} exceeds uint32_t max",
@@ -101,48 +86,83 @@ MeshPartitionDeviceOperation::MeshPartition::create_at(
         ends,
         strides);
 
-    auto slice_op = ttnn::operations::data_movement::SliceDeviceOperation{
-        .slice_start = begins,
-        .slice_end = ends,
-        .step = strides,
-        .output_mem_config = operation_attributes.output_mem_config};
-
-    auto input_tensors = std::vector<ttnn::Tensor>{tensor_args.input_tensor};
-    auto output_tensors = std::vector<ttnn::Tensor>{tensor_return_value};
-    auto optional_output_tensors = std::vector<std::optional<ttnn::Tensor>>{std::nullopt};
-    slice_op.validate_with_output_tensors(input_tensors, optional_output_tensors);
-
-    auto cached_program = slice_op.create_program(input_tensors, output_tensors);
-    TT_FATAL(
-        cached_program.override_runtime_arguments_callback.has_value(),
-        "override_runtime_arguments_callback is not set for program at mesh coordinate ({}, {})",
-        mesh_coordinate[0],
-        mesh_coordinate[1]);
-
-    // -- building the return value -----------------------------------
-    shared_variables_t vars{
-        // if the optional holds a callback, move it; otherwise construct an empty
-        // std::function (== "no-op")
-        .override_runtime_arguments_callback = cached_program.override_runtime_arguments_callback.value_or(
-            OverrideRuntimeArgsCallback{}),  //   ^ empty functor
-        .slice_op = slice_op};
-
-    return {std::move(cached_program.program), std::move(vars)};
+    auto slice_arg_func =
+        [](auto input, auto slice_start, auto slice_end, auto step, auto output_mem_config, auto use_tensor_args) {
+            return std::make_tuple(
+                SliceOp::operation_attributes_t{
+                    .slice_start = std::move(slice_start),
+                    .slice_end = std::move(slice_end),
+                    .step = std::move(step),
+                    .output_mem_config = std::move(output_mem_config),
+                    .use_tensor_args = use_tensor_args,
+                    .slice_dim = std::nullopt,
+                    .num_devices = std::nullopt,
+                    .sub_core_grids = std::nullopt},
+                SliceOp::tensor_args_t{
+                    .input = std::move(input),
+                    .start_tensor = std::nullopt,
+                    .end_tensor = std::nullopt,
+                    .preallocated_output = std::nullopt});
+        };
+    return slice_arg_func(
+        tensor_args.input_tensor,
+        begins,
+        ends,
+        strides,
+        operation_attributes.output_mem_config,
+        false  // use_tensor_args
+    );
 }
 
-void MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
+}  // anonymous namespace
+
+ttnn::device_operation::MeshWorkloadArtifacts
+MeshPartitionDeviceOperation::MeshPartition::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    std::vector<tt::tt_metal::Tensor> input_tensors{tensor_args.input_tensor};
-    std::vector<std::optional<const tt::tt_metal::Tensor>> input_tensor_options{};
-    std::vector<tt::tt_metal::Tensor> output_tensors{tensor_return_value};
-    for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        const auto& shared_variables = cached_workload.shared_variables.at(range);
-        shared_variables.override_runtime_arguments_callback(
-            (const void*)&shared_variables.slice_op, program, input_tensors, input_tensor_options, output_tensors);
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts workload_artifacts;
+    for (const auto& mesh_coordinate : tensor_coords.coords()) {
+        auto [slice_attrs, slice_tensor_args] =
+            compute_slice_parameters(operation_attributes, tensor_args, mesh_coordinate);
+
+        SliceOp::validate_on_program_cache_miss(slice_attrs, slice_tensor_args);
+        auto program_factory = SliceOp::select_program_factory(slice_attrs, slice_tensor_args);
+
+        // Slice's factories are on Metal 2.0, so each hands back this coordinate's ProgramSpec plus its
+        // run args; the framework builds one Program per coordinate from them.
+        auto artifacts = std::visit(
+            [&](auto&& factory) -> ttnn::device_operation::ProgramArtifacts {
+                using Factory = std::decay_t<decltype(factory)>;
+                return Factory::create_program_artifacts(slice_attrs, slice_tensor_args, tensor_return_value);
+            },
+            program_factory);
+
+        workload_artifacts.programs.push_back({
+            .range = ttnn::MeshCoordinateRange(mesh_coordinate),
+            .spec = std::move(artifacts.spec),
+            .run_params = std::move(artifacts.run_params),
+        });
     }
+    return workload_artifacts;
+}
+
+tt::tt_metal::ProgramRunArgs MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
+    const operation_attributes_t& /*operation_attributes*/,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace ttnn::prim::slice_metal2;
+    // Partition attributes, tensor specs and coordinates are in the cache key. Each coordinate
+    // owns its program, so its slice geometry and work split stay fixed across calls. Metal 2.0
+    // updates both tensor accessor bindings and any borrowed sharded DFBs through the tensor args.
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {INPUT, tensor_args.input_tensor.mesh_tensor()},
+        {OUTPUT, tensor_return_value.mesh_tensor()},
+    };
+    return run_args;
 }
 
 }  // namespace ttnn::operations::ccl

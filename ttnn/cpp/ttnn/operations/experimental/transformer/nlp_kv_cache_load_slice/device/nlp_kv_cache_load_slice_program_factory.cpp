@@ -1,59 +1,30 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/util.hpp>
 #include "nlp_kv_cache_load_slice_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
-#include "ttnn/operations/data_movement/slice/device/slice_op.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 
-namespace ttnn::operations::experimental::transformer {
+namespace ttnn::experimental::prim {
 
 using namespace tt::constants;
 using namespace tt;
+using namespace tt::tt_metal;
 
-std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_unpad_runtime_args_tile_sharded(
-    const Tensor& input_tensor,
-    Tensor& output_tensor,
-    const ttnn::Shape& output_tensor_start,
-    uint32_t num_cores_total,
-    uint32_t num_cores_x,
-    uint32_t num_tiles_per_core) {
-    auto input_buffer = input_tensor.buffer();
-    auto input_shape = input_tensor.padded_shape();
+ttnn::device_operation::ProgramArtifacts
+NlpKVCacheLoadSliceDeviceOperation::NlpKVCacheLoadSliceProgramFactory::create_program_artifacts(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, Tensor& output) {
+    const auto& a = tensor_args.input;
+    const auto& output_tensor_start = operation_attributes.output_tensor_start;
 
-    std::vector<uint32_t> common_reader_kernel_args = {input_buffer->address(), 0};
-
-    std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> ret_val(num_cores_total);
-
-    uint32_t start_id = ttnn::operations::data_movement::get_tiled_start_offset(input_tensor, output_tensor_start);
-    const uint32_t num_tiles_shifted_per_core = input_shape[-2] * input_shape[-1] / TILE_HW;
-
-    for (uint32_t i = 0; i < num_cores_total; i++) {
-        CoreCoord core = {i % num_cores_x, i / num_cores_x};
-
-        // reader and writer kernel args
-        std::vector<uint32_t> reader_kernel_args = common_reader_kernel_args;
-        reader_kernel_args[1] = start_id;
-        std::vector<uint32_t> writer_kernel_args = {
-            num_tiles_per_core,
-        };
-        ret_val[i] = {reader_kernel_args, writer_kernel_args};
-
-        start_id += num_tiles_shifted_per_core;
-    }
-
-    return ret_val;
-}
-
-tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_kv_cache_load_slice(
-    const Tensor& a, Tensor& output, const ttnn::Shape& output_tensor_start, const ttnn::Shape& output_tensor_end) {
-    const auto output_shape = output.padded_shape();
+    const auto& output_shape = output.padded_shape();
     const auto& input_shape = a.padded_shape();
-
-    tt_metal::Program program = tt_metal::CreateProgram();
 
     // This should allocate a DRAM buffer on the device
     auto shard_spec = output.shard_spec().value();
@@ -65,21 +36,30 @@ tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_kv_cache_load_slice
     uint32_t num_units_per_shard_width = shard_spec.shape[1] / TILE_WIDTH;
     auto num_tiles_per_core = num_units_per_shard_height * num_units_per_shard_width;
 
-    tt_metal::Buffer* src0_buffer = a.buffer();
+    TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
-    tt_metal::Buffer* dst_buffer = output.buffer();
-    TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
+    // The Metal 2.0 binding layer works with the Metalium tensor type; extract once.
+    const auto& input_mesh_tensor = a.mesh_tensor();
+    const auto& output_mesh_tensor = output.mesh_tensor();
 
-    tt::DataFormat cb_data_format = tt_metal::datatype_to_dataformat_converter(a.dtype());
-    uint32_t single_tile_size = tt_metal::detail::TileSize(cb_data_format);
+    tt::DataFormat data_format = tt_metal::datatype_to_dataformat_converter(a.dtype());
+    uint32_t single_tile_size = tt::tile_size(data_format);
 
-    uint32_t src0_cb_index = CBIndex::c_0;
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    // The output shard, borrowed in place: the reader fills it, the writer only waits on it.
+    const DFBSpecName OUT{"out"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+
     uint32_t num_input_tiles = num_tiles_per_core;
-    tt_metal::CircularBufferConfig cb_src0_config =
-        tt_metal::CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, cb_data_format}})
-            .set_page_size(src0_cb_index, single_tile_size)
-            .set_globally_allocated_address(*output.buffer());
-    auto cb_src0 = tt_metal::CreateCircularBuffer(program, all_cores, cb_src0_config);
+    DataflowBufferSpec out_dfb{
+        .unique_id = OUT,
+        .entry_size = single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = data_format,
+        .borrowed_from = OUTPUT,
+    };
 
     // Shared reader and writer config setup
     uint32_t num_unpadded_tiles_head_dim = output_shape[-1] / TILE_WIDTH;
@@ -87,86 +67,99 @@ tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_kv_cache_load_slice
     uint32_t num_padded_tiles_seqlen_dim =
         (input_shape[-2] / TILE_HEIGHT - num_unpadded_tiles_seqlen_dim) * (input_shape[-1] / TILE_WIDTH);
 
-    // Reader compile-time args
-    // Data is 32 byte aligned
-    bool src0_is_dram = src0_buffer->buffer_type() == tt_metal::BufferType::DRAM;
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_kv_cache_load_slice/device/kernels/dataflow/"
+            "reader_unary_unpad_dims_interleaved_start_id_shard_optimized.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUT,
+                    .accessor_name = "in0",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = INPUT,
+                    .accessor_name = "src",
+                },
+            },
+        // Reader compile-time args
+        .compile_time_args =
+            {
+                {"num_tiles", num_tiles_per_core},
+                {"num_unpadded_tiles_head_dim", num_unpadded_tiles_head_dim},
+                {"num_unpadded_tiles_seqlen_dim", num_unpadded_tiles_seqlen_dim},
+                {"num_padded_tiles_seqlen_dim", num_padded_tiles_seqlen_dim},
+                {"num_readers", num_cores_total},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_id"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    // Reader
-    std::vector<uint32_t> reader_compile_time_args = {// interleaved accessor args
-                                                      (std::uint32_t)src0_is_dram,
-                                                      (std::uint32_t)num_tiles_per_core,
-                                                      (std::uint32_t)num_unpadded_tiles_head_dim,
-                                                      (std::uint32_t)num_unpadded_tiles_seqlen_dim,
-                                                      (std::uint32_t)num_padded_tiles_seqlen_dim,
-                                                      (std::uint32_t)num_cores_total};
-    tt_metal::KernelHandle unary_reader_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_kv_cache_load_slice/device/kernels/dataflow/"
-        "reader_unary_unpad_dims_interleaved_start_id_shard_optimized.cpp",
-        all_cores,
-        tt_metal::ReaderDataMovementConfig(reader_compile_time_args));
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/writer_unary_sharded_metal2.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUT,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_units"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    // Writer compile-time args
-    std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)src0_cb_index};
-    tt_metal::KernelHandle unary_writer_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/writer_unary_sharded.cpp",
-        all_cores,
-        tt_metal::WriterDataMovementConfig(writer_compile_time_args));
+    uint32_t start_id = ttnn::operations::data_movement::get_tiled_start_offset(a, output_tensor_start);
+    const uint32_t num_tiles_shifted_per_core = input_shape[-2] * input_shape[-1] / TILE_HW;
 
-    auto all_runtime_args = get_unpad_runtime_args_tile_sharded(
-        a, output, output_tensor_start, num_cores_total, num_cores_x, num_tiles_per_core);
-
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     for (uint32_t i = 0; i < num_cores_total; i++) {
         CoreCoord core = {i % num_cores_x, i / num_cores_x};
 
-        // Reader
-        // Reader runtime args
-        tt_metal::SetRuntimeArgs(program, unary_reader_kernel_id, core, all_runtime_args[i].first);
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"start_id", start_id}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_units", num_tiles_per_core}});
 
-        // Writer
-        // Writer runtime args
-        tt_metal::SetRuntimeArgs(program, unary_writer_kernel_id, core, all_runtime_args[i].second);
+        start_id += num_tiles_shifted_per_core;
     }
 
-    auto override_runtime_args_callback = [unary_reader_kernel_id, unary_writer_kernel_id, cb_src0](
-                                              const void* operation,
-                                              tt::tt_metal::Program& program,
-                                              const std::vector<Tensor>& input_tensors,
-                                              const std::vector<std::optional<const Tensor>>&,
-                                              const std::vector<Tensor>& output_tensors) {
-        const auto& src_tensor = input_tensors.at(0);
-        auto dst_tensor = output_tensors.at(0);
-        auto dst_tensor_buffer = dst_tensor.buffer();
-
-        UpdateDynamicCircularBufferAddress(program, cb_src0, *dst_tensor_buffer);
-
-        auto shard_spec = dst_tensor.shard_spec().value();
-        auto all_cores = shard_spec.grid;
-        auto num_cores_total = all_cores.num_cores();
-        auto core_range = *all_cores.ranges().begin();
-        auto num_cores_x = core_range.grid_size().x;
-        uint32_t num_units_per_shard_height = shard_spec.shape[0] / TILE_HEIGHT;
-        uint32_t num_units_per_shard_width = shard_spec.shape[1] / TILE_WIDTH;
-        auto num_tiles_per_core = num_units_per_shard_height * num_units_per_shard_width;
-
-        const auto tensor_start =
-            static_cast<const ttnn::operations::data_movement::SliceDeviceOperation*>(operation)->slice_start;
-        auto all_runtime_args = get_unpad_runtime_args_tile_sharded(
-            src_tensor, dst_tensor, tensor_start, num_cores_total, num_cores_x, num_tiles_per_core);
-
-        for (uint32_t i = 0; i < num_cores_total; i++) {
-            CoreCoord core = {i % num_cores_x, i / num_cores_x};
+    ProgramSpec spec{
+        .name = "nlp_kv_cache_load_slice",
+        .kernels = {reader, writer},
+        .dataflow_buffers = {out_dfb},
+        .tensor_parameters =
             {
-                SetRuntimeArgs(program, unary_reader_kernel_id, core, all_runtime_args[i].first);
-            }
+                TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
+                // Borrow-only: backs the out DFB; no kernel binds it as an accessor.
+                TensorParameter{.unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec()},
+            },
+        .work_units =
             {
-                SetRuntimeArgs(program, unary_writer_kernel_id, core, all_runtime_args[i].second);
-            }
-        }
+                WorkUnitSpec{
+                    .name = "all_cores",
+                    .kernels = {READER, WRITER},
+                    .target_nodes = all_cores,
+                },
+            },
     };
 
-    return {.program = std::move(program), .override_runtime_arguments_callback = override_runtime_args_callback};
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {INPUT, input_mesh_tensor},
+        {OUTPUT, output_mesh_tensor},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-}  // namespace ttnn::operations::experimental::transformer
+}  // namespace ttnn::experimental::prim

@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cstdint>
+#include <algorithm>
+#include "api/compute/common.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+
+// Direct (one-shot) reduce-scatter reduce kernel: one N-way sum per chunk, where the N blocks of
+// cb_reduce are this device's own slice (block 0) plus the N-1 contributions the other devices unicast
+// into staging. Block b tile t sits at cb index b*tile_granularity + t.
+//
+// The N blocks are folded pairwise into DST (num_devices/2 math ops per output tile). The first fold is
+// a non-accumulating add (or a copy when N is odd) so nothing depends on DST being zero at acquire.
+//
+// The parity picks which half of cb_reduce holds this invocation's data, and is needed only on the
+// aliased path, where cb_reduce is this core's staging shard and remote senders write into it with no
+// flow control (half_stride_tiles is 0 otherwise, making the offset vanish). The invocation count comes from
+// the reader through dfb::invocation.
+
+void kernel_main() {
+    constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+    constexpr uint32_t num_devices = get_arg(args::num_devices);
+    constexpr uint32_t half_stride_tiles = get_arg(args::half_stride_tiles);
+
+    constexpr uint32_t block_stride = tile_granularity;
+    constexpr uint32_t group_pages = num_devices * tile_granularity;
+
+    DataflowBuffer reduce_dfb(dfb::reduce);
+    DataflowBuffer out_dfb(dfb::out);
+    DataflowBuffer invocation_dfb(dfb::invocation);
+    constexpr uint32_t cb_reduce_id = dfb::reduce;
+    constexpr uint32_t cb_out_id = dfb::out;
+
+    compute_kernel_hw_startup(cb_reduce_id, cb_reduce_id, cb_out_id);
+
+    // This core's partition of every slice: chunk_count chunks / tile_count tiles.
+    const uint32_t chunk_count = get_arg(args::chunk_count);
+    const uint32_t tile_count = get_arg(args::tile_count);
+
+    invocation_dfb.wait_front(1);
+    const uint32_t invocation = invocation_dfb.read_tile_value(0, 0);
+    invocation_dfb.pop_front(1);
+    // Constant tile-index offset into the parity half. The CB read pointer still walks half 0 one group
+    // per chunk (the reader pushes there), so this offset alone reaches the right half -- indices stay
+    // inside the CB because chunk_count <= chunks_per_slice.
+    const uint32_t half_off = (invocation & 1u) * half_stride_tiles;
+
+    if constexpr (num_devices % 2 == 0) {
+        add_init(cb_reduce_id, cb_reduce_id, true);
+    }
+
+    uint32_t tiles_done = 0;
+    for (uint32_t k = 0; k < chunk_count; ++k) {
+        // Only n = tiles_in_chunk tiles are valid in the last (partial) chunk; the CB slot is always a
+        // full group so the reader's coalesced reads stay aligned.
+        const uint32_t n = std::min(tile_granularity, tile_count - tiles_done);
+
+        reduce_dfb.wait_front(group_pages);
+        tile_regs_acquire();
+
+        uint32_t block = 0;
+        if constexpr (num_devices % 2 != 0) {
+            // Odd block count: seed DST with block0, leaving an even number to fold pairwise.
+            copy_init(cb_reduce_id);
+            for (uint32_t t = 0; t < n; ++t) {
+                copy_tile(cb_reduce_id, half_off + t, t);
+            }
+            add_init(cb_reduce_id, cb_reduce_id, true);
+            block = 1;
+        }
+        for (; block + 1 < num_devices; block += 2) {
+            const uint32_t a = half_off + block * block_stride;
+            const uint32_t b = half_off + (block + 1) * block_stride;
+            for (uint32_t t = 0; t < n; ++t) {
+                add_tiles(cb_reduce_id, cb_reduce_id, a + t, b + t, t);
+            }
+        }
+        tile_regs_commit();
+        reduce_dfb.pop_front(group_pages);
+
+        out_dfb.reserve_back(tile_granularity);
+        tile_regs_wait();
+        for (uint32_t t = 0; t < n; ++t) {
+            pack_tile(t, cb_out_id, t);
+        }
+        tile_regs_release();
+        out_dfb.push_back(tile_granularity);
+
+        tiles_done += n;
+    }
+}

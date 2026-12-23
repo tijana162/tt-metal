@@ -1,30 +1,34 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include "ttnn/tensor/types.hpp"
 #include "mesh_partition_device_operation.hpp"
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
+#include "ttnn/device_operation.hpp"
 #include "cpp/ttnn/operations/data_movement/common/common.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::ccl {
 
 namespace detail {
 uint32_t get_cluster_axis_size(const ttnn::Tensor& input_tensor, const std::optional<uint32_t>& cluster_axis) {
-    auto mesh_device = input_tensor.mesh_device();
+    auto* mesh_device = input_tensor.device();
     const auto& mesh_view = mesh_device->get_view();
     return cluster_axis.has_value() ? ((cluster_axis.value() == 0) ? mesh_view.num_rows() : mesh_view.num_cols())
                                     : mesh_view.num_devices();
 }
 }  // namespace detail
-
-MeshPartitionDeviceOperation::program_factory_t MeshPartitionDeviceOperation::select_program_factory(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
-    return MeshPartition{};
-}
 
 void MeshPartitionDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
@@ -36,8 +40,9 @@ void MeshPartitionDeviceOperation::validate_on_program_cache_miss(
             tensor_args.optional_output_tensor.value().tensor_spec() == output_spec,
             "Output tensor spec must match computed output spec");
     }
-    const auto& output_shape = output_spec.logical_shape();
     const auto& input_shape = input_tensor.logical_shape();
+    const auto& output_shape = output_spec.padded_shape();
+    const auto& output_padded_shape = output_spec.padded_shape();
 
     TT_FATAL(
         !(operation_attributes.cluster_axis.has_value() && operation_attributes.cluster_axis.value() > 1),
@@ -59,15 +64,15 @@ void MeshPartitionDeviceOperation::validate_on_program_cache_miss(
 
     if (input_tensor.layout() == ttnn::TILE_LAYOUT) {
         TT_FATAL(
-            output_shape == output_spec.padded_shape(),
-            "output shape {} must be equal to padded shape {} for tiled inputs",
-            output_shape,
-            output_spec.padded_shape());
+            output_shape[operation_attributes.dim] == output_padded_shape[operation_attributes.dim],
+            "for tiled inputs, partitioning along dim {} should not create padding in output shape {}",
+            operation_attributes.dim,
+            output_shape);
     }
 }
 
 void MeshPartitionDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {}
+    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& /*tensor_args*/) {}
 
 MeshPartitionDeviceOperation::spec_return_value_t MeshPartitionDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
@@ -77,7 +82,7 @@ MeshPartitionDeviceOperation::spec_return_value_t MeshPartitionDeviceOperation::
     const uint32_t cluster_axis_size = detail::get_cluster_axis_size(input_tensor, operation_attributes.cluster_axis);
 
     output_shape[operation_attributes.dim] = output_shape[operation_attributes.dim] / cluster_axis_size;
-    return {TensorSpec(
+    return {tt::tt_metal::TensorSpec(
         Shape(output_shape),
         tt::tt_metal::TensorLayout(
             input_tensor.dtype(),
@@ -97,20 +102,43 @@ MeshPartitionDeviceOperation::tensor_return_value_t MeshPartitionDeviceOperation
     return tensor;
 }
 
-std::tuple<MeshPartitionDeviceOperation::operation_attributes_t, MeshPartitionDeviceOperation::tensor_args_t>
-MeshPartitionDeviceOperation::invoke(
+std::vector<tt::tt_metal::TensorTopology> MeshPartitionDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // Runs before validation, which is where a host-resident input is rejected: do not reach for its device here.
+    const auto& input_tensor = tensor_args.input_tensor;
+    if (!ttnn::is_device_tensor(input_tensor)) {
+        return {input_tensor.tensor_topology()};
+    }
+    // The partition rules are the CCL topology helper's (ccl_topology_utils.hpp): the reduce_scatter rule where
+    // nothing is summed -- Shard{dim} on the partitioned axis, the input's placement elsewhere, the collapsed
+    // {N}, [Shard{dim}] for a whole-mesh partition or row-major hierarchical sharding, and a refusal for the layouts no
+    // label states (a Shard of another dim on the partitioned axis or, over the whole mesh, on any non-trivial axis;
+    // a label that does not cover the devices the partition reaches; a same-dim partition along an outer axis). A
+    // refusal is reported by the helper (one log line per distinct message; a TT_FATAL under
+    // ttnn.CONFIG.strict_ccl_topology) and leaves the input's label on the output, the convention the helper
+    // documents. The whole-mesh label is spelled over the storage's coordinates, the row-major order the program
+    // factory partitions in.
+    return {ttnn::operations::ccl::common::mesh_partition_output_topology(
+                input_tensor, operation_attributes.cluster_axis, static_cast<int32_t>(operation_attributes.dim))
+                .value_or(input_tensor.tensor_topology())};
+}
+
+}  // namespace ttnn::operations::ccl
+
+namespace ttnn::prim {
+ttnn::Tensor mesh_partition(
     const ttnn::Tensor& input_tensor,
     int32_t dim,
     std::optional<uint32_t> cluster_axis,
     const ttnn::MemoryConfig& memory_config,
     const std::optional<ttnn::Tensor>& optional_output_tensor) {
-    return {
-        operation_attributes_t{
+    using OperationType = ttnn::operations::ccl::MeshPartitionDeviceOperation;
+    return ttnn::device_operation::launch<OperationType>(
+        OperationType::operation_attributes_t{
             .dim = (dim < 0 ? uint32_t(input_tensor.logical_shape().rank() + dim) : (uint32_t)dim),
             .cluster_axis = cluster_axis,
             .output_mem_config = memory_config,
         },
-        tensor_args_t{.input_tensor = input_tensor, .optional_output_tensor = optional_output_tensor}};
+        OperationType::tensor_args_t{.input_tensor = input_tensor, .optional_output_tensor = optional_output_tensor});
 }
-
-}  // namespace ttnn::operations::ccl
+}  // namespace ttnn::prim

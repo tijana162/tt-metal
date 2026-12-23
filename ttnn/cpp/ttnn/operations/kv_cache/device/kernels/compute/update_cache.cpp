@@ -1,69 +1,42 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
 
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/pack_untilize.h"
-#include "compute_kernel_api/tilize.h"
+#include "api/compute/common.h"
+#include "api/compute/pack_untilize.h"
+#include "api/compute/tilize.h"
+#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/operations/kv_cache/device/kernels/update_cache_tile_work.hpp"
 
-namespace NAMESPACE {
-void MAIN {
-    constexpr uint32_t cache_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t in_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t untilized_cache_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t untilized_cache2_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t untilized_in_cb = get_compile_time_arg_val(4);
-    constexpr uint32_t out_cb = get_compile_time_arg_val(5);
-    constexpr uint32_t num_batched_heads = get_compile_time_arg_val(6);
-    constexpr uint32_t Wt = get_compile_time_arg_val(7);
-    constexpr uint32_t granularity = get_compile_time_arg_val(8);
-    constexpr uint32_t u_count = get_compile_time_arg_val(9);
+void kernel_main() {
+    constexpr std::uint32_t cache = dfb::cache;
+    constexpr std::uint32_t input = dfb::input;
+    constexpr std::uint32_t untilized_cache = dfb::untilized_cache;
+    constexpr std::uint32_t untilized_cache2 = dfb::untilized_cache2;
+    constexpr std::uint32_t untilized_input = dfb::untilized_input;
+    constexpr std::uint32_t output = dfb::output;
+    constexpr std::uint32_t num_batched_heads = get_arg(args::num_batched_heads);
+    constexpr std::uint32_t Wt = get_arg(args::Wt);
+    constexpr std::uint32_t granularity = get_arg(args::granularity);
+    constexpr std::uint32_t Bcache = get_arg(args::Bcache);
+    const std::uint32_t batch_start_id = get_arg(args::batch_start_id);
 
-    compute_kernel_hw_startup(in_cb, untilized_in_cb);
-    pack_untilize_init<Wt>(in_cb, untilized_in_cb);
+    compute_kernel_hw_startup(input, untilized_input);
 
-    for (uint32_t h = 0; h < num_batched_heads; ++h) {
-        cb_wait_front(in_cb, Wt);
-        cb_reserve_back(untilized_in_cb, Wt);
-        pack_untilize_block<Wt>(in_cb, 1, untilized_in_cb);
-        cb_push_back(untilized_in_cb, Wt);
-        cb_pop_front(in_cb, Wt);
+    for (std::uint32_t h = 0; h < num_batched_heads; ++h) {
+        const std::uint32_t u_count = ttnn::kv_cache::user_groups_in_batch_tile(Bcache, batch_start_id, h, granularity);
+        // Untilize input (standalone operation)
+        compute_kernel_lib::untilize<Wt, input, untilized_input>(1);
 
-        reconfig_data_format_srca(in_cb, cache_cb);
-        for (uint32_t u = 0; u < u_count; ++u) {
-            pack_untilize_init<Wt>(cache_cb, untilized_cache_cb);
+        for (std::uint32_t u = 0; u < u_count; ++u) {
+            compute_kernel_lib::untilize<Wt, cache, untilized_cache>(granularity);
 
-            for (uint32_t g = 0; g < granularity; ++g) {
-                // Untilize a block from the cache
-                cb_wait_front(cache_cb, Wt);
-                cb_reserve_back(untilized_cache_cb, Wt);
-                pack_untilize_block<Wt>(cache_cb, 1, untilized_cache_cb);
-                cb_push_back(untilized_cache_cb, Wt);
-                cb_pop_front(cache_cb, Wt);
-            }
-            pack_untilize_uninit(untilized_cache_cb);
-
-            reconfig_data_format_srca(cache_cb, untilized_cache2_cb);
-            pack_reconfig_data_format(untilized_cache_cb, out_cb);
-
-            tilize_init(untilized_cache2_cb, Wt, out_cb);
-
-            for (uint32_t g = 0; g < granularity; ++g) {
-                // Wait on writer to update block. Tilize.
-                cb_wait_front(untilized_cache2_cb, Wt);
-                cb_reserve_back(out_cb, Wt);
-                tilize_block(untilized_cache2_cb, Wt, out_cb);
-                cb_push_back(out_cb, Wt);
-                cb_pop_front(untilized_cache2_cb, Wt);
-            }
-
-            tilize_uninit_with_dt(untilized_cache2_cb, cache_cb, out_cb);
-            pack_reconfig_data_format(out_cb, untilized_cache_cb);
+            // Wait on writer to update block, then tilize back
+            compute_kernel_lib::tilize<Wt, untilized_cache2, output>(granularity);
         }
-        reconfig_data_format_srca(cache_cb, in_cb);
-        pack_untilize_init<Wt>(in_cb, untilized_in_cb);
     }
 }
-}  // namespace NAMESPACE

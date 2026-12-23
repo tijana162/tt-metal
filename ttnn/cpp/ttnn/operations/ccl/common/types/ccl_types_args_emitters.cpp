@@ -1,18 +1,19 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <tt_stl/reflection.hpp>
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 
 using namespace tt::tt_metal;
 
-namespace ttnn {
-namespace ccl {
+namespace ttnn::ccl {
 
 args_list_t emit_runtime_args(WorkerEdmInterfaceArgs const& edm_interface_args) {
     return {
@@ -23,45 +24,17 @@ args_list_t emit_runtime_args(WorkerEdmInterfaceArgs const& edm_interface_args) 
         edm_interface_args.num_buffers_per_channel};
 }
 
-args_list_t emit_compile_time(WorkerEdmInterfaceArgs const& edm_interface_args) { return {}; }
+args_list_t emit_compile_time(const WorkerEdmInterfaceArgs& /*edm_interface_args*/) { return {}; }
 
-args_list_t legacy_emit_address_generator_runtime_args(
-    const tt::tt_metal::IDevice* const d, const tt::tt_metal::Tensor& t) {
+args_list_t emit_address_generator_runtime_args(const ttnn::Tensor& t) {
     args_list_t args;
-    switch (t.buffer()->buffer_layout()) {
-        case tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED:
-        case tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED:
-        case tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED:
-            return ShardedAddrGenArgBuilder::emit_rt_args(d, t);
-            break;
-
-        case tt::tt_metal::TensorMemoryLayout::INTERLEAVED:
-            TT_ASSERT(t.buffer()->page_size() != 1024);
-            // For now we won't emit args for interleaved here... assume these are passed in elsewhere
-            // This is during some transitionary period
-            return {};
-
-            break;
-
-        default:
-            TT_ASSERT(
-                false,
-                "Tried emitting address generator args for an unsupported type{}. Consider adding the missing support "
-                "or using a supported tensor memory layout (width sharded, height sharded, block sharded, interleaved",
-                t.buffer()->buffer_layout());
-            return {};
-    };
-}
-
-args_list_t emit_address_generator_runtime_args(const tt::tt_metal::IDevice* const d, const tt::tt_metal::Tensor& t) {
-    args_list_t args;
-    switch (t.buffer()->buffer_layout()) {
+    switch (t.mesh_buffer().device_local_config().sharding_args.buffer_layout()) {
         case tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED:
         case tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED:
         case tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED: return shard_builder::generate_run_time_args(t); break;
 
         case tt::tt_metal::TensorMemoryLayout::INTERLEAVED:
-            TT_ASSERT(t.buffer()->page_size() != 1024);
+            TT_ASSERT(t.mesh_buffer().page_size() != 1024);
             // For now we won't emit args for interleaved here... assume these are passed in elsewhere
             // This is during some transitionary period
             return {};
@@ -73,32 +46,13 @@ args_list_t emit_address_generator_runtime_args(const tt::tt_metal::IDevice* con
                 false,
                 "Tried emitting address generator args for an unsupported type{}. Consider adding the missing support "
                 "or using a supported tensor memory layout (width sharded, height sharded, block sharded, interleaved",
-                t.buffer()->buffer_layout());
+                t.mesh_buffer().device_local_config().sharding_args.buffer_layout());
             return {};
     };
 }
 
-args_list_t legacy_emit_address_generator_compile_time_args(const tt::tt_metal::Tensor& t) {
-    switch (t.buffer()->buffer_layout()) {
-        case tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED:
-        case tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED:
-        case tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED: return ShardedAddrGenArgBuilder::emit_ct_args(t); break;
-
-        case tt::tt_metal::TensorMemoryLayout::INTERLEAVED: return {}; break;
-
-        default:
-            TT_ASSERT(
-                false,
-                "Tried emitting address generator args for an unsupported type{}. Consider adding the missing support "
-                "or using a supported tensor memory layout (width sharded, height sharded, block sharded, interleaved",
-                t.buffer()->buffer_layout());
-            return {};
-    }
-    TT_ASSERT(false);
-}
-
-args_list_t emit_address_generator_compile_time_args(const tt::tt_metal::Tensor& t) {
-    switch (t.buffer()->buffer_layout()) {
+args_list_t emit_address_generator_compile_time_args(const ttnn::Tensor& t) {
+    switch (t.mesh_buffer().device_local_config().sharding_args.buffer_layout()) {
         case tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED:
         case tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED:
         case tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED:
@@ -112,7 +66,7 @@ args_list_t emit_address_generator_compile_time_args(const tt::tt_metal::Tensor&
                 false,
                 "Tried emitting address generator args for an unsupported type{}. Consider adding the missing support "
                 "or using a supported tensor memory layout (width sharded, height sharded, block sharded, interleaved",
-                t.buffer()->buffer_layout());
+                t.mesh_buffer().device_local_config().sharding_args.buffer_layout());
             return {};
     }
     TT_ASSERT(false);
@@ -132,43 +86,9 @@ std::pair<CoreCoord, CoreCoord> shard_grid_from_shard_spec(const ShardSpec& shar
     return {core_range.start_coord, core_range.end_coord};
 }
 
-// non-transposed - always row-major layout
-// vec<logical row -> noc row>, vec<logicacal col -> noc col>
-static std::pair<std::vector<uint32_t>, std::vector<uint32_t>> shard_noc_cores_from_shard_spec(
-    IDevice const* d, const ShardSpec& shard_spec) {
-    TT_ASSERT(d != nullptr);
-    auto const& core_range = shard_spec.grid.bounding_box();
-    std::vector<uint32_t> logical_to_noc_row_map;
-    std::vector<uint32_t> logical_to_noc_col_map;
-    for (uint32_t y = core_range.start_coord.y; y <= core_range.end_coord.y; y++) {
-        CoreCoord noc_core = d->virtual_core_from_logical_core(CoreCoord(0, y), CoreType::WORKER);
-        logical_to_noc_row_map.push_back(noc_core.y);
-    }
-    for (uint32_t x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
-        CoreCoord noc_core = d->virtual_core_from_logical_core(CoreCoord(x, 0), CoreType::WORKER);
-        logical_to_noc_col_map.push_back(noc_core.x);
-    }
-
-    return {logical_to_noc_row_map, logical_to_noc_col_map};
-}
-
-std::vector<uint32_t> ShardedAddrGenArgBuilder::emit_rt_args(IDevice const* d, Tensor const& t) {
-    std::vector<uint32_t> args;
-    auto const& [row_map, col_map] = shard_noc_cores_from_shard_spec(d, t.shard_spec().value());
-    args.push_back(row_map.size());
-    for (uint32_t i = 0; i < row_map.size(); i++) {
-        args.push_back(row_map.at(i));
-    }
-    args.push_back(col_map.size());
-    for (uint32_t i = 0; i < col_map.size(); i++) {
-        args.push_back(col_map.at(i));
-    }
-
-    return args;
-}
-
 std::vector<uint32_t> ShardedAddrGenArgBuilder::emit_ct_args(Tensor const& t) {
     std::vector<uint32_t> args;
+    args.reserve(7);
     TT_ASSERT(t.is_sharded());
     auto const& [pages_per_shard_y, pages_per_shard_x] = t.buffer()->shard_spec().shape_in_pages();
     auto const& [shard_grid_start, shard_grid_end] = shard_grid_from_shard_spec(t.shard_spec().value());
@@ -219,13 +139,14 @@ bool ShardedAddrGenArgBuilder::shard_grid_is_transposed(Tensor const& t) {
     return shard_grid_transposed;
 }
 
-void ShardedAddrGenArgBuilder::log_sharded_tensor_kernel_args(Tensor const& t, std::string const& prefix) {
+void ShardedAddrGenArgBuilder::log_sharded_tensor_kernel_args(const Tensor& t, const std::string& prefix) {
     auto const& [pages_per_shard_y, pages_per_shard_x] = t.buffer()->shard_spec().shape_in_pages();
-    auto const& [shard_grid_start, shard_grid_end] = shard_grid_from_shard_spec(t.shard_spec().value());
-    bool shard_grid_transposed = shard_grid_is_transposed(t);
+    [[maybe_unused]] const auto& [shard_grid_start, shard_grid_end] =
+        shard_grid_from_shard_spec(t.shard_spec().value());
+    [[maybe_unused]] bool shard_grid_transposed = shard_grid_is_transposed(t);
 
-    TT_ASSERT(pages_per_shard_y > 0);
-    TT_ASSERT(pages_per_shard_x > 0);
+    TT_FATAL(pages_per_shard_y > 0, "pages_per_shard_y should be positive but is zero");
+    TT_FATAL(pages_per_shard_x > 0, "pages_per_shard_x should be positive but is zero");
     log_trace(tt::LogOp, "\t{}_shard_grid_height: {}", prefix, shard_grid_end.y - shard_grid_start.y + 1);
     log_trace(tt::LogOp, "\t{}_shard_grid_width: {}", prefix, shard_grid_end.x - shard_grid_start.x + 1);
     log_trace(tt::LogOp, "\t{}_shard_grid_start_y: {}", prefix, shard_grid_start.y);
@@ -235,5 +156,4 @@ void ShardedAddrGenArgBuilder::log_sharded_tensor_kernel_args(Tensor const& t, s
     log_trace(tt::LogOp, "\t{}_transposed_grid: {}", prefix, static_cast<uint32_t>(shard_grid_transposed));
 }
 
-}  // namespace ccl
-}  // namespace ttnn
+}  // namespace ttnn::ccl

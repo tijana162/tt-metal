@@ -1,30 +1,37 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
 
-#include "compute_kernel_api/tilize.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-// #include "debug/dprint.h"
+#include "api/compute/tilize.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+// #include "api/debug/dprint.h"
+#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "experimental/kernel_args.h"
 
-namespace NAMESPACE {
-void MAIN {
-    const uint32_t block_size_col = get_compile_time_arg_val(0);
-    const uint32_t block_size_row = get_compile_time_arg_val(1);
-    const uint32_t third_dim = get_compile_time_arg_val(2);
+void kernel_main() {
+    constexpr auto block_size_col = get_arg(args::block_size_col);
+    constexpr auto block_size_row = get_arg(args::block_size_row);
+    constexpr auto third_dim = get_arg(args::third_dim);
 
-    compute_kernel_hw_startup(tt::CBIndex::c_0, tt::CBIndex::c_16);
-    tilize_init(tt::CBIndex::c_0, block_size_row, tt::CBIndex::c_16);
-    for (uint32_t b = 0; b < block_size_col * third_dim; ++b) {
-        cb_wait_front(tt::CBIndex::c_0, block_size_row);
-        cb_reserve_back(tt::CBIndex::c_16, block_size_row);
+    // `in` / `out` are this region's input and output buffers. Each region binds the buffer set matching
+    // its cores' block width rather than fixed indices, because a factory whose work split gives cores
+    // different block widths declares one correctly-sized buffer pair per width.
+    compute_kernel_hw_startup(dfb::in, dfb::out);
+    DataflowBuffer in(dfb::in);
+    DataflowBuffer out(dfb::out);
 
-        tilize_block(tt::CBIndex::c_0, block_size_row, tt::CBIndex::c_16);
+    constexpr auto fp32_mode = compute_kernel_lib::is_fp32_input_format<dfb::in>()
+                                   ? compute_kernel_lib::tilize_config::Fp32Mode::Lossless
+                                   : compute_kernel_lib::tilize_config::Fp32Mode::Fast;
 
-        cb_push_back(tt::CBIndex::c_16, block_size_row);
-        cb_pop_front(tt::CBIndex::c_0, block_size_row);
-    }
-    tilize_uninit(tt::CBIndex::c_0, tt::CBIndex::c_16);
+    compute_kernel_lib::tilize<
+        block_size_row,
+        dfb::in,
+        dfb::out,
+        compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+        compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure,
+        fp32_mode>(in, out, block_size_col * third_dim);
 }
-}  // namespace NAMESPACE

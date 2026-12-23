@@ -1,17 +1,18 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
-#include <errno.h>
+#include <cerrno>
 #include <fmt/base.h>
-#include <stdlib.h>
+#include <cstdlib>
 #include <sys/types.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -28,18 +29,21 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/tt_metal_profiler.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "test_common.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include "impl/data_format/bfloat16_utils.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 #define LAUNCH
 
@@ -64,7 +68,7 @@ std::vector<bfloat16> get_col_slice(
 
     for (int r = 0; r < rows; r++) {
         for (int c = cols_per_slice * col_slice_index; c < cols_per_slice * (col_slice_index + 1); c++) {
-            result.push_back(data.at(r * cols + c));
+            result.push_back(data.at((r * cols) + c));
         }
     }
     return result;
@@ -81,7 +85,7 @@ std::vector<std::uint32_t> transpose_tiles(
     for (int c = 0; c < col_tiles; c += in0_block_w) {
         for (int r = 0; r < row_tiles; r++) {
             for (int k = 0; k < in0_block_w; k++) {
-                int offset = tile_size * col_tiles * r + c * tile_size + k * tile_size;
+                int offset = (tile_size * col_tiles * r) + (c * tile_size) + (k * tile_size);
                 for (int i = 0; i < tile_size; i++) {
                     result.push_back(data.at(offset + i));
                 }
@@ -140,7 +144,6 @@ int main(int argc, char** argv) {
         uint32_t dprint;
         uint32_t print_tensor;
         uint32_t debug;
-        uint32_t cb;
         uint32_t Mt;
         uint32_t Nt;
         uint32_t Kt;
@@ -171,7 +174,7 @@ int main(int argc, char** argv) {
         //                      Device Setup
         ////////////////////////////////////////////////////////////////////////////
         int device_id = 0;
-        tt_metal::IDevice* device = tt_metal::CreateDevice(device_id);
+        auto device = tt_metal::distributed::MeshDevice::create_unit_mesh(device_id);
 
         ////////////////////////////////////////////////////////////////////////////
         //                      Inputs Setup
@@ -248,17 +251,17 @@ int main(int argc, char** argv) {
                 CoreCoord core = {(std::size_t)c, (std::size_t)r};
                 auto activations_tilized = tilize_swizzled(activation_slice, per_core_Mt * 32, Kt * 32);
                 auto activations_tile_layout =
-                    convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(activations_tilized));
+                    convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(activations_tilized));
                 auto activations = pack_bfloat16_vec_into_uint32_vec(activations_tile_layout);
-                pass &= tt_metal::detail::WriteToDeviceL1(device, core, activations_addr, activations);
+                pass &= slow_dispatch::WriteToL1(*device, core, activations_addr, activations);
                 TT_FATAL(pass, "Error");
 
                 auto identity_tilized = tilize_swizzled(weights_slice, Kt * 32, per_core_Nt * 32);
                 auto weights_tile_layout =
-                    convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(identity_tilized));
+                    convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(identity_tilized));
                 auto weights = pack_bfloat16_vec_into_uint32_vec(weights_tile_layout);
                 auto weights_tile_transposed = transpose_tiles(weights, Kt, per_core_Nt, 1);
-                pass &= tt_metal::detail::WriteToDeviceL1(device, core, weights_addr, weights_tile_transposed);
+                pass &= slow_dispatch::WriteToL1(*device, core, weights_addr, weights_tile_transposed);
                 TT_FATAL(pass, "Error");
             }
         }
@@ -266,7 +269,7 @@ int main(int argc, char** argv) {
         ////////////////////////////////////////////////////////////////////////////
         //                      Application Setup
         ////////////////////////////////////////////////////////////////////////////
-        tt_metal::Program program = tt_metal::CreateProgram();
+        tt_metal::Program program = tt_metal::CreateProgram(*device);
         CoreCoord start_core = {0, 0};
         CoreCoord end_core = {(std::size_t)num_cores_c - 1, (std::size_t)num_cores_r - 1};
         const CoreRange all_cores(start_core, end_core);
@@ -281,44 +284,48 @@ int main(int argc, char** argv) {
             tt_metal::CircularBufferConfig(
                 cb_activations_tiles * single_tile_size, {{cb_activations_index, data_format}})
                 .set_page_size(cb_activations_index, single_tile_size);
-        auto cb_activations = tt_metal::CreateCircularBuffer(program, all_cores, cb_activations_config);
+        tt_metal::CreateCircularBuffer(program, all_cores, cb_activations_config);
 
         uint32_t cb_weights_index = 1;
         uint32_t cb_weights_tiles = per_core_weights_tiles;
         tt_metal::CircularBufferConfig cb_weights_config =
             tt_metal::CircularBufferConfig(cb_weights_tiles * single_tile_size, {{cb_weights_index, data_format}})
                 .set_page_size(cb_weights_index, single_tile_size);
-        auto cb_weights = tt_metal::CreateCircularBuffer(program, all_cores, cb_weights_config);
+        tt_metal::CreateCircularBuffer(program, all_cores, cb_weights_config);
 
         uint32_t cb_output_index = 16;
         uint32_t cb_output_tiles = per_core_output_tiles;
         tt_metal::CircularBufferConfig cb_output_config =
             tt_metal::CircularBufferConfig(cb_output_tiles * single_tile_size, {{cb_output_index, data_format}})
                 .set_page_size(cb_output_index, single_tile_size);
-        auto cb_output = tt_metal::CreateCircularBuffer(program, all_cores, cb_output_config);
+        tt_metal::CreateCircularBuffer(program, all_cores, cb_output_config);
 
         // compute kernel setup
         vector<uint32_t> compute_kernel_args = {uint(per_core_Mt), uint(Kt), uint(per_core_Nt)};
 
-        auto mm_kernel = tt_metal::CreateKernel(
+        tt_metal::CreateKernel(
             program,
             "tests/tt_metal/tt_metal/perf_microbenchmark/old/matmul/kernels/"
             "compute_local_l1.cpp",
             all_cores,
             tt_metal::ComputeConfig{
-                .math_fidelity = MathFidelity::HiFi4,
+                .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
                 .fp32_dest_acc_en = false,
                 .math_approx_mode = false,
                 .compile_args = compute_kernel_args});
 
-        std::chrono::duration<double, std::nano> duration;
+        std::chrono::duration<double, std::nano> duration{};
         // took from run_operation.cpp
+        auto mesh_workload = tt_metal::distributed::MeshWorkload();
+        distributed::MeshCoordinate zero_coord = distributed::MeshCoordinate::zero_coordinate(device->shape().dims());
+        distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        mesh_workload.add_program(device_range, std::move(program));
         auto start = std::chrono::high_resolution_clock::now();
-        EnqueueProgram(device->command_queue(), program, false);
-        Finish(device->command_queue());
+        tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
+        tt_metal::distributed::Finish(device->mesh_command_queue(0));
         auto end = std::chrono::high_resolution_clock::now();
         duration = end - start;
-        tt_metal::detail::ReadDeviceProfilerResults(device);
+        tt_metal::ReadMeshDeviceProfilerResults(*device);
 
         uint64_t num_of_matmul_ops =
             (2 * static_cast<uint64_t>(Kt) * 32 - 1) * (static_cast<uint64_t>(Mt) * static_cast<uint64_t>(Nt) * 1024);
@@ -343,11 +350,11 @@ int main(int argc, char** argv) {
                     CoreCoord core = {(size_t)c, (size_t)r};
 
                     std::vector<uint32_t> result_vec;
-                    tt_metal::detail::ReadFromDeviceL1(
-                        device, core, output_addr, cb_output_tiles * single_tile_size, result_vec);
+                    slow_dispatch::ReadFromL1(
+                        *device, core, output_addr, cb_output_tiles * single_tile_size, result_vec);
                     auto result_bfp16 = unpack_uint32_vec_into_bfloat16_vec(result_vec);
                     auto result_flat_layout =
-                        convert_layout_tile_nfaces_to_tile_swizzled(tt::stl::make_const_span(result_bfp16));
+                        convert_layout_tile_nfaces_to_tile_swizzled(ttsl::make_const_span(result_bfp16));
                     auto result_untilized = untilize_swizzled(result_flat_layout, per_core_Mt * 32, per_core_Nt * 32);
 
                     if (print_tensor) {
@@ -366,7 +373,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        pass &= tt_metal::CloseDevice(device);
+        pass &= device->close();
 
     } catch (const std::exception& e) {
         pass = false;

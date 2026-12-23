@@ -1,27 +1,38 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <functional>
+#include <optional>
+#include "ttnn/operations/experimental/transformer/rotary_embedding/device/rotary_embedding_device_operation_types.hpp"
+#include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
-#include "ttnn/tensor/tensor.hpp"
-#include "ttnn/run_operation.hpp"
-#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+namespace ttnn::experimental::prim {
 
-#include "ttnn/decorators.hpp"
+struct RotaryEmbeddingProgramFactory {
+    // Contract (1): single ProgramSpec.  Sharded variants set DataflowBufferSpec::borrowed_from.  Cache-hit
+    // re-application is owned by override_runtime_arguments below -- this is a cache-miss-only path.
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const RotaryEmbeddingParams& operation_attributes,
+        const RotaryEmbeddingInputs& tensor_args,
+        Tensor& tensor_return_value);
 
-namespace tt {
-namespace tt_metal {
+    // Decode mode (token_idx set) derives cos_sin_start_id / cos_sin_offset from token_idx and bakes
+    // them into static reader/writer runtime args, while token_idx is deliberately excluded from
+    // compute_program_hash so successive decode positions cache-hit the same program.  Those two
+    // scalars must therefore be re-applied on every cache hit -- otherwise the cached program keeps
+    // the first token's offsets and every later token reads the wrong cos/sin rows.  Declaring this
+    // hook also supersedes the framework's tensor-binding refresh, so it owns buffer-address
+    // re-application (tensor arguments, including the sharded DFBs' backing tensors) too.  It returns
+    // only those values; it never rebuilds the program.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const RotaryEmbeddingParams& operation_attributes,
+        const RotaryEmbeddingInputs& tensor_args,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
 
-tt::tt_metal::operation::ProgramWithCallbacks rotary_embedding_multi_core(
-    const Tensor& input,
-    const Tensor& cos,
-    const Tensor& sin,
-    Tensor& output,
-    std::optional<uint32_t> token_idx,
-    ttnn::DeviceComputeKernelConfig compute_kernel_config);
-
-}  // namespace tt_metal
-}  // namespace tt
+}  // namespace ttnn::experimental::prim

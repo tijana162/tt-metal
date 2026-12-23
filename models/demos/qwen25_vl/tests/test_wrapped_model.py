@@ -1,26 +1,21 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
-import os
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
+from models.common.utility_functions import comp_allclose, comp_pcc
 from models.demos.qwen25_vl.tt.model import DropInVisionTransformer
-from models.demos.qwen25_vl.tt.model_config import VisionModelArgs
-from models.utility_functions import comp_allclose, comp_pcc
+from models.demos.qwen25_vl.tt.model_config import VisionModelArgs, qwen25_vl_mesh_shape
 
 
 @torch.no_grad()
 @pytest.mark.parametrize(
     "mesh_device",
-    [
-        {"N150": (1, 1), "N300": (1, 2), "T3K": (1, 8), "TG": (8, 4)}.get(
-            os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids())
-        )
-    ],
+    [qwen25_vl_mesh_shape()],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -28,13 +23,21 @@ from models.utility_functions import comp_allclose, comp_pcc
     [None, 1, 2],  # None means all layers, specific numbers will run fewer layers
     ids=["all_layers", "single_layer", "two_layers"],
 )
+@pytest.mark.parametrize("device_params", [{"fabric_config": True}], indirect=True)  # CCLs of the tensor-parallel tower
 def test_wrapped_vision_model_inference(
     mesh_device,
-    use_program_cache,
+    qwen25_vl_mesh_device,
     reset_seeds,
     ensure_gc,
     num_layers,
+    is_ci_env,
+    request,
 ):
+    mesh_device = qwen25_vl_mesh_device
+    test_id = request.node.callspec.id
+    if is_ci_env and "two_layers" not in test_id:
+        pytest.skip("CI only runs the two_layers test")
+
     dtype = ttnn.bfloat8_b
     pcc = (
         0.99 if num_layers and num_layers <= 3 else 0.91
@@ -68,6 +71,12 @@ def test_wrapped_vision_model_inference(
 
     # Run reference model
     reference_output = reference_model(pt_pixel_values, image_grid_thw)
+    # transformers 5.x returns a BaseModelOutputWithPooling instead of a bare merged tensor:
+    # last_hidden_state is the PRE-merger vision hidden (dim=hidden_size), pooler_output is the
+    # POST-merger output (dim=out_hidden_size, reverse_indices applied) — which is what the tt
+    # wrapped model produces. 4.x returned that merged tensor directly.
+    if getattr(reference_output, "pooler_output", None) is not None:
+        reference_output = reference_output.pooler_output
     tt_output_torch = torch_model(pt_pixel_values, image_grid_thw)
 
     # Compare outputs

@@ -1,9 +1,21 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
+import nltk
+import pytest
 
 from models.tt_transformers.tt.model_config import parse_optimizations
+
+
+@pytest.fixture(autouse=True)
+def ensure_nltk():
+    try:
+        nltk.data.find("tokenizers/punkt_tab")
+    except LookupError:
+        nltk.download("punkt_tab", quiet=True)
 
 
 # These inputs override the default inputs used by simple_text_demo.py. Check the main demo to see the default values.
@@ -20,10 +32,13 @@ def pytest_addoption(parser):
         "--paged_attention", action="store", type=bool, help="Whether to use paged attention or default attention"
     )
     parser.addoption("--page_params", action="store", type=dict, help="Page parameters for paged attention")
-    parser.addoption("--sampling_params", action="store", type=dict, help="Sampling parameters for decoding")
+    # type=dict cannot parse a command-line string, so the option was write-only until now;
+    # accept a JSON object, e.g. --sampling_params '{"temperature": 1.0, "top_k": 1, "top_p": 0.5}'
+    parser.addoption("--sampling_params", action="store", type=json.loads, help="Sampling parameters for decoding")
     parser.addoption(
         "--stop_at_eos", action="store", type=int, help="Whether to stop decoding when the model generates an EoS token"
     )
+    parser.addoption("--data_parallel", action="store", type=int, help="Number of data parallel groups")
     parser.addoption(
         "--optimizations",
         action="store",

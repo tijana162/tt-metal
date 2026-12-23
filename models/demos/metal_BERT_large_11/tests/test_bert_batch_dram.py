@@ -1,26 +1,26 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
+
+import os
 
 import pytest
 import torch
 from loguru import logger
-from transformers import BertForQuestionAnswering, BertTokenizer, pipeline
+from transformers import BertTokenizer
 
 import ttnn
+from models.common.utility_functions import comp_allclose, comp_pcc, profiler
+from models.demos.metal_BERT_large_11.tt import grid
 from models.demos.metal_BERT_large_11.tt.bert_model import TtBertBatchDram
 from models.demos.metal_BERT_large_11.tt.model_config import (
+    NUM_LAYERS_ENV,
     get_model_config,
     get_tt_cache_path,
+    load_reference_model,
     skip_unsupported_config,
 )
-from models.utility_functions import (
-    comp_allclose,
-    comp_pcc,
-    disable_persistent_kernel_cache,
-    enable_persistent_kernel_cache,
-    profiler,
-)
+from models.demos.utils.qa_pipeline_compat import QuestionAnsweringPipeline
 
 
 def run_bert_question_and_answering_inference(
@@ -42,7 +42,7 @@ def run_bert_question_and_answering_inference(
     model_name = str(model_location_generator(model_version, model_subdir="Bert"))
     tokenizer_name = str(model_location_generator(model_version, model_subdir="Bert"))
 
-    hugging_face_reference_model = BertForQuestionAnswering.from_pretrained(model_name, torchscript=False)
+    hugging_face_reference_model = load_reference_model(model_name)
     hugging_face_reference_model.eval()
     tt_bert_model = TtBertBatchDram(
         hugging_face_reference_model.config,
@@ -60,8 +60,9 @@ def run_bert_question_and_answering_inference(
             "Johann Joachim Winckelmann was a German art historian and archaeologist. He was a pioneering Hellenist who first articulated the difference between Greek, Greco-Roman and Roman art. The prophet and founding hero of modern archaeology, Winckelmann was one of the founders of scientific archaeology and first applied the categories of style on a large, systematic basis to the history of art."
         ]
         question = batch * ["What discipline did Winkelmann create?"]
-        bert_input = tokenizer.batch_encode_plus(
-            zip(question, context),
+        bert_input = tokenizer(
+            text=question,
+            text_pair=context,
             max_length=seq_len,
             padding="max_length",
             truncation=True,
@@ -69,8 +70,7 @@ def run_bert_question_and_answering_inference(
             return_token_type_ids=token_type_ids,
             return_tensors="pt",
         )
-        nlp = pipeline(
-            "question-answering",
+        nlp = QuestionAnsweringPipeline(
             model=hugging_face_reference_model,
             tokenizer=tokenizer,
         )
@@ -140,7 +140,6 @@ def run_bert_question_and_answering_inference(
     ttnn.synchronize_device(device)
     print(f"Enable profiler and enable binary and compile cache")
     profiler.enable()
-    enable_persistent_kernel_cache()
 
     # NOTE: Passing in pytorch tensor here instead of ll buda tensor
     # since we don't yet have embedding support on device
@@ -158,7 +157,7 @@ def run_bert_question_and_answering_inference(
     # output postprocessing
     profiler.start("processing_output_to_string")
 
-    tt_untilized_output = tt_out.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
+    tt_untilized_output = tt_out.to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
 
     tt_start_logits = tt_untilized_output[..., :, 0].squeeze(1)
     tt_end_logits = tt_untilized_output[..., :, 1].squeeze(1)
@@ -293,7 +292,6 @@ def test_bert_batch_dram(
     # Performance is reported only for PERF_CNT number of runs.
     PERF_CNT = 1
     assert PERF_CNT == 1, "Bert does not support internal perf count no more."
-    disable_persistent_kernel_cache()
 
     run_bert_question_and_answering_inference(
         model_version,
@@ -373,8 +371,6 @@ def test_bert_batch_dram_with_program_cache(
     # Performance is reported only for PERF_CNT number of runs.
     PERF_CNT = 1
 
-    disable_persistent_kernel_cache()
-
     run_bert_question_and_answering_inference(
         model_version,
         batch,
@@ -390,11 +386,20 @@ def test_bert_batch_dram_with_program_cache(
         device,
     )
 
-    if model_config_str == "BFLOAT8_B-SHARDED":
-        assert device.num_program_cache_entries() == 19
-    elif batch == 8 and model_config_str == "MIXED_PRECISION_BATCH8":
-        assert device.num_program_cache_entries() == 17
-    elif batch == 9 and model_config_str in {"BFLOAT8_B-L1", "BFLOAT8_B-DRAM"}:
-        assert device.num_program_cache_entries() == 17
+    if "OP1_FUSED_QKV_MM_INPUT_SHARDED_MEMCFG" in model_config:
+        expected_programs = 22
+    elif model_config_str == "MIXED_PRECISION_BATCH8" or model_config_str.startswith("BFLOAT8_B"):
+        # BFLOAT8_B-SHARDED lands here on a grid without 8 x batch cores, which runs BFLOAT8_B-DRAM.
+        expected_programs = 20
     else:
-        assert device.num_program_cache_entries() == 16
+        expected_programs = 19
+    device_grid = device.compute_with_storage_grid_size()
+    if "OP9_FF1_MM_CONFIG" not in model_config and not grid.fits_matmul_configs(batch, device_grid):
+        # FF1 without a program config applies its GELU as a separate op.
+        expected_programs += 1
+    allowed_programs = {expected_programs}
+    if model_config["MOVE_ENCODER_OUTPUT_BOOL"] and int(os.environ.get(NUM_LAYERS_ENV) or 0) == 1:
+        # ttnn.move picks its program from where the allocator puts the output relative to the input, so the
+        # encoder output's move may build only one of its two programs when it runs once.
+        allowed_programs.add(expected_programs - 1)
+    assert device.num_program_cache_entries() in allowed_programs

@@ -1,15 +1,14 @@
-// SPDX-FileCopyrightText: (c) 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
-#include <umd/device/cluster.h>
 
-#include <core/ttnn_all_includes.hpp>
 #include <core/xtensor_utils.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
+#include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "core/xtensor_utils.hpp"
 #include "datasets/dataloader.hpp"
@@ -18,28 +17,10 @@
 #include "modules/linear_module.hpp"
 #include "ops/losses.hpp"
 #include "optimizers/sgd.hpp"
+#include "test_utils/mesh_utils.hpp"
+#include "ttnn/distributed/distributed_tensor.hpp"
 
-namespace {
-
-auto check_board_is_n300() {
-    return tt::umd::Cluster::create_cluster_descriptor()->get_board_type(0) == BoardType::N300;
-}
-
-}  // namespace
-
-class LinearRegressionDDPTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        if (!check_board_is_n300()) {
-            GTEST_SKIP() << "Skipping N300 specific tests";
-        }
-        ttml::autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 2));
-    }
-
-    void TearDown() override {
-        ttml::autograd::ctx().close_device();
-    }
-};
+class Mesh1x2LinearRegressionDDPTest : public ttml::test_utils::Mesh1x2Fixture {};
 
 using ttml::autograd::TensorPtr;
 
@@ -50,7 +31,9 @@ using DataLoader = ttml::datasets::DataLoader<
     std::function<BatchType(std::vector<DatasetSample>&& samples)>,
     BatchType>;
 
-TEST_F(LinearRegressionDDPTest, Full) {
+TEST_F(Mesh1x2LinearRegressionDDPTest, Full) {
+    // Skip with watcher enabled github issue #37193
+    SKIP_FOR_WATCHER();
     const size_t training_samples_count = 1000;
     const size_t num_features = 64;
     const size_t num_targets = 32;
@@ -70,7 +53,7 @@ TEST_F(LinearRegressionDDPTest, Full) {
     auto* device = &ttml::autograd::ctx().get_device();
 
     std::function<BatchType(std::vector<DatasetSample> && samples)> collate_fn =
-        [&num_features, &num_targets, device](std::vector<DatasetSample>&& samples) {
+        [device](std::vector<DatasetSample>&& samples) {
             const uint32_t batch_size = samples.size();
             std::vector<float> data;
             std::vector<float> targets;
@@ -100,7 +83,6 @@ TEST_F(LinearRegressionDDPTest, Full) {
     auto sgd_config = ttml::optimizers::SGDConfig{.lr = learning_rate, .momentum = 0.0F};
     auto optimizer = ttml::optimizers::SGD(model->parameters(), sgd_config);
 
-    int training_step = 0;
     const int num_epochs = 1;
     for (int epoch = 0; epoch < num_epochs; ++epoch) {
         for (const auto& [data, targets] : train_dataloader) {

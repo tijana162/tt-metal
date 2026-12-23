@@ -1,43 +1,40 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
 #include <cstring>
 
-#include "dataflow_api.h"
-
-// TODO: improve with a more efficient implementation
-// using noc_async_writes
-void generate_tile_with_value(uint32_t cb, uint32_t packed_value) {
-    constexpr uint32_t onetile = 1U;
-    cb_reserve_back(cb, onetile);
-    uint32_t* ptr = reinterpret_cast<uint32_t*>(get_write_ptr(cb));
-    // 512 = 32x16
-    for (uint32_t i = 0; i < 512U; ++i, ++ptr) {
-        *ptr = packed_value;
-    }
-    cb_push_back(cb, onetile);
-}
+#include "api/dataflow/dataflow_api.h"
+#include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
 
 void kernel_main() {
     uint32_t runtime_args_counter = 0U;
     uint32_t input_address = get_arg_val<uint32_t>(runtime_args_counter++);
     uint32_t gamma_address = get_arg_val<uint32_t>(runtime_args_counter++);
+    uint32_t gate_address = get_arg_val<uint32_t>(runtime_args_counter++);
     uint32_t num_rows_to_process = get_arg_val<uint32_t>(runtime_args_counter++);
     uint32_t start_row = get_arg_val<uint32_t>(runtime_args_counter++);
+    // slice * St for this core's slice; 0 without slicing.
+    uint32_t nominal_slice_start = get_arg_val<uint32_t>(runtime_args_counter++);
 
     constexpr uint32_t cb_input_idx = tt::CBIndex::c_0;
     constexpr uint32_t cb_mask_w_idx = tt::CBIndex::c_1;
     constexpr uint32_t cb_scaler_idx = tt::CBIndex::c_2;
     constexpr uint32_t cb_eps_idx = tt::CBIndex::c_3;
     constexpr uint32_t cb_gamma_idx = tt::CBIndex::c_4;
+    constexpr uint32_t cb_gate_idx = tt::CBIndex::c_11;
 
     constexpr uint32_t packed_scaler = get_compile_time_arg_val(0);
     constexpr uint32_t packed_eps = get_compile_time_arg_val(1);
     constexpr uint32_t mask_w = get_compile_time_arg_val(2);
     constexpr uint32_t Wt = get_compile_time_arg_val(3);
     constexpr uint32_t block_size = get_compile_time_arg_val(4);
+    // The gate's layout for head_merged_row; 1 and 1 when ungated.
+    constexpr uint32_t layout_Ht = get_compile_time_arg_val(5);
+    constexpr uint32_t layout_num_heads = get_compile_time_arg_val(6);
+    // Tiles of each row this core reads: Wt, or its slice of the row.
+    constexpr uint32_t St = get_compile_time_arg_val(7);
 
     constexpr uint32_t onetile = 1U;
 
@@ -47,115 +44,68 @@ void kernel_main() {
     constexpr bool do_mask_w = false;
 #endif
 
+#ifdef GATED
+    constexpr bool gated = true;
+#else
+    constexpr bool gated = false;
+#endif
+
+#if defined(GATED) || !defined(EVERYTHING_FITS_IN_L1)
+    static_assert(St == Wt, "Only ungated rows resident in L1 are split into slices.");
+#endif
+    // The overlap of a moved last slice reads as zeros, so it adds nothing to sum(x^2), and the writer skips it.
+    const auto [slice_start, num_overlap] = row_slice_tiles<Wt, St>(nominal_slice_start);
+
     // generate mask tile
     if constexpr (do_mask_w) {
-        cb_reserve_back(cb_mask_w_idx, onetile);
-        uint16_t* ptr = reinterpret_cast<uint16_t*>(get_write_ptr(cb_mask_w_idx));
         constexpr uint16_t one = 0x00003F80;  // (bfloat16)1.0 -> uint16_t
         constexpr uint16_t zero = 0x0;
-        for (uint32_t face = 0; face < 4; ++face) {
-            uint32_t offset = (face & 1U) << 4U;
-            for (uint32_t h = 0; h < 16; ++h) {
-                for (uint32_t w = 0; w < 16; ++w, ++ptr) {
-                    *ptr = (offset + w < mask_w) ? one : zero;
-                }
-            }
-        }
-        cb_push_back(cb_mask_w_idx, onetile);
+        // Only the slice holding the row's last tile has width padding; a full-width mask keeps every column.
+        generate_mask_tile(cb_mask_w_idx, one, zero, slice_start + St == Wt ? mask_w : tt::constants::TILE_WIDTH);
     }
 
     // generate tiles to include scalar and epsilon
-    generate_tile_with_value(cb_scaler_idx, packed_scaler);
-    generate_tile_with_value(cb_eps_idx, packed_eps);
+    generate_tile_with_packed_bfloat16_value(cb_scaler_idx, packed_scaler);
+    generate_tile_with_packed_bfloat16_value(cb_eps_idx, packed_eps);
 
     const uint32_t tile_bytes = get_tile_size(cb_input_idx);
-    const DataFormat data_format = get_dataformat(cb_input_idx);
-
-    const InterleavedAddrGenFast</* is_dram */ true> input_address_generator = {
-        .bank_base_address = input_address, .page_size = tile_bytes, .data_format = data_format};
-
-    const InterleavedAddrGenFast</* is_dram */ true> gamma_address_generator = {
-        .bank_base_address = gamma_address, .page_size = tile_bytes, .data_format = data_format};
-
-    const uint32_t max_block_size = 4;
+    const uint32_t gamma_tile_bytes = get_tile_size(cb_gamma_idx);
+    constexpr auto input_args = TensorAccessorArgs<8>();
+    constexpr auto gamma_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+    const auto input_address_generator = TensorAccessor(input_args, input_address);
+    const auto gamma_address_generator = TensorAccessor(gamma_args, gamma_address);
 
     for (uint32_t i = 0; i < num_rows_to_process; ++i) {
-        uint32_t idx = (start_row + i) * Wt;
+        uint32_t idx = (start_row + i) * Wt + slice_start;
 
 #ifdef EVERYTHING_FITS_IN_L1
-        cb_reserve_back(cb_input_idx, Wt);
-        uint32_t l1_write_addr = get_write_ptr(cb_input_idx);
-        for (uint32_t j = 0; j < Wt; ++j) {
-            noc_async_read_tile(idx + j, input_address_generator, l1_write_addr);
-            l1_write_addr += tile_bytes;
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_input_idx, Wt);
+        read_tiles_by_row_after_zeros(cb_input_idx, input_address_generator, idx, St, tile_bytes, num_overlap);
 
         if (i == 0) {
-            cb_reserve_back(cb_gamma_idx, Wt);
-            uint32_t l1_gamma_write_addr = get_write_ptr(cb_gamma_idx);
-            for (uint32_t j = 0; j < Wt; ++j) {
-                noc_async_read_tile(j, gamma_address_generator, l1_gamma_write_addr);
-                l1_gamma_write_addr += tile_bytes;
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_gamma_idx, Wt);
+            read_tiles_by_row(cb_gamma_idx, gamma_address_generator, slice_start, St, gamma_tile_bytes, St);
+        }
+        if constexpr (gated) {
+            constexpr auto gate_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
+            const auto gate_address_generator = TensorAccessor(gate_args, gate_address);
+            const uint32_t gate_idx = head_merged_row<layout_Ht, layout_num_heads>(start_row + i) * Wt;
+            read_full_row_tiles(
+                cb_gate_idx, gate_address_generator, Wt, block_size, get_tile_size(cb_gate_idx), gate_idx);
         }
 
 #elif defined(EVERYTHING_EXCEPT_GAMMA_FITS_IN_L1)
-        cb_reserve_back(cb_input_idx, Wt);
-        uint32_t l1_input_write_addr = get_write_ptr(cb_input_idx);
-        for (uint32_t j = 0; j < Wt; ++j) {
-            noc_async_read_tile(idx + j, input_address_generator, l1_input_write_addr);
-            l1_input_write_addr += tile_bytes;
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_input_idx, Wt);
+        read_tiles_by_row(cb_input_idx, input_address_generator, idx, Wt, tile_bytes, Wt);
 
         for (uint32_t j = 0; j < Wt; j += block_size) {
-            cb_reserve_back(cb_gamma_idx, block_size);
-            uint32_t l1_gamma_write_addr = get_write_ptr(cb_gamma_idx);
-            for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-                noc_async_read_tile(j + block_idx, gamma_address_generator, l1_gamma_write_addr);
-                l1_gamma_write_addr += tile_bytes;
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_gamma_idx, block_size);
+            read_tiles_by_row(cb_gamma_idx, gamma_address_generator, j, block_size, gamma_tile_bytes, block_size);
         }
 #else
-        for (uint32_t j = 0; j < Wt; j += block_size) {
-            cb_reserve_back(cb_input_idx, block_size);
-            uint32_t l1_write_addr = get_write_ptr(cb_input_idx);
-            for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-                noc_async_read_tile(idx + j + block_idx, input_address_generator, l1_write_addr);
-                l1_write_addr += tile_bytes;
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_input_idx, block_size);
-        }
+        read_full_row_tiles(cb_input_idx, input_address_generator, Wt, block_size, tile_bytes, idx);
 
         for (uint32_t j = 0; j < Wt; j += block_size) {
-            cb_reserve_back(cb_input_idx, block_size);
-            uint32_t l1_write_addr = get_write_ptr(cb_input_idx);
-            for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-                noc_async_read_tile(idx + j + block_idx, input_address_generator, l1_write_addr);
-                l1_write_addr += tile_bytes;
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_input_idx, block_size);
+            read_tiles_by_row(cb_input_idx, input_address_generator, idx + j, block_size, tile_bytes, block_size);
 
             // reading gamma to L1
-            {
-                cb_reserve_back(cb_gamma_idx, block_size);
-                uint32_t l1_write_addr = get_write_ptr(cb_gamma_idx);
-                for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-                    noc_async_read_tile(j + block_idx, gamma_address_generator, l1_write_addr);
-                    l1_write_addr += tile_bytes;
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_gamma_idx, block_size);
-            }
+            read_tiles_by_row(cb_gamma_idx, gamma_address_generator, j, block_size, gamma_tile_bytes, block_size);
         }
 #endif
     }

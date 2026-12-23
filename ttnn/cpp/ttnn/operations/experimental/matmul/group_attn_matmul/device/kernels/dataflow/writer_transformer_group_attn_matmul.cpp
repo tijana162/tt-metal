@@ -1,66 +1,60 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t i = 0;
-
-    uint32_t has_work_for_q_heads = get_arg_val<uint32_t>(i++);
+    uint32_t has_work_for_q_heads = get_arg(args::has_work_for_q_heads);
     if (has_work_for_q_heads == 0) {
         return;
     }
 
-    uint32_t src0_addr = get_arg_val<uint32_t>(i++);
-    uint32_t dst_addr = get_arg_val<uint32_t>(i++);
-    uint32_t Mt = get_arg_val<uint32_t>(i++);
-    uint32_t Kt = get_arg_val<uint32_t>(i++);
-    uint32_t Nt = get_arg_val<uint32_t>(i++);
-    uint32_t MtKt = get_arg_val<uint32_t>(i++);
-    uint32_t blocks = get_arg_val<uint32_t>(i++);
-    uint32_t in0_start_id = get_arg_val<uint32_t>(i++);
-    uint32_t out_start_id = get_arg_val<uint32_t>(i++);
+    uint32_t Mt = get_arg(args::Mt);
+    uint32_t Kt = get_arg(args::Kt);
+    uint32_t Nt = get_arg(args::Nt);
+    uint32_t MtKt = get_arg(args::MtKt);
+    uint32_t blocks = get_arg(args::blocks);
+    uint32_t in0_start_id = get_arg(args::in0_start_id);
+    uint32_t out_start_id = get_arg(args::out_start_id);
 
     // matmul params
-    uint32_t in0_block_w = get_arg_val<uint32_t>(i++);
-    uint32_t in1_num_subblocks = get_arg_val<uint32_t>(i++);
-    uint32_t in1_num_blocks = get_arg_val<uint32_t>(i++);
-    uint32_t out_num_tiles = get_arg_val<uint32_t>(i++);
+    uint32_t in0_block_w = get_arg(args::in0_block_w);
+    uint32_t in1_num_subblocks = get_arg(args::in1_num_subblocks);
+    uint32_t in1_num_blocks = get_arg(args::in1_num_blocks);
+    uint32_t out_num_tiles = get_arg(args::out_num_tiles);
 
     // constants
-    uint32_t bfloat16_row_bytes = get_arg_val<uint32_t>(i++);
-    uint32_t bfloat16_Nt_bytes = get_arg_val<uint32_t>(i++);
-    uint32_t bfloat16_last_row_bytes_read = get_arg_val<uint32_t>(i++);
+    uint32_t bfloat16_row_bytes = get_arg(args::bfloat16_row_bytes);
+    uint32_t bfloat16_Nt_bytes = get_arg(args::bfloat16_Nt_bytes);
+    uint32_t bfloat16_last_row_bytes_read = get_arg(args::bfloat16_last_row_bytes_read);
 
-    constexpr bool src0_is_dram = get_compile_time_arg_val(0) == 1;
-    constexpr bool dst_is_dram = get_compile_time_arg_val(1) == 1;
-    constexpr uint32_t cb_id_out = get_compile_time_arg_val(2);
-    constexpr uint32_t out_subblock_w = get_compile_time_arg_val(3);
-    constexpr uint32_t intermediate_num_tiles = get_compile_time_arg_val(3);
+    constexpr uint32_t out_subblock_w = get_arg(args::out_subblock_w);
+    constexpr uint32_t intermediate_num_tiles = get_arg(args::intermediate_num_tiles);
 
-    constexpr uint32_t cb_id_in0 = tt::CBIndex::c_0;
-    constexpr uint32_t cb_id_in1 =
-        tt::CBIndex::c_1;  // mcast receive all kv_heads; compute chooses which kv_heads to use for matmul
-    constexpr uint32_t cb_id_intermed0 = tt::CBIndex::c_3;
-    constexpr uint32_t cb_id_intermed1 = tt::CBIndex::c_4;
+    Noc noc;
+    DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_intermed0(dfb::intermed0);
+    DataflowBuffer dfb_intermed1(dfb::intermed1);
+    DataflowBuffer dfb_out(dfb::out);
 
     constexpr uint32_t onetile = 1;
     constexpr uint32_t num_rows_in_one_tile = 32;
-    const uint32_t in1_tile_bytes = get_tile_size(cb_id_in1);
 
+    const uint32_t in0_tile_bytes = dfb_in0.get_tile_size();
 #ifndef IN0_SHARDED
-    const uint32_t in0_tile_bytes = get_tile_size(cb_id_in0);
-    const DataFormat in0_data_format = get_dataformat(cb_id_in0);
-    const InterleavedAddrGenFast<src0_is_dram> s0 = {
-        .bank_base_address = src0_addr, .page_size = in0_tile_bytes, .data_format = in0_data_format};
+    const auto s0 = TensorAccessor(tensor::src0);
 #endif
 
+    const uint32_t out_tile_bytes = dfb_out.get_tile_size();
 #ifndef OUT_SHARDED
-    const uint32_t out_tile_bytes = get_tile_size(cb_id_out);
-    const DataFormat out_data_format = get_dataformat(cb_id_out);
-    const InterleavedAddrGenFast<dst_is_dram> s = {
-        .bank_base_address = dst_addr, .page_size = out_tile_bytes, .data_format = out_data_format};
+    const auto s = TensorAccessor(tensor::dst);
 #endif
 
 #ifndef IN0_SHARDED
@@ -76,6 +70,10 @@ void kernel_main() {
 
     uint32_t bfloat16_row_bytes_read = bfloat16_row_bytes;
 
+    uint32_t local_noc_x = my_x[noc.get_noc_id()];
+    uint32_t local_noc_y = my_y[noc.get_noc_id()];
+    UnicastEndpoint local_src;
+
     for (uint32_t b = 0; b < blocks; b++) {  // TODO: Must be 1
 #ifndef IN0_SHARDED
         in0_Mt = in0_batch;
@@ -83,24 +81,25 @@ void kernel_main() {
 
         for (uint32_t m = 0; m < Mt; m++) {  // TODO: Must be 1; generalize to support batch > 32 (ie. Mt > 1)
             // TODO: Generalize to support inner dim blocking; in0 reads has to moved within num_rows_in_one_tile loop
-            cb_reserve_back(cb_id_in0, in0_block_w);
+            dfb_in0.reserve_back(in0_block_w);
 #ifndef IN0_SHARDED
             in0_tensor_id = in0_Mt;
-            uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
+            uint32_t write_offset_in0 = 0;
             for (uint32_t inner_dim = 0; inner_dim < in0_block_w; inner_dim++) {
                 // Read in0 block
-                noc_async_read_tile(in0_tensor_id, s0, l1_write_addr_in0);
+                noc.async_read(
+                    s0, dfb_in0, in0_tile_bytes, {.page_id = in0_tensor_id}, {.offset_bytes = write_offset_in0});
 
-                l1_write_addr_in0 += in0_tile_bytes;
+                write_offset_in0 += in0_tile_bytes;
                 in0_tensor_id++;
             }
-            noc_async_read_barrier();
+            noc.async_read_barrier();
 #endif
 
-            cb_push_back(cb_id_in0, in0_block_w);
+            dfb_in0.push_back(in0_block_w);
 
-            cb_reserve_back(cb_id_intermed1, out_num_tiles);
-            uint32_t cb_intermed1_addr = get_write_ptr(cb_id_intermed1);
+            dfb_intermed1.reserve_back(out_num_tiles);
+            uint32_t dfb_intermed1_addr = dfb_intermed1.get_write_ptr();
             for (uint32_t in1_block = 0; in1_block < in1_num_blocks; in1_block++) {
                 const bool last_out = in1_block == in1_num_blocks - 1;
                 if (last_out) {
@@ -109,43 +108,48 @@ void kernel_main() {
                 }
 
                 uint32_t row_offset_bytes = 0;
-                uint32_t cb_intermed1_addr_curr_block = cb_intermed1_addr;
+                uint32_t dfb_intermed1_addr_curr_block = dfb_intermed1_addr;
                 for (uint32_t tile_row_id = 0; tile_row_id < num_rows_in_one_tile; tile_row_id++) {
                     for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks;
                          in1_subblock++) {  // TODO: Must be 1; to generalize, need to handle untilizing + reading for
                                             // subblocks
                         // Read 32 untilized tiles and select correct rows to reconstruct single correct tile
-                        cb_wait_front(cb_id_intermed0, intermediate_num_tiles);
-                        noc_async_read(
-                            get_noc_addr(get_read_ptr(cb_id_intermed0)) + row_offset_bytes,
-                            cb_intermed1_addr_curr_block,
-                            bfloat16_row_bytes_read);
-                        noc_async_read_barrier();
-                        cb_pop_front(cb_id_intermed0, intermediate_num_tiles);
+                        dfb_intermed0.wait_front(intermediate_num_tiles);
+                        uint32_t src_addr = dfb_intermed0.get_read_ptr() + row_offset_bytes;
+                        CoreLocalMem<uint32_t> local_dst(dfb_intermed1_addr_curr_block);
+                        noc.async_read(
+                            local_src,
+                            local_dst,
+                            bfloat16_row_bytes_read,
+                            {.noc_x = local_noc_x, .noc_y = local_noc_y, .addr = src_addr},
+                            {});
+                        noc.async_read_barrier();
+                        dfb_intermed0.pop_front(intermediate_num_tiles);
                         row_offset_bytes += bfloat16_row_bytes;
-                        cb_intermed1_addr_curr_block += bfloat16_Nt_bytes;
+                        dfb_intermed1_addr_curr_block += bfloat16_Nt_bytes;
                     }  // in1_num_subblocks loop
 
 #ifndef IN0_SHARDED
                     in0_Mt += Kt;
 #endif
                 }  // 32 tiles loop
-                cb_intermed1_addr += bfloat16_row_bytes;
+                dfb_intermed1_addr += bfloat16_row_bytes;
 
             }  // in1_num_blocks loop
-            cb_push_back(cb_id_intermed1, out_num_tiles);
+            dfb_intermed1.push_back(out_num_tiles);
 
 #ifndef OUT_SHARDED
-            cb_wait_front(cb_id_out, out_num_tiles);
-            uint32_t l1_read_addr_out = get_read_ptr(cb_id_out);
+            dfb_out.wait_front(out_num_tiles);
+            uint32_t read_offset_out = 0;
             for (uint32_t nt = 0; nt < Nt;
                  nt++) {  // TODO: Must be full MtNt; generalize to support Mt > 1 or blocks > 1
-                noc_async_write_tile(out_tensor_id, s, l1_read_addr_out);
-                l1_read_addr_out += out_tile_bytes;
+                noc.async_write(
+                    dfb_out, s, out_tile_bytes, {.offset_bytes = read_offset_out}, {.page_id = out_tensor_id});
+                read_offset_out += out_tile_bytes;
                 out_tensor_id++;
             }
-            noc_async_write_barrier();
-            cb_pop_front(cb_id_out, out_num_tiles);
+            noc.async_write_barrier();
+            dfb_out.pop_front(out_num_tiles);
 #endif
         }  // Mt loop
 
@@ -155,6 +159,6 @@ void kernel_main() {
     }  // B loop
 
 #ifdef OUT_SHARDED
-    cb_wait_front(cb_id_out, out_num_tiles);
+    dfb_out.wait_front(out_num_tiles);
 #endif
 }

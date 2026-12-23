@@ -1,16 +1,17 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-namespace tt {
+namespace tt::tt_metal {
 
-namespace tt_metal {
+class MetalEnvImpl;
 
-// Get global device profiling state based on build flag and environment variables
-bool getDeviceProfilerState();
+// Get whether device profiling is active for the given env. It is never active on a mock or emulated cluster.
+bool getDeviceProfilerState(MetalEnvImpl& env);
 
-}  // namespace tt_metal
+// Get if the device debug dump is enabled for the given env.
+bool getDeviceDebugDumpEnabled(MetalEnvImpl& env);
 
-}  // namespace tt
+}  // namespace tt::tt_metal

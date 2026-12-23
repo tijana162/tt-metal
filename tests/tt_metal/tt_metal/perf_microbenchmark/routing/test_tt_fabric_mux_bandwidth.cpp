@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,25 +6,29 @@
 #include <string>
 #include <optional>
 #include <chrono>
-#include <stdint.h>
+#include <cstdint>
 #include <vector>
+#include <fstream>
 #include <map>
-#include <tt-metalium/control_plane.hpp>
-#include <tt-metalium/device_pool.hpp>
-#include <tt-metalium/fabric.hpp>
-#include <tt-metalium/mesh_graph.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/fabric_edm_types.hpp>
-#include <tt-metalium/erisc_datamover_builder.hpp>
+#include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "test_common.hpp"
-#include <tt-metalium/fabric_edm_packet_header.hpp>
+#include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/impl/profiler/profiler_paths.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 const std::string mux_kernel_src = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
 const std::string drainer_kernel_src =
@@ -105,7 +109,7 @@ WorkerMemoryMap create_worker_memory_map(const uint32_t base_l1_address) {
 }
 
 void create_kernel(
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_metal::Program& program_handle,
     const std::string& kernel_src,
     const CoreCoord& logical_core,
@@ -125,18 +129,18 @@ void create_kernel(
 
     for (const auto& [start_address, num_bytes] : addresses_to_clear) {
         std::vector<uint32_t> zero_vec((num_bytes / sizeof(uint32_t)), 0);
-        tt::tt_metal::detail::WriteToDeviceL1(device, logical_core, start_address, zero_vec);
+        tt::tt_metal::slow_dispatch::WriteToL1(mesh_device, logical_core, start_address, zero_vec);
     }
 }
 
 void create_mux_kernel(
-    const TestParams& test_params,
+    const TestParams& /*test_params*/,
     const MuxTestConfig& mux_test_config,
     const DrainerTestConfig& drainer_test_config,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_metal::Program& program_handle) {
-    auto mux_kernel_config = mux_test_config.mux_kernel_config;
-    auto drainer_kernel_config = drainer_test_config.drainer_kernel_config;
+    auto* mux_kernel_config = mux_test_config.mux_kernel_config;
+    auto* drainer_kernel_config = drainer_test_config.drainer_kernel_config;
     auto mux_logical_core = mux_test_config.mux_logical_core;
 
     // getting mux ct args like this will result in compilation error if fabric is not enabled
@@ -146,25 +150,15 @@ void create_mux_kernel(
 
     auto default_channel_type = tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL;
     size_t mux_status_address = mux_kernel_config->get_status_address();
-    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
-    std::vector<uint32_t> mux_ct_args = {
-        test_params.num_full_size_channels,
-        test_params.num_buffers_full_size_channel,
-        test_params.buffer_size_bytes_full_size_channel,
-        test_params.num_header_only_channels,
-        test_params.num_buffers_header_only_channel,
-        mux_status_address,
-        mux_kernel_config->get_termination_signal_address(),
-        mux_kernel_config->get_connection_info_address(default_channel_type, 0),
-        mux_kernel_config->get_connection_handshake_address(default_channel_type, 0),
-        mux_kernel_config->get_flow_control_address(default_channel_type, 0),
-        mux_kernel_config->get_channel_base_address(default_channel_type, 0),
-        mux_status_address + noc_address_padding_bytes,  // risky, could change if mux address map is updated
-        drainer_kernel_config->get_status_address(),
-        drainer_kernel_config->get_num_buffers(default_channel_type),
-        test_params.num_full_size_channel_iters,
-        test_params.num_iters_between_teardown_checks,
-        hal.get_programmable_core_type_index(tt::tt_metal::HalProgrammableCoreType::TENSIX)};
+
+    std::vector<uint32_t> mux_ct_args = mux_kernel_config->get_fabric_mux_compile_time_args();
+    // Point to the drainer's status address instead of the worker's status address
+    // The drainer's status address is used by the drainer to indicate which state it is in
+    // (i.e. setup, ready for traffic, done). This is needed by mux so mux doesn't send traffic
+    // before the drainer is ready to receive it.
+    mux_ct_args[11] = mux_status_address + noc_address_padding_bytes;
+    mux_ct_args[12] = drainer_kernel_config->get_status_address();
+    mux_ct_args[13] = drainer_kernel_config->get_num_buffers(default_channel_type);
 
     // semaphores needed to build connection with drainer core using the build_from_args API
     auto worker_teardown_semaphore_id = tt::tt_metal::CreateSemaphore(program_handle, mux_logical_core, 0);
@@ -172,7 +166,7 @@ void create_mux_kernel(
 
     auto memory_regions_to_clear = mux_kernel_config->get_memory_regions_to_clear();
     std::vector<uint32_t> memory_regions_to_clear_args;
-    memory_regions_to_clear_args.reserve(memory_regions_to_clear.size() * 2 + 1);
+    memory_regions_to_clear_args.reserve((memory_regions_to_clear.size() * 2) + 1);
     memory_regions_to_clear_args.push_back(static_cast<uint32_t>(memory_regions_to_clear.size()));
     for (const auto& [address, size] : memory_regions_to_clear) {
         memory_regions_to_clear_args.push_back(static_cast<uint32_t>(address));
@@ -194,10 +188,13 @@ void create_mux_kernel(
         .buffer_index_semaphore_id = drainer_kernel_config->get_buffer_index_address(drainer_channel_type, 0),
         .edm_direction = tt::tt_fabric::eth_chan_directions::EAST, /* ignored, direction */
     };
+    const auto device_id = mesh_device.get_device_ids()[0];
     std::vector<uint32_t> mux_fabric_connection_rt_args;
     tt::tt_fabric::append_worker_to_fabric_edm_sender_rt_args(
+        tt::tt_metal::MetalContext::instance().get_cluster(),
+        tt::tt_metal::MetalContext::instance().hal(),
         sender_worker_adapter_spec,
-        device->id(),
+        device_id,
         {mux_logical_core},
         worker_teardown_semaphore_id,
         worker_buffer_index_semaphore_id,
@@ -210,14 +207,15 @@ void create_mux_kernel(
 
     std::vector<std::pair<size_t, size_t>> addresses_to_clear = {};
     create_kernel(
-        device, program_handle, mux_kernel_src, mux_logical_core, mux_ct_args, mux_rt_args, addresses_to_clear);
+        mesh_device, program_handle, mux_kernel_src, mux_logical_core, mux_ct_args, mux_rt_args, addresses_to_clear);
 }
 
 void create_drainer_kernel(
     const DrainerTestConfig& drainer_test_config,
-    tt::tt_metal::IDevice* device,
-    tt::tt_metal::Program& program_handle) {
-    auto drainer_kernel_config = drainer_test_config.drainer_kernel_config;
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_metal::Program& program_handle,
+    CoreCoord mux_virtual_coord) {
+    auto* drainer_kernel_config = drainer_test_config.drainer_kernel_config;
     auto drainer_logical_core = drainer_test_config.drainer_logical_core;
     auto drainer_channel_type = tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL;
 
@@ -238,7 +236,7 @@ void create_drainer_kernel(
 
     auto memory_regions_to_clear = drainer_kernel_config->get_memory_regions_to_clear();
     std::vector<uint32_t> memory_regions_to_clear_args;
-    memory_regions_to_clear_args.reserve(memory_regions_to_clear.size() * 2 + 1);
+    memory_regions_to_clear_args.reserve((memory_regions_to_clear.size() * 2) + 1);
     memory_regions_to_clear_args.push_back(static_cast<uint32_t>(memory_regions_to_clear.size()));
     for (const auto& [address, size] : memory_regions_to_clear) {
         memory_regions_to_clear_args.push_back(static_cast<uint32_t>(address));
@@ -246,10 +244,12 @@ void create_drainer_kernel(
     }
 
     std::vector<uint32_t> drainer_rt_args = memory_regions_to_clear_args;
+    drainer_rt_args.push_back(mux_virtual_coord.x);
+    drainer_rt_args.push_back(mux_virtual_coord.y);
 
     std::vector<std::pair<size_t, size_t>> addresses_to_clear = {};
     create_kernel(
-        device,
+        mesh_device,
         program_handle,
         drainer_kernel_src,
         drainer_logical_core,
@@ -263,9 +263,9 @@ void create_worker_kernel(
     const WorkerTestConfig& worker_test_config,
     const MuxTestConfig& mux_test_config,
     const DrainerTestConfig& drainer_test_config,
-    tt::tt_metal::IDevice* device,
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_metal::Program& program_handle) {
-    auto mux_kernel_config = mux_test_config.mux_kernel_config;
+    auto* mux_kernel_config = mux_test_config.mux_kernel_config;
     auto channel_type = worker_test_config.channel_type;
     auto worker_id = worker_test_config.worker_id;
 
@@ -284,7 +284,7 @@ void create_worker_kernel(
         channel_type == tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL,
         mux_kernel_config->get_channel_credits_stream_id(channel_type, worker_id)};
 
-    auto worker_memory_map = worker_test_config.memory_map;
+    auto* worker_memory_map = worker_test_config.memory_map;
     std::vector<uint32_t> worker_rt_args = {
         test_params.num_packets,
         test_params.packet_payload_size_bytes,
@@ -317,7 +317,7 @@ void create_worker_kernel(
         std::make_pair(worker_memory_map->local_buffer_index_address, noc_address_padding_bytes)};
 
     create_kernel(
-        device,
+        mesh_device,
         program_handle,
         worker_kernel_src,
         worker_test_config.worker_logical_core,
@@ -327,9 +327,9 @@ void create_worker_kernel(
 }
 
 int main(int argc, char** argv) {
+    const char* tt_metal_home = std::getenv("TT_METAL_HOME");
     const std::string default_log_file_path =
-        std::string(std::getenv("TT_METAL_HOME")) + "/generated/fabric_mux_bandwidth_temp.txt";
-    const std::string default_test_name = "default_mux_ubench";
+        (tt_metal_home ? std::string(tt_metal_home) : std::string(".")) + "/generated/fabric_mux_bandwidth_temp.txt";
     const size_t default_num_full_size_channels = 8;
     const size_t default_num_header_only_channels = 0;
     const size_t default_num_buffers_full_size_channel = 8;
@@ -343,7 +343,6 @@ int main(int argc, char** argv) {
     TestParams test_params;
 
     std::string log_file_path = test_args::get_command_option(input_args, "--log_file", default_log_file_path);
-    std::string test_name = test_args::get_command_option(input_args, "--test_name", default_test_name);
     test_params.num_full_size_channels =
         test_args::get_command_option_uint32(input_args, "--num_full_size_channels", default_num_full_size_channels);
     test_params.num_header_only_channels = test_args::get_command_option_uint32(
@@ -368,31 +367,31 @@ int main(int argc, char** argv) {
         test_params.num_buffers_header_only_channel = default_num_buffers_header_only_channel;
     }
 
-    test_params.buffer_size_bytes_full_size_channel =
-        sizeof(tt::tt_fabric::PacketHeader) + test_params.packet_payload_size_bytes;
-    test_params.buffer_size_bytes_header_only_channel = sizeof(tt::tt_fabric::PacketHeader);
-
     tt::tt_fabric::SetFabricConfig(
         tt::tt_fabric::FabricConfig::FABRIC_1D, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
     auto num_devices = tt::tt_metal::GetNumAvailableDevices();
-    std::vector<chip_id_t> all_device_ids;
+    std::vector<tt::ChipId> all_device_ids;
     all_device_ids.reserve(num_devices);
     for (unsigned int id = 0; id < num_devices; id++) {
         all_device_ids.push_back(id);
     }
-    std::map<chip_id_t, tt::tt_metal::IDevice*> devices = tt::tt_metal::detail::CreateDevices(all_device_ids);
+    // for now, just use one MeshDevice for running benchmarks
+    auto mesh_device_map = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
+        all_device_ids,
+        DEFAULT_L1_SMALL_SIZE,
+        DEFAULT_TRACE_REGION_SIZE,
+        1 /* num_command_queues */,
+        tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config());
 
-    // for now, just use one device for running benchmarks
-    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
-    auto mesh_id = control_plane.get_user_physical_mesh_ids()[0];
-    chip_id_t logical_chip_id = 0;
-    auto physical_chip_id =
-        control_plane.get_physical_chip_id_from_fabric_node_id(tt::tt_fabric::FabricNodeId(mesh_id, logical_chip_id));
-    tt::tt_metal::IDevice* device = devices.at(physical_chip_id);
-    tt::tt_metal::Program program = tt::tt_metal::CreateProgram();
+    std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_device = mesh_device_map.at(0 /* chip_id */);
+    distributed::MeshCoordinate zero_coord = distributed::MeshCoordinate::zero_coordinate(mesh_device->shape().dims());
+    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+    tt::tt_metal::distributed::MeshWorkload mesh_workload;
+
+    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
 
     std::vector<CoreCoord> worker_logical_cores;
-    auto grid_size = device->compute_with_storage_grid_size();
+    auto grid_size = mesh_device->compute_with_storage_grid_size();
     for (auto i = 0; i < grid_size.x; i++) {
         for (auto j = 0; j < grid_size.y; j++) {
             worker_logical_cores.push_back(CoreCoord({i, j}));
@@ -404,16 +403,22 @@ int main(int argc, char** argv) {
     CoreCoord drainer_logical_core = worker_logical_cores[1];
 
     auto worker_cores_offset = grid_size.y;
-    auto core_range_virtual_start = device->worker_core_from_logical_core(worker_logical_cores[worker_cores_offset]);
-    auto core_range_virtual_end = device->worker_core_from_logical_core(worker_logical_cores.back());
+    auto core_range_virtual_start =
+        mesh_device->worker_core_from_logical_core(worker_logical_cores[worker_cores_offset]);
+    auto core_range_virtual_end = mesh_device->worker_core_from_logical_core(worker_logical_cores.back());
     uint32_t mcast_encoding = tt::tt_metal::MetalContext::instance().hal().noc_multicast_encoding(
         core_range_virtual_start.x, core_range_virtual_start.y, core_range_virtual_end.x, core_range_virtual_end.y);
     uint32_t num_mcast_dests = worker_logical_cores.size() - grid_size.y;
 
     const uint32_t l1_unreserved_base_address =
-        device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+        mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+
+    const auto packet_header_size = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
+    test_params.buffer_size_bytes_full_size_channel = packet_header_size + test_params.packet_payload_size_bytes;
+    test_params.buffer_size_bytes_header_only_channel = packet_header_size;
 
     auto mux_kernel_config = tt::tt_fabric::FabricMuxConfig(
+        *mesh_device,
         test_params.num_full_size_channels,
         test_params.num_header_only_channels,
         test_params.num_buffers_full_size_channel,
@@ -423,31 +428,32 @@ int main(int argc, char** argv) {
     MuxTestConfig mux_test_config = {
         .mux_kernel_config = &mux_kernel_config,
         .mux_logical_core = mux_logical_core,
-        .mux_virtual_core = device->worker_core_from_logical_core(mux_logical_core),
+        .mux_virtual_core = mesh_device->worker_core_from_logical_core(mux_logical_core),
     };
 
     auto drainer_kernel_config = tt::tt_fabric::FabricMuxConfig(
-        1,                                          /* num_full_size_channels */
-        0,                                          /* num_header_only_channels */
-        16,                                         /* num_buffers_full_size_channel */
-        8,                                          /* num_buffers_header_only_channel */
-        sizeof(tt::tt_fabric::PacketHeader) + 4096, /* buffer_size_bytes_full_size_channel (4K packet) */
+        *mesh_device,
+        1,                         /* num_full_size_channels */
+        0,                         /* num_header_only_channels */
+        16,                        /* num_buffers_full_size_channel */
+        8,                         /* num_buffers_header_only_channel */
+        packet_header_size + 4096, /* buffer_size_bytes_full_size_channel (4K packet) */
         l1_unreserved_base_address);
     DrainerTestConfig drainer_test_config = {
         .drainer_kernel_config = &drainer_kernel_config,
         .drainer_logical_core = drainer_logical_core,
-        .drainer_virtual_core = device->worker_core_from_logical_core(drainer_logical_core),
+        .drainer_virtual_core = mesh_device->worker_core_from_logical_core(drainer_logical_core),
     };
 
     auto worker_memory_map = create_worker_memory_map(l1_unreserved_base_address);
 
-    create_mux_kernel(test_params, mux_test_config, drainer_test_config, device, program);
+    create_mux_kernel(test_params, mux_test_config, drainer_test_config, *mesh_device, program);
 
-    create_drainer_kernel(drainer_test_config, device, program);
+    create_drainer_kernel(drainer_test_config, *mesh_device, program, mux_test_config.mux_virtual_core);
 
     // keep the receiver noc xy encoding same for all workers, wont matter since we are not committing any
     // packets into receiver's L1
-    CoreCoord default_receiver_virtual_core = device->worker_core_from_logical_core(worker_logical_cores.back());
+    CoreCoord default_receiver_virtual_core = mesh_device->worker_core_from_logical_core(worker_logical_cores.back());
     uint32_t default_receiver_noc_xy_encoding = tt::tt_metal::MetalContext::instance().hal().noc_xy_encoding(
         default_receiver_virtual_core.x, default_receiver_virtual_core.y);
 
@@ -465,7 +471,8 @@ int main(int argc, char** argv) {
             .mcast_encoding = i == 0 ? std::make_optional(mcast_encoding) : std::nullopt,
             .num_mcast_dests = i == 0 ? std::make_optional(num_mcast_dests) : std::nullopt,
         };
-        create_worker_kernel(test_params, worker_test_config, mux_test_config, drainer_test_config, device, program);
+        create_worker_kernel(
+            test_params, worker_test_config, mux_test_config, drainer_test_config, *mesh_device, program);
     }
 
     auto header_only_channel_worker_offset = worker_cores_offset + test_params.num_full_size_channels;
@@ -482,12 +489,14 @@ int main(int argc, char** argv) {
             .mcast_encoding = std::nullopt,
             .num_mcast_dests = std::nullopt,
         };
-        create_worker_kernel(test_params, worker_test_config, mux_test_config, drainer_test_config, device, program);
+        create_worker_kernel(
+            test_params, worker_test_config, mux_test_config, drainer_test_config, *mesh_device, program);
     }
 
     log_info(tt::LogTest, "Launching programs");
-    tt::tt_metal::CommandQueue& cq = device->command_queue();
-    tt::tt_metal::EnqueueProgram(cq, program, false);
+    auto& cq = mesh_device->mesh_command_queue(0);
+    mesh_workload.add_program(device_range, std::move(program));
+    distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
 
     log_info(tt::LogTest, "Waiting for workers to complete");
     size_t num_active_workers = test_params.num_full_size_channels + test_params.num_header_only_channels;
@@ -495,34 +504,29 @@ int main(int argc, char** argv) {
         CoreCoord core = worker_logical_cores[i];
         std::vector<uint32_t> worker_status(1, 0);
         while ((worker_status[0] & 0xFFFF) == 0) {
-            tt::tt_metal::detail::ReadFromDeviceL1(
-                device, core, worker_memory_map.test_results_address, 4, worker_status);
+            slow_dispatch::ReadFromL1(*mesh_device, core, worker_memory_map.test_results_address, 4, worker_status);
         }
     }
 
     log_info(tt::LogTest, "Workers done, terminating mux kernel");
-    std::vector<uint32_t> termiation_signal(1, tt::tt_fabric::TerminationSignal::IMMEDIATELY_TERMINATE);
-    tt::tt_metal::detail::WriteToDeviceL1(
-        device, mux_logical_core, mux_kernel_config.get_termination_signal_address(), termiation_signal);
+    std::vector<uint32_t> termination_signal(1, tt::tt_fabric::TerminationSignal::IMMEDIATELY_TERMINATE);
+    slow_dispatch::WriteToL1(
+        *mesh_device, mux_logical_core, mux_kernel_config.get_termination_signal_address(), termination_signal);
 
     log_info(tt::LogTest, "Waiting for mux kernel to terminate");
-    // need to wait before terminating driner core otherwise the mux kernel will hang while closing connection
+    // need to wait before terminating driver core otherwise the mux kernel will hang while closing connection
     std::vector<uint32_t> mux_status(1, 0);
     while (mux_status[0] != tt::tt_fabric::EDMStatus::TERMINATED) {
-        tt::tt_metal::detail::ReadFromDeviceL1(
-            device, mux_logical_core, mux_kernel_config.get_status_address(), 4, mux_status);
+        slow_dispatch::ReadFromL1(
+            *mesh_device, mux_logical_core, mux_kernel_config.get_status_address(), 4, mux_status);
     }
 
     log_info(tt::LogTest, "Terminating drainer kernel");
-    tt::tt_metal::detail::WriteToDeviceL1(
-        device, drainer_logical_core, drainer_kernel_config.get_termination_signal_address(), termiation_signal);
+    slow_dispatch::WriteToL1(
+        *mesh_device, drainer_logical_core, drainer_kernel_config.get_termination_signal_address(), termination_signal);
 
     log_info(tt::LogTest, "Waiting for programs");
-    tt::tt_metal::Finish(cq);
-
-    tt::tt_metal::detail::CloseDevices(devices);
-    tt::tt_fabric::SetFabricConfig(
-        tt::tt_fabric::FabricConfig::DISABLED, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
+    tt::tt_metal::distributed::Finish(cq);
 
     log_info(tt::LogTest, "Collecting results");
 
@@ -530,12 +534,18 @@ int main(int argc, char** argv) {
     for (size_t i = worker_cores_offset; i < worker_cores_offset + num_active_workers; i++) {
         CoreCoord core = worker_logical_cores[i];
         std::vector<uint32_t> worker_status;
-        tt::tt_metal::detail::ReadFromDeviceL1(
-            device, core, worker_memory_map.test_results_address, test_results_size_bytes, worker_status);
+        slow_dispatch::ReadFromL1(
+            *mesh_device, core, worker_memory_map.test_results_address, test_results_size_bytes, worker_status);
         uint64_t worker_cycles =
             (((uint64_t)worker_status[TT_FABRIC_CYCLES_INDEX + 1]) << 32) | worker_status[TT_FABRIC_CYCLES_INDEX];
         max_elapsed_cycles = std::max(max_elapsed_cycles, worker_cycles);
     }
+
+    for (auto& [_, unit_mesh_device] : mesh_device_map) {
+        unit_mesh_device->close();
+    }
+    tt::tt_fabric::SetFabricConfig(
+        tt::tt_fabric::FabricConfig::DISABLED, tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
 
     size_t total_bytes_sent =
         (test_params.num_full_size_channels * test_params.buffer_size_bytes_full_size_channel +

@@ -1,13 +1,15 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "view.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape_common.hpp"
+#include "ttnn/core.hpp"
 
-namespace ttnn::operations::data_movement {
+namespace ttnn {
 
-ttnn::Tensor ViewOperation::invoke(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
+ttnn::Tensor view(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
     auto tensor_shape = tensor.logical_shape();
     // First Case, No reshape Required
     if (tensor_shape == shape) {
@@ -40,12 +42,23 @@ ttnn::Tensor ViewOperation::invoke(const ttnn::Tensor& tensor, const ttnn::Shape
         "Invalid second last dims for TILED reshape, from {} to {}, use reshape instead\n",
         tensor_shape_second_last_dim,
         shape_second_last_dim);
+    // A TILE tensor padded past the next tile multiple has padding rows between its slices, which no view that changes
+    // the second-to-last dim can skip, so such a view would read padding as values.
+    TT_FATAL(
+        tensor_shape_second_last_dim == shape_second_last_dim ||
+            !operations::data_movement::detail::is_padded_past_next_tile(tensor),
+        "view can't change the second-to-last dimension of a TILE tensor padded past the next tile multiple, but "
+        "shape {} padded to {} would become {}",
+        tensor_shape,
+        tensor.padded_shape(),
+        shape);
     // Perform the View
-    return PerformView(tensor, shape, shape, tile_first_dim, tile_second_dim);
+    return operations::data_movement::PerformView(
+        tensor, shape, shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
 }
 
-ttnn::Tensor ViewOperation::invoke(const ttnn::Tensor& tensor, tt::stl::Span<const int32_t> shape_vector) {
-    return invoke(tensor, tt::tt_metal::infer_dims_for_reshape(tensor, shape_vector));
+ttnn::Tensor view(const ttnn::Tensor& tensor, ttsl::Span<const int32_t> shape_vector) {
+    return ttnn::view(tensor, operations::data_movement::detail::infer_dims_for_reshape(tensor, shape_vector));
 }
 
-}  // namespace ttnn::operations::data_movement
+}  // namespace ttnn

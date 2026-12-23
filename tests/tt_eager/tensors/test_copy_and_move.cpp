@@ -1,42 +1,39 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <boost/move/utility_core.hpp>
-#include <errno.h>
+#include <cerrno>
 #include <fmt/base.h>
-#include <stdint.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <cstdint>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <cstring>
 #include <exception>
 #include <utility>
 
-#include <tt-metalium/assert.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/shape.hpp>
-#include "ttnn/cpp/ttnn/operations/creation.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/reshape/view.hpp"
-#include "ttnn/decorators.hpp"
+#include <tt-metalium/vocabulary/shape.hpp>
+#include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/functions.hpp"
-#include "ttnn/tensor/enum_types.hpp"
 #include "ttnn/tensor/host_buffer/functions.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/storage.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
 
-namespace tt {
-namespace tt_metal {
+namespace tt::tt_metal {
 class IDevice;
-}  // namespace tt_metal
-}  // namespace tt
+}  // namespace tt::tt_metal
 
 using namespace tt;
 using namespace tt_metal;
+using ttnn::StorageType;
+using ttnn::Tensor;
 using namespace constants;
 
 void test_tensor_copy_semantics(distributed::MeshDevice* device) {
@@ -121,7 +118,7 @@ void test_tensor_move_semantics(distributed::MeshDevice* device) {
                        DataType::BFLOAT16,
                        Layout::TILE)
                        .to_device(device);
-    auto og_buffer_a = dev_a.buffer();
+    auto* og_buffer_a = dev_a.buffer();
     Tensor dev_a_copy = std::move(dev_a);
     TT_FATAL(dev_a_copy.buffer() == og_buffer_a, "Test Failed");
     auto dev_a_copy_on_host = dev_a_copy.cpu();
@@ -162,7 +159,7 @@ void test_tensor_move_semantics(distributed::MeshDevice* device) {
     // dev tensor updated with dev tensor copy assignment
     auto random_tensor_five = ttnn::random::uniform(bfloat16(-1.0f), bfloat16(1.0f), single_tile_shape);
     auto bfloat_data_five = host_buffer::get_as<bfloat16>(random_tensor_five);
-    Tensor dev_b = random_tensor_four.to_device(device);
+    Tensor dev_b = random_tensor_five.to_device(device);
     Tensor dev_b_copy = dev_e_copy.to_device(device);
     dev_b_copy = std::move(dev_b);
     TT_FATAL(dev_b_copy.storage_type() == StorageType::DEVICE, "Test Failed");
@@ -220,12 +217,11 @@ void test_tensor_deallocate_and_close_device(distributed::MeshDevice* device) {
 
     // dev tensor allocate, deallocate, reallocate same address DRAM
     Tensor dev_a = ttnn::random::random(single_tile_shape).to_layout(Layout::TILE).to_device(device, dram_mem_config);
-    uint32_t address_a = dev_a.buffer()->address();
     device->close();
     dev_a.deallocate();
 }
 
-int main(int argc, char** argv) {
+int main() {
     bool pass = true;
 
     try {

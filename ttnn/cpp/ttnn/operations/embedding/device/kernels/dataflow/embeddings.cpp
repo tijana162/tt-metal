@@ -1,69 +1,140 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "ttnn/operations/embedding/device/kernels/dataflow/embeddings_common.hpp"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const std::uint32_t input_buffer_src_addr = get_arg_val<uint32_t>(0);
-    const std::uint32_t weight_buffer_src_addr = get_arg_val<uint32_t>(1);
-    const std::uint32_t batch_offset = get_arg_val<uint32_t>(2);
-    const std::uint32_t weights_offset = get_arg_val<uint32_t>(3);
-    const std::uint32_t num_rows = get_arg_val<uint32_t>(4);
+    Noc noc;
 
-    const std::uint32_t index_idx = get_arg_val<uint32_t>(5);
+    const std::uint32_t batch_offset = get_arg(args::batch_offset);
+    const std::uint32_t weights_offset = get_arg(args::weights_offset);
+    const std::uint32_t num_rows = get_arg(args::num_rows);
 
-    constexpr uint32_t cb_id_in0 = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_id_in1 = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_id_in2 = get_compile_time_arg_val(2);
+    const std::uint32_t index_idx = get_arg(args::index_idx);
 
-    constexpr bool input_in_dram = get_compile_time_arg_val(3) == 1;
-    constexpr uint32_t input_page_size = get_compile_time_arg_val(4);
-    const auto input = get_interleaved_addr_gen<input_in_dram, input_page_size>(input_buffer_src_addr);
+    constexpr uint32_t input_page_size = get_arg(args::input_page_size);
+    constexpr uint32_t weight_stick_size = get_arg(args::weight_stick_size);
 
-    constexpr bool weight_in_dram = get_compile_time_arg_val(5) == 1;
-    constexpr uint32_t weight_stick_size = get_compile_time_arg_val(6);
-    const auto weights = get_interleaved_addr_gen<weight_in_dram, weight_stick_size>(weight_buffer_src_addr);
+    constexpr uint32_t rows_per_block = get_arg(args::rows_per_block);  // Input elems per block
+    constexpr uint32_t input_block_size_bytes = get_arg(args::input_block_size_bytes);
 
-    constexpr uint32_t rows_per_block = get_compile_time_arg_val(7);
-    constexpr uint32_t input_block_size_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t chunk_size = get_arg(args::chunk_size);
+    constexpr uint32_t num_chunks = get_arg(args::num_chunks);
+    constexpr uint32_t last_chunk_size = get_arg(args::last_chunk_size);
 
-    prepare_local_cache(cb_id_in2, weights, weight_stick_size, /*pad_token_arg_idx=*/6);
+    const auto input = TensorAccessor(tensor::input);
+    const auto weights = TensorAccessor(tensor::weights);
 
-    cb_reserve_back(cb_id_in1, 1);
-    uint32_t input_l1_addr = get_write_ptr(cb_id_in1);
-    volatile tt_l1_ptr input_token_t* input_l1_ptr = reinterpret_cast<volatile tt_l1_ptr input_token_t*>(input_l1_addr);
+    // The local weight cache exists only for the embeddings types that serve some weight rows out of
+    // local SRAM, so it is bound (and named) only on those builds.
+#if defined PADDED
+    prepare_local_cache(noc, scratch::local_cache, weights, weight_stick_size, get_arg(args::pad_token));
+#elif defined BINARY
+    prepare_local_cache(noc, scratch::local_cache, weights, weight_stick_size);
+#endif
 
-    uint32_t curr_row = batch_offset;
-    uint32_t offset = weights_offset;
+#ifdef OUTPUT_SHARDED
+    // The output is sharded: this reader writes the weight sticks it gathers straight into its own
+    // output shard, one chunk_size-strided row after another (the host checks they fit).
+    static_assert(num_chunks == 1, "the host never chunks the rows of a sharded output");
+    LocalTensorAccessor<uint8_t> out_shard(tensor::out_shard);
+    uint32_t out_offset = 0;  // byte offset of the next row in the shard
+#else
+    // dfb_in0 stages the weight sticks this reader gathers; a writer kernel drains it to the output
+    // tensor.
+    DataflowBuffer dfb_in0(dfb::in0);
+#endif
+    // The index scratch is this reader's private page for the block of indices it is working through:
+    // the NoC reads into it via the scratchpad object and the RISC reads the indices back.
+    Scratchpad<volatile input_token_t> index_scratch(scratch::in1);
+
+    uint32_t curr_row = batch_offset;  // Number of pages/rows we have read from input so far
+    uint32_t offset = weights_offset;  // Which input elem we are on (bytes offset from start of row)
     uint32_t index = index_idx;
+    uint32_t input_elem_size_bytes = input_block_size_bytes / rows_per_block;
+
+#if !defined PADDED && !defined BINARY && !defined OUTPUT_SHARDED
+    // Consecutive equal tokens (token_type_ids of a single-segment batch are all 0, repeated padding) would all
+    // fetch the same weight page from one DRAM bank; copy the row already staged for the previous token instead.
+    // This relies on three facts about dfb_in0: (1) this reader is its only producer, (2) the writer only reads it,
+    // and (3) it is a FIFO ring (two slots whenever the core has more than one row, see
+    // embeddings_rm_program_factory.cpp), so the previous token's slot keeps its row, even after push_back, until
+    // the ring wraps and this reader reserves that slot again.
+    CoreLocalMem<uint8_t> prev_mem(static_cast<uint8_t*>(nullptr));
+    input_token_t prev_token = 0;
+    bool have_prev = false;
+#endif
 
     bool read_indices = true;
     for (uint32_t i = 0; i < num_rows; ++i) {
         if (read_indices) {
-            uint64_t noc_input_src_addr = get_noc_addr(curr_row, input) + offset;
-            noc_async_read(noc_input_src_addr, input_l1_addr, input_block_size_bytes);
-            noc_async_read_barrier();
+            noc.async_read(
+                input, index_scratch, input_block_size_bytes, {.page_id = curr_row, .offset_bytes = offset}, {});
+            noc.async_read_barrier();
             read_indices = false;
         }
-        cb_reserve_back(cb_id_in0, 1);
-        uint32_t l1_write_addr = get_write_ptr(cb_id_in0);
-        input_token_t token = input_l1_ptr[index];
-        uint64_t src_noc_addr = get_token_noc_addr(token, weights);
-        noc_async_read<weight_stick_size>(src_noc_addr, l1_write_addr, weight_stick_size);
-        noc_async_read_barrier();
-        cb_push_back(cb_id_in0, 1);
+        input_token_t token;
+        {
+            // The NoC rewrites this scratchpad with each new index block, so on Quasar the DM core's L2
+            // may still hold the previous block; scoped_lock invalidates the line before the read.
+            // No-op on WH/BH.
+            auto index_lock = index_scratch.scoped_lock(index, 1);
+            token = index_scratch[index];
+        }
+
+        for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
+#ifdef OUTPUT_SHARDED
+            const CoreLocalMem<uint8_t> l1_write_mem = out_shard.local_mem() + out_offset;
+#else
+            dfb_in0.reserve_back(1);
+            const CoreLocalMem<uint8_t> l1_write_mem(dfb_in0.get_write_ptr());
+#endif
+            uint32_t current_chunk_size = (chunk < num_chunks - 1) ? chunk_size : last_chunk_size;
+            uint32_t chunk_offset = chunk * chunk_size;
+#if !defined PADDED && !defined BINARY && !defined OUTPUT_SHARDED
+            if (num_chunks == 1 && have_prev && token == prev_token) {
+                // With a single staging slot the reserve returns the same slot, which already holds the row.
+                if (!(prev_mem == l1_write_mem)) {
+                    noc.async_read(prev_mem, l1_write_mem, current_chunk_size, {.offset_bytes = 0}, {});
+                }
+            } else {
+                read_token_async(noc, token, weights, l1_write_mem, current_chunk_size, chunk_offset);
+            }
+            prev_mem = l1_write_mem;
+            prev_token = token;
+            have_prev = true;
+#else
+            read_token_async(noc, token, weights, l1_write_mem, current_chunk_size, chunk_offset);
+#endif
+            noc.async_read_barrier();
+#ifdef OUTPUT_SHARDED
+            out_offset += chunk_size;
+#else
+            dfb_in0.push_back(1);
+#endif
+        }
 
         index++;
-        if (index == rows_per_block) {
-            index = 0;
-            read_indices = true;
+        uint32_t total_bytes_into_page = offset + index * input_elem_size_bytes;
+        bool end_of_block = index == rows_per_block;
+        bool end_of_page = total_bytes_into_page == input_page_size;
+        if (end_of_block || end_of_page) {
             offset += input_block_size_bytes;
-            if (offset == input_page_size) {
+            if (end_of_page) {
                 offset = 0;
                 curr_row++;
             }
+            index = 0;
+            read_indices = true;
         }
     }
 }

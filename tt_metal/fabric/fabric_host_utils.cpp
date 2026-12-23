@@ -1,89 +1,133 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "control_plane.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric_host_utils.hpp"
 
-#include <tt-metalium/fabric.hpp>
-#include <tt-metalium/fabric_edm_types.hpp>
-#include <tt-metalium/fabric_types.hpp>
-#include <tt-metalium/assert.hpp>
-#include <magic_enum/magic_enum.hpp>
-#include <umd/device/types/cluster_descriptor_types.h>  // chip_id_t
-#include <tt-metalium/metal_soc_descriptor.h>
-#include "impl/context/metal_context.hpp"
-#include <tt-metalium/erisc_datamover_builder.hpp>
-#include <set>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include <tt_stl/assert.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include <vector>
 #include <algorithm>
-#include "fabric/hw/inc/fabric_routing_mode.h"
-#include "fabric_context.hpp"
-#include <queue>
+#include <cctype>
+#include <cstring>
 #include <unordered_map>
-#include <unordered_set>
+#include <set>
+#include <filesystem>
+#include <fstream>
+#include <fmt/format.h>
+#include <yaml-cpp/yaml.h>
+#include <tt-logger/tt-logger.hpp>
+#include <llrt/tt_cluster.hpp>
+#include "dispatch/kernel_config/relay_mux.hpp"
 
 namespace tt::tt_fabric {
+
+namespace {
+
+// The export key is the machine name. Ranks that share a machine already share it; the MPI rank on
+// each chip is what separates them.
+HostName hostname_for_mapping_export(const HostName& hostname, bool /*mock_enabled*/) { return hostname; }
+
+// yaml-cpp does not terminate a document. Files copied into the repo as goldens are rejected by
+// pre-commit's end-of-file-fixer without a trailing newline.
+void write_yaml_document(std::ostream& out, const YAML::Emitter& emitter) {
+    const char* text = emitter.c_str();
+    out << text;
+    if (emitter.size() == 0 || text[emitter.size() - 1] != '\n') {
+        out << '\n';
+    }
+}
+
+}  // namespace
 
 bool is_tt_fabric_config(tt::tt_fabric::FabricConfig fabric_config) {
     return is_1d_fabric_config(fabric_config) || is_2d_fabric_config(fabric_config);
 }
 
-uint32_t get_sender_channel_count(tt::tt_fabric::Topology topology) {
-    if (topology == Topology::Mesh) {
-        return FabricEriscDatamoverConfig::num_sender_channels_2d;
-    } else {
-        return FabricEriscDatamoverConfig::num_sender_channels_1d;
+FabricType get_fabric_type(tt::tt_fabric::FabricConfig fabric_config, bool is_ubb_galaxy) {
+    switch (fabric_config) {
+        // Issue: 32146, Special case for T3k WH devices to use Mesh fabric type instead of Torus_XY
+        // WH T3K currently do not support Torus_XY fabric type, because they do not have wrapping connections.
+        // If you want to use 1D Ring on t3k please use 1x8 MGD.
+        case tt::tt_fabric::FabricConfig::FABRIC_1D_NEIGHBOR_EXCHANGE:
+        case tt::tt_fabric::FabricConfig::FABRIC_1D_RING: {
+            if (is_ubb_galaxy) {
+                return FabricType::TORUS_XY;
+            }
+            return FabricType::MESH;
+        }
+        case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X: return FabricType::TORUS_X;
+        case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y: return FabricType::TORUS_Y;
+        case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY: return FabricType::TORUS_XY;
+        default: return FabricType::MESH;
     }
 }
 
-uint32_t get_downstream_edm_count(tt::tt_fabric::Topology topology) {
-    if (topology == Topology::Mesh) {
-        return FabricEriscDatamoverConfig::num_downstream_edms_2d;
-    } else {
-        return FabricEriscDatamoverConfig::num_downstream_edms;
+bool requires_more_connectivity(FabricType requested_type, FabricType available_type, const MeshShape& mesh_shape) {
+    for (uint32_t axis = 0; axis < 2; ++axis) {
+        if (has_genuine_torus_axis(requested_type, mesh_shape, axis) &&
+            !has_genuine_torus_axis(available_type, mesh_shape, axis)) {
+            return true;
+        }
     }
+    return false;
 }
 
-FabricType get_fabric_type(tt::tt_fabric::FabricConfig fabric_config, tt::tt_metal::ClusterType cluster_type) {
-    if (cluster_type == tt::tt_metal::ClusterType::GALAXY &&
-        fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING) {
-        return FabricType::TORUS_XY;
+uint32_t compute_max_1d_hops(const std::vector<MeshShape>& mesh_shapes) {
+    if (mesh_shapes.empty()) {
+        return 0;
     }
-    return FabricType::MESH;
+
+    uint32_t max_dimension = 0;
+    for (const auto& shape : mesh_shapes) {
+        // For 1D routing, find the maximum dimension (either rows or cols)
+        // Hops = max_dimension - 1 (e.g., 8 chips in a line = 7 hops)
+        uint32_t rows = shape[0];
+        uint32_t cols = shape[1];
+        uint32_t mesh_max_dim = std::max(rows, cols);
+        max_dimension = std::max(max_dimension, mesh_max_dim);
+    }
+
+    return (max_dimension > 0) ? (max_dimension - 1) : 0;
+}
+
+uint32_t compute_max_2d_hops(const std::vector<MeshShape>& mesh_shapes) {
+    if (mesh_shapes.empty()) {
+        return 0;
+    }
+
+    uint32_t max_hops = 0;
+    for (const auto& shape : mesh_shapes) {
+        // For 2D routing, compute Manhattan distance from corner to corner
+        // Hops = (rows - 1) + (cols - 1)
+        uint32_t rows = shape[0];
+        uint32_t cols = shape[1];
+        uint32_t mesh_hops = (rows - 1) + (cols - 1);
+        max_hops = std::max(max_hops, mesh_hops);
+    }
+
+    return max_hops;
 }
 
 std::vector<uint32_t> get_forwarding_link_indices_in_direction(
-    const FabricNodeId& src_fabric_node_id, const FabricNodeId& dst_fabric_node_id, RoutingDirection direction) {
-    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
-    const bool is_2d_fabric = control_plane.get_fabric_context().get_fabric_topology() == Topology::Mesh;
-
+    const ControlPlane& control_plane,
+    const FabricNodeId& src_fabric_node_id,
+    const FabricNodeId& dst_fabric_node_id,
+    RoutingDirection direction) {
     const std::vector<chan_id_t>& fabric_channels =
         control_plane.get_active_fabric_eth_channels_in_direction(src_fabric_node_id, direction);
 
     // the subset of routers that support forwarding b/w those chips
     std::vector<chan_id_t> forwarding_channels;
-    if (is_2d_fabric) {
-        forwarding_channels =
-            control_plane.get_forwarding_eth_chans_to_chip(src_fabric_node_id, dst_fabric_node_id, direction);
-    } else {
-        const auto src_chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(src_fabric_node_id);
-        const auto dst_chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(dst_fabric_node_id);
-        // for 1D check if each port has an active connection to the dst_chip_id
-        const auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
-        const auto& soc_desc = cluster.get_soc_desc(src_chip_id);
-
-        for (const auto& channel : fabric_channels) {
-            const auto eth_core = soc_desc.get_eth_core_for_channel(channel, CoordSystem::LOGICAL);
-            auto [connected_chip_id, connected_eth_core] =
-                cluster.get_connected_ethernet_core(std::make_tuple(src_chip_id, CoreCoord{eth_core.x, eth_core.y}));
-            if (connected_chip_id == dst_chip_id) {
-                forwarding_channels.push_back(channel);
-            }
-        }
-    }
+    forwarding_channels =
+        control_plane.get_forwarding_eth_chans_to_chip(src_fabric_node_id, dst_fabric_node_id, direction);
 
     std::vector<uint32_t> link_indices;
+    link_indices.reserve(forwarding_channels.size());
     for (uint32_t i = 0; i < fabric_channels.size(); i++) {
         if (std::find(forwarding_channels.begin(), forwarding_channels.end(), fabric_channels[i]) !=
             forwarding_channels.end()) {
@@ -94,369 +138,325 @@ std::vector<uint32_t> get_forwarding_link_indices_in_direction(
     return link_indices;
 }
 
-void set_routing_mode(uint16_t routing_mode) {
-    // override for forced routing mode
-    if (routing_mode == ROUTING_MODE_UNDEFINED) {
-        return;
+std::vector<uint32_t> get_forwarding_link_indices(
+    const ControlPlane& control_plane, const FabricNodeId& src_fabric_node_id, const FabricNodeId& dst_fabric_node_id) {
+    // find the forwarding direction b/w src and dest chip
+    const auto forwarding_direction = control_plane.get_forwarding_direction(src_fabric_node_id, dst_fabric_node_id);
+    if (!forwarding_direction.has_value()) {
+        return {};
     }
 
-    // Validate dimension flags are orthogonal (only one can be set)
-    TT_FATAL(
-        __builtin_popcount(routing_mode & (ROUTING_MODE_1D | ROUTING_MODE_2D | ROUTING_MODE_3D)) == 1,
-        "Only one dimension mode (1D, 2D, 3D) can be active at once");
-
-    // Validate topology flags are orthogonal
-    TT_FATAL(
-        __builtin_popcount(
-            routing_mode & (ROUTING_MODE_RING | ROUTING_MODE_LINE | ROUTING_MODE_MESH | ROUTING_MODE_TORUS)) == 1,
-        "Only one topology mode (RING, LINE, MESH, TORUS) can be active at once");
-
-    // Validate push/pull flags are orthogonal
-    TT_FATAL(
-        __builtin_popcount(routing_mode & (ROUTING_MODE_PUSH | ROUTING_MODE_PULL)) <= 1,
-        "PUSH and PULL routing modes cannot be used together");
-
-    // Validate push/pull flags are only for 2D
-    TT_FATAL(
-        !(routing_mode & (ROUTING_MODE_PUSH | ROUTING_MODE_PULL)) || (routing_mode & ROUTING_MODE_2D),
-        "PUSH and PULL routing modes can only be used with 2D topology");
-
-    // Validate 1D can't be used with MESH or TORUS
-    TT_FATAL(
-        !(routing_mode & ROUTING_MODE_1D) || !(routing_mode & (ROUTING_MODE_MESH | ROUTING_MODE_TORUS)),
-        "1D routing mode cannot be combined with MESH or TORUS topology");
-
-    // Validate 2D can't be used with LINE or RING
-    TT_FATAL(
-        !(routing_mode & ROUTING_MODE_2D) || !(routing_mode & (ROUTING_MODE_LINE | ROUTING_MODE_RING)),
-        "2D routing mode cannot be combined with LINE or RING topology");
-
-    auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
-    control_plane.set_routing_mode(routing_mode);
+    return get_forwarding_link_indices_in_direction(
+        control_plane, src_fabric_node_id, dst_fabric_node_id, forwarding_direction.value());
 }
 
-void set_routing_mode(Topology topology, tt::tt_fabric::FabricConfig fabric_config, uint32_t dimension /*, take more*/) {
-    // TODO: take more parameters to set detail routing mode
-    TT_FATAL(
-        dimension == 1 || dimension == 2 || dimension == 3,
-        "Invalid dimension {}. Supported dimensions are 1, 2, or 3",
-        dimension);
-
-    uint16_t mode = (dimension == 3 ? ROUTING_MODE_3D : 0);
-    if (topology == Topology::Ring) {
-        mode |= (ROUTING_MODE_1D | ROUTING_MODE_RING);
-    } else if (topology == Topology::Linear) {
-        mode |= (ROUTING_MODE_1D | ROUTING_MODE_LINE);
-    } else if (topology == Topology::Mesh) {
-        mode |= (ROUTING_MODE_2D | ROUTING_MODE_MESH);
+std::map<ChipId, std::set<chan_id_t>> get_remote_transfer_dispatch_channels(
+    const ControlPlane& control_plane, const tt::Cluster& cluster) {
+    std::map<ChipId, std::set<chan_id_t>> dispatch_chans_per_mmio_chip;
+    if (cluster.arch() != tt::ARCH::WORMHOLE_B0 || cluster.is_galaxy_cluster()) {
+        return dispatch_chans_per_mmio_chip;
     }
-    if (fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_DYNAMIC) {
-        mode |= ROUTING_MODE_DYNAMIC;
-    } else {
-        mode |= ROUTING_MODE_LOW_LATENCY;
+    // Only chips this host's fabric mesh uses. The mesh can be smaller than the physical cluster, and looking up a chip
+    // outside it is fatal on silicon.
+    std::unordered_map<ChipId, FabricNodeId> local_fabric_nodes;
+    for (const auto& [fabric_node, physical_chip] :
+         control_plane.get_topology_mapper().get_local_logical_mesh_chip_id_to_physical_chip_id_mapping()) {
+        local_fabric_nodes.emplace(physical_chip, fabric_node);
     }
-    set_routing_mode(mode);
-}
-
-void get_optimal_noc_for_edm(
-    tt::tt_fabric::FabricEriscDatamoverBuilder& edm_builder1,
-    tt::tt_fabric::FabricEriscDatamoverBuilder& edm_builder2,
-    const uint32_t num_links,
-    const tt_fabric::Topology topology) {
-    constexpr uint32_t ring_noc_selection_link_threshold = 3;
-    constexpr uint32_t line_noc_selection_link_threshold = 2;
-    bool enable_noc_selection_opt = false;
-    if (topology == tt_fabric::Topology::Ring) {
-        enable_noc_selection_opt =
-            (num_links > ring_noc_selection_link_threshold) && (edm_builder1.my_noc_y != edm_builder2.my_noc_y);
-    } else {
-        enable_noc_selection_opt =
-            (num_links > line_noc_selection_link_threshold) && (edm_builder1.my_noc_y != edm_builder2.my_noc_y);
-    }
-    log_debug(
-        tt::LogTest,
-        "Fabric MeshId {} ChipId {} edm_builder1 {} {} is connecting to edm_builder2 {} {} num links {}",
-        *(edm_builder1.local_fabric_node_id.mesh_id),
-        edm_builder1.local_fabric_node_id.chip_id,
-        edm_builder1.my_noc_x,
-        edm_builder1.my_noc_y,
-        edm_builder2.my_noc_x,
-        edm_builder2.my_noc_y,
-        num_links);
-
-    if (enable_noc_selection_opt) {
-        if (edm_builder1.my_noc_x < edm_builder2.my_noc_x) {
-            for (uint32_t i = 0; i < edm_builder1.config.num_receiver_channels; i++) {
-                edm_builder1.config.receiver_channel_forwarding_noc_ids[i] = 0;
-                edm_builder2.config.receiver_channel_forwarding_noc_ids[i] = 1;
-            }
-            for (uint32_t i = 0; i < edm_builder1.config.num_receiver_channels; i++) {
-                edm_builder1.config.receiver_channel_local_write_noc_ids[i] = 1;
-                edm_builder2.config.receiver_channel_local_write_noc_ids[i] = 1;
-            }
-            for (uint32_t i = 0; i < edm_builder1.config.num_sender_channels; i++) {
-                edm_builder1.config.sender_channel_ack_noc_ids[i] = 1;
-                edm_builder2.config.sender_channel_ack_noc_ids[i] = 0;
-            }
-        } else if (edm_builder1.my_noc_x > edm_builder2.my_noc_x) {
-            for (uint32_t i = 0; i < edm_builder1.config.num_receiver_channels; i++) {
-                edm_builder1.config.receiver_channel_forwarding_noc_ids[i] = 1;
-                edm_builder2.config.receiver_channel_forwarding_noc_ids[i] = 0;
-            }
-            for (uint32_t i = 0; i < edm_builder1.config.num_receiver_channels; i++) {
-                edm_builder1.config.receiver_channel_local_write_noc_ids[i] = 1;
-                edm_builder2.config.receiver_channel_local_write_noc_ids[i] = 1;
-            }
-            for (uint32_t i = 0; i < edm_builder1.config.num_sender_channels; i++) {
-                edm_builder1.config.sender_channel_ack_noc_ids[i] = 0;
-                edm_builder2.config.sender_channel_ack_noc_ids[i] = 1;
-            }
-        }
-    }
-}
-
-IntraMeshAdjacencyMap build_mesh_adjacency_map(
-    const std::set<chip_id_t>& user_chip_ids,
-    const tt::tt_metal::distributed::MeshShape& mesh_shape,
-    std::function<std::vector<chip_id_t>(chip_id_t)> get_adjacent_chips_func,
-    std::optional<chip_id_t> start_chip_id /* = std::nullopt */) {
-    constexpr size_t CORNER_1D_ADJACENT_CHIPS = 1;
-    constexpr size_t CORNER_ADJACENT_CHIPS = 2;
-    constexpr size_t EDGE_ADJACENT_CHIPS = 3;
-    IntraMeshAdjacencyMap topology_info;
-
-    // Store mesh dimensions in topology info
-    topology_info.ns_size = mesh_shape[0];
-    topology_info.ew_size = mesh_shape[1];
-
-    // Determine the starting chip ID for BFS (use first chip from mesh container unless specified)
-    chip_id_t chip_0 = start_chip_id.has_value() ? *start_chip_id : *user_chip_ids.begin();
-
-    // BFS to populate mesh of chips based on adjacency from chip 0
-    std::queue<chip_id_t> chip_queue;
-    std::unordered_set<chip_id_t> visited_chips;
-    chip_queue.push(chip_0);
-    visited_chips.insert(chip_0);
-
-    bool is_1d_mesh = (topology_info.ns_size == 1) || (topology_info.ew_size == 1);
-
-    while (!chip_queue.empty()) {
-        chip_id_t current_chip = chip_queue.front();
-        chip_queue.pop();
-
-        // Get adjacent chips using the provided adjacency function
-        std::vector<chip_id_t> adjacent_chips = get_adjacent_chips_func(current_chip);
-        // Count neighbours: CORNER_ADJACENT_CHIPS → corner, EDGE_ADJACENT_CHIPS → edge, INTERIOR_ADJACENT_CHIPS →
-        // interior (we treat only links with ≥ num_ports_per_side lanes as neighbours)
-        bool is_corner = false;
-
-        if (is_1d_mesh) {
-            // For 1D meshes, corners have exactly 1 adjacent chip (endpoints)
-            is_corner = (adjacent_chips.size() == CORNER_1D_ADJACENT_CHIPS);
-        } else {
-            // For 2D meshes, corners have exactly 2 adjacent chips
-            is_corner = (adjacent_chips.size() == CORNER_ADJACENT_CHIPS);
-        }
-
-        if (is_corner) {
-            // NOTE: First one added is the corner closest to chip 0
-            //       this will be the pinned nw corner
-            topology_info.corners.push_back(current_chip);
-        } else if (adjacent_chips.size() == EDGE_ADJACENT_CHIPS) {
-            topology_info.edges.push_back(current_chip);
-        }
-
-        for (const auto& adjacent_chip : adjacent_chips) {
-            // Add chip to adjacent chips map
-            topology_info.adjacency_map[current_chip].push_back(adjacent_chip);
-
-            if (visited_chips.find(adjacent_chip) != visited_chips.end()) {
-                continue;
-            }
-
-            // Add chip to queue and visited next set
-            chip_queue.push(adjacent_chip);
-            visited_chips.insert(adjacent_chip);
-        }
-    }
-
-    return topology_info;
-}
-
-// Computes BFS distance map from a start chip to all reachable chips using the provided adjacency map.
-std::unordered_map<chip_id_t, std::uint32_t> compute_distances(
-    chip_id_t start_chip, const std::unordered_map<chip_id_t, std::vector<chip_id_t>>& adjacency_map) {
-    std::unordered_map<chip_id_t, std::uint32_t> dist;
-    std::queue<chip_id_t> q;
-    dist[start_chip] = 0;
-    q.push(start_chip);
-
-    while (!q.empty()) {
-        auto cur = q.front();
-        q.pop();
-
-        auto it = adjacency_map.find(cur);
-        if (it != adjacency_map.end()) {
-            for (auto nbr : it->second) {
-                if (dist.find(nbr) == dist.end()) {
-                    dist[nbr] = dist.at(cur) + 1;
-                    q.push(nbr);
-                }
-            }
-        }
-    }
-    return dist;
-}
-
-std::vector<chip_id_t> convert_1d_mesh_adjacency_to_row_major_vector(const IntraMeshAdjacencyMap& topology_info) {
-    // For 1D meshes, we expect exactly 2 corners (the endpoints)
-    TT_FATAL(
-        topology_info.corners.size() == 2, "Expected 2 corners for 1D mesh, got {}.", topology_info.corners.size());
-
-    std::vector<chip_id_t> physical_chip_ids(topology_info.ns_size * topology_info.ew_size);
-    std::fill(physical_chip_ids.begin(), physical_chip_ids.end(), static_cast<chip_id_t>(-1));
-
-    // Place the first corner (closest to chip 0) at index 0
-    chip_id_t first_corner = topology_info.corners[0];
-    physical_chip_ids[0] = first_corner;
-
-    // Place the second corner at the last index
-    chip_id_t second_corner = topology_info.corners[1];
-    physical_chip_ids[physical_chip_ids.size() - 1] = second_corner;
-
-    // Fill in the middle chips using BFS distances
-    auto dist_from_first = compute_distances(first_corner, topology_info.adjacency_map);
-
-    for (const auto& [chip, distance] : dist_from_first) {
-        if (chip != first_corner && chip != second_corner) {
-            // For 1D mesh, distance directly corresponds to the index
-            size_t idx = static_cast<size_t>(distance);
-            TT_FATAL(idx < physical_chip_ids.size(), "Index {} out of bounds for 1D mesh.", idx);
-            TT_FATAL(physical_chip_ids[idx] == static_cast<chip_id_t>(-1), "Duplicate mapping at index {}.", idx);
-            physical_chip_ids[idx] = chip;
-        }
-    }
-
-    // Verify all chips are mapped
-    for (std::uint32_t i = 0; i < physical_chip_ids.size(); ++i) {
-        TT_FATAL(physical_chip_ids[i] != static_cast<chip_id_t>(-1), "1D mesh embedding incomplete at index {}.", i);
-    }
-
-    return physical_chip_ids;
-}
-
-std::vector<chip_id_t> convert_2d_mesh_adjacency_to_row_major_vector(
-    const IntraMeshAdjacencyMap& topology_info, std::optional<chip_id_t> nw_corner_chip_id) {
-    // Check number of corners for 2D meshes
-    TT_FATAL(
-        topology_info.corners.size() == 4, "Expected 4 corners for 2D mesh, got {}.", topology_info.corners.size());
-
-    // Determine the northwest corner
-    chip_id_t nw_corner;
-    if (nw_corner_chip_id.has_value()) {
-        // Use the provided northwest corner chip ID if it's valid
-        nw_corner = nw_corner_chip_id.value();
-        // Verify that the provided chip is actually a corner
-        TT_FATAL(
-            std::find(topology_info.corners.begin(), topology_info.corners.end(), nw_corner) !=
-                topology_info.corners.end(),
-            "Provided chip ID {} is not a corner chip. Expected one of: {}",
-            nw_corner,
-            [&topology_info]() {
-                std::string result;
-                for (size_t i = 0; i < topology_info.corners.size(); ++i) {
-                    if (i > 0) {
-                        result += ", ";
-                    }
-                    result += std::to_string(topology_info.corners[i]);
-                }
-                return result;
-            }());
-    } else {
-        // Default behavior: use the first corner found (closest to chip 0)
-        nw_corner = topology_info.corners[0];
-    }
-
-    std::vector<chip_id_t> physical_chip_ids(topology_info.ns_size * topology_info.ew_size);
-
-    // Place northwest corner at (0, 0)
-    physical_chip_ids[0] = nw_corner;
-
-    // -----------------------------------------------------------------------------
-    // Corner discovery complete: we now have four corners, NW is fixed at index 0
-    // -----------------------------------------------------------------------------
-
-    // Step 1: BFS from the NW corner to get Manhattan distances dNW[chip].
-
-    // Pre-compute signed mesh dimensions once to avoid repetitive casts.
-    const int mesh_cols = static_cast<int>(topology_info.ew_size);
-    const int mesh_rows = static_cast<int>(topology_info.ns_size);
-
-    // 1) Distances from NW corner.
-    auto dist_from_nw = compute_distances(nw_corner, topology_info.adjacency_map);
-
-    // 2) Identify the NE corner (distance of mesh_ew_size-1 from NW) and run a second
-    //    BFS from it to obtain dNE[chip].
-    chip_id_t ne_corner = nw_corner;  // initialise
-    bool ne_found = false;
-    for (auto corner : topology_info.corners) {
-        if (corner == nw_corner) {
+    for (const auto mmio_chip : cluster.mmio_chip_ids()) {
+        const auto mmio_node_it = local_fabric_nodes.find(mmio_chip);
+        if (mmio_node_it == local_fabric_nodes.end()) {
             continue;
         }
-        auto it = dist_from_nw.find(corner);
-        if (it != dist_from_nw.end() && it->second == topology_info.ew_size - 1) {
-            ne_corner = corner;
-            ne_found = true;
-            break;
+        const auto mmio_node = mmio_node_it->second;
+        std::set<chan_id_t> dispatch_chans;
+        for (const auto remote_chip : cluster.get_devices_controlled_by_mmio_device(mmio_chip)) {
+            const auto remote_node_it = local_fabric_nodes.find(remote_chip);
+            if (remote_chip == mmio_chip || remote_node_it == local_fabric_nodes.end()) {
+                continue;
+            }
+            const auto remote_node = remote_node_it->second;
+            const auto direction = control_plane.get_forwarding_direction(mmio_node, remote_node);
+            if (!direction.has_value()) {
+                continue;
+            }
+            const auto neighbors = control_plane.get_chip_neighbors(mmio_node, *direction);
+            const auto same_mesh = neighbors.find(remote_node.mesh_id);
+            if (same_mesh == neighbors.end() ||
+                std::find(same_mesh->second.begin(), same_mesh->second.end(), remote_node.chip_id) ==
+                    same_mesh->second.end()) {
+                continue;  // only remote chips one hop away
+            }
+            if (get_forwarding_link_indices(control_plane, mmio_node, remote_node).empty()) {
+                continue;
+            }
+            // The link FabricBuilder::discover_channels configures for dispatch. Galaxy is excluded above, and the
+            // device argument is only read on Galaxy.
+            const auto dispatch_link_idx = tt::tt_metal::RelayMux::get_dispatch_link_index(
+                control_plane, /*is_galaxy_cluster=*/false, mmio_node, remote_node, /*device=*/nullptr);
+            for (const auto eth_chan :
+                 control_plane.get_active_fabric_eth_routing_planes_in_direction(mmio_node, *direction)) {
+                if (control_plane.get_routing_plane_id(mmio_node, eth_chan) == dispatch_link_idx) {
+                    dispatch_chans.insert(eth_chan);
+                }
+            }
+        }
+        if (!dispatch_chans.empty()) {
+            dispatch_chans_per_mmio_chip.emplace(mmio_chip, std::move(dispatch_chans));
         }
     }
-    if (!ne_found) {
-        // Fall back: pick any other corner; grid may be square so distance == mesh_ew_size-1 may not hold.
-        for (auto corner : topology_info.corners) {
-            if (corner != nw_corner) {
-                ne_corner = corner;
-                ne_found = true;
-                break;
+    return dispatch_chans_per_mmio_chip;
+}
+
+void serialize_mesh_coordinates_to_file(
+    const TopologyMapper& topology_mapper, const std::filesystem::path& output_file_path) {
+    // Ensure output directory exists
+    std::filesystem::create_directories(output_file_path.parent_path());
+
+    // Get the mapping from TopologyMapper
+    const auto& mapping = topology_mapper.get_local_logical_mesh_chip_id_to_physical_chip_id_mapping();
+    const auto& mesh_graph = topology_mapper.get_mesh_graph();
+
+    // Write to file using emitter with Flow style for inline sequences
+    std::ofstream out_file(output_file_path);
+    if (!out_file.is_open()) {
+        TT_THROW("Failed to open output file: {}", output_file_path.string());
+    }
+
+    YAML::Emitter emitter;
+    emitter << YAML::BeginMap;
+    emitter << YAML::Key << "chips";
+    emitter << YAML::Value << YAML::BeginMap;
+
+    // Emit each chip with flow style for the coordinate array
+    for (const auto& [fabric_node_id, physical_chip_id] : mapping) {
+        MeshCoordinate mesh_coord = mesh_graph.chip_to_coordinate(fabric_node_id.mesh_id, fabric_node_id.chip_id);
+        emitter << YAML::Key << physical_chip_id;
+        emitter << YAML::Value;
+        emitter << YAML::Flow << YAML::BeginSeq;
+        for (size_t dim = 0; dim < mesh_coord.dims(); ++dim) {
+            emitter << mesh_coord[dim];
+        }
+        emitter << YAML::EndSeq;
+    }
+
+    emitter << YAML::EndMap;
+    emitter << YAML::EndMap;
+    out_file << emitter.c_str();
+    out_file.close();
+
+    log_debug(tt::LogFabric, "Serialized physical chip mesh coordinate mapping to file: {}", output_file_path.string());
+}
+
+void serialize_asic_to_fabric_node_mapping_to_file(
+    const TopologyMapper& topology_mapper, const std::filesystem::path& output_file_path, bool mock_enabled) {
+    // Ensure output directory exists
+    std::filesystem::create_directories(output_file_path.parent_path());
+
+    const auto& mesh_graph = topology_mapper.get_mesh_graph();
+
+    // Structure: hostname -> mesh_id -> umd_chip_id -> {asic_position, fabric_node_id, asic_id}
+    struct AsicMapping {
+        tt::tt_metal::TrayID tray_id;
+        tt::tt_metal::ASICLocation asic_location;
+        FabricNodeId fabric_node_id;
+        tt::tt_metal::AsicID asic_id;
+    };
+    std::map<HostName, std::map<MeshId, std::map<ChipId, AsicMapping>>> mappings_by_host_mesh_and_chip;
+
+    // Iterate through all meshes
+    for (const auto& mesh_id : mesh_graph.get_all_mesh_ids()) {
+        // Iterate through all fabric nodes in this mesh
+        for (const auto& [_, chip_id] : mesh_graph.get_chip_ids(mesh_id)) {
+            FabricNodeId fabric_node_id(mesh_id, chip_id);
+
+            try {
+                // Get ASIC ID for this fabric node
+                tt::tt_metal::AsicID asic_id = topology_mapper.get_asic_id_from_fabric_node_id(fabric_node_id);
+
+                // Get physical chip ID (UMD chip ID) for this fabric node
+                ChipId umd_chip_id = topology_mapper.get_physical_chip_id_from_fabric_node_id(fabric_node_id);
+
+                // ASIC position straight from the mapper's address for this node. Asking the descriptor
+                // by asic_id instead would work only when the descriptor being solved on is also the one
+                // that labelled the chip -- on the factory path asic_id is a UMD id the descriptor has
+                // never heard of, and the catch below would silently drop every chip from the export.
+                const auto address = topology_mapper.get_physical_node_id_from_fabric_node_id(fabric_node_id);
+                tt::tt_metal::TrayID tray_id = address.tray;
+                tt::tt_metal::ASICLocation asic_location = address.loc;
+
+                // Get hostname for this fabric node (mock: cluster descriptor filename)
+                HostName hostname = hostname_for_mapping_export(
+                    topology_mapper.get_hostname_for_fabric_node_id(fabric_node_id), mock_enabled);
+
+                // Add to the mapping structure, indexed by umd_chip_id (physical chip ID)
+                AsicMapping mapping{tray_id, asic_location, fabric_node_id, asic_id};
+                mappings_by_host_mesh_and_chip[hostname][mesh_id].emplace(umd_chip_id, mapping);
+            } catch (...) {
+                // Skip unmapped fabric nodes
+                continue;
             }
         }
     }
-    TT_FATAL(
-        ne_found,
-        "Ethernet mesh discovered does not match expected shape {}x{}.",
-        topology_info.ew_size,
-        topology_info.ns_size);
 
-    // BFS from NE corner.
-    auto dist_from_ne = compute_distances(ne_corner, topology_info.adjacency_map);
-
-    // Step 3: compute (row, col) for every chip using the distance formulas
-    std::fill(physical_chip_ids.begin(), physical_chip_ids.end(), static_cast<chip_id_t>(-1));
-
-    for (const auto& [chip, d_nw] : dist_from_nw) {
-        TT_FATAL(dist_from_ne.count(chip), "Mesh disconnected: chip {} missing in NE BFS.", chip);
-        int d_ne = static_cast<int>(dist_from_ne.at(chip));
-        int d_nw_int = static_cast<int>(d_nw);
-        // Solve the 2-equation system:
-        //   dNW = row + col
-        //   dNE = row + (mesh_cols-1 - col)
-        int col = (mesh_cols - 1 + d_nw_int - d_ne) / 2;
-        int row = d_nw_int - col;
-
-        TT_FATAL(row >= 0 && row < mesh_rows, "Row {} out of bounds.", row);
-        TT_FATAL(col >= 0 && col < mesh_cols, "Col {} out of bounds.", col);
-
-        size_t idx = static_cast<size_t>(row) * static_cast<size_t>(mesh_cols) + static_cast<size_t>(col);
-        TT_FATAL(physical_chip_ids[idx] == static_cast<chip_id_t>(-1), "Duplicate mapping at index {}.", idx);
-        physical_chip_ids[idx] = chip;
+    // Write to file using YAML emitter
+    std::ofstream out_file(output_file_path);
+    if (!out_file.is_open()) {
+        TT_THROW("Failed to open output file: {}", output_file_path.string());
     }
 
-    TT_FATAL(physical_chip_ids[0] == nw_corner, "NW corner not at index 0 after embedding.");
+    YAML::Emitter emitter;
+    emitter << YAML::BeginMap;
+    emitter << YAML::Key << "asic_to_fabric_node_mapping";
+    emitter << YAML::Value;
+    emitter << YAML::BeginMap;
+    emitter << YAML::Key << "hostnames";
+    emitter << YAML::Value << YAML::BeginSeq;
 
-    for (std::uint32_t i = 0; i < physical_chip_ids.size(); ++i) {
-        TT_FATAL(physical_chip_ids[i] != static_cast<chip_id_t>(-1), "Mesh embedding incomplete at index {}.", i);
+    // Emit each hostname as a list item
+    for (const auto& [hostname, mesh_mappings] : mappings_by_host_mesh_and_chip) {
+        emitter << YAML::BeginMap;
+        emitter << YAML::Key << "hostname";
+        emitter << YAML::Value << hostname;
+
+        // Emit mesh as a key with a list value
+        emitter << YAML::Key << "mesh";
+        emitter << YAML::Value << YAML::BeginSeq;
+
+        // Emit each mesh within this hostname
+        for (const auto& [mesh_id, chip_mappings] : mesh_mappings) {
+            // First emit mesh entry
+            emitter << YAML::BeginMap;
+            emitter << YAML::Key << "mesh";
+            emitter << YAML::Value << *mesh_id;
+            emitter << YAML::EndMap;
+
+            // Then emit chips entry
+            emitter << YAML::BeginMap;
+            emitter << YAML::Key << "chips";
+            emitter << YAML::Value << YAML::BeginSeq;
+
+            // Emit each umd_chip_id mapping (physical chip ID)
+            for (const auto& [umd_chip_id, mapping] : chip_mappings) {
+                emitter << YAML::BeginMap;
+
+                // Emit umd_chip_id field
+                emitter << YAML::Key << "umd_chip_id";
+                emitter << YAML::Value << umd_chip_id;
+
+                // Emit asic_position
+                emitter << YAML::Key << "asic_position";
+                emitter << YAML::Value;
+                emitter << YAML::BeginMap;
+                emitter << YAML::Key << "tray_id";
+                emitter << YAML::Value << *mapping.tray_id;
+                emitter << YAML::Key << "asic_location";
+                emitter << YAML::Value << *mapping.asic_location;
+                emitter << YAML::EndMap;
+
+                // Emit fabric_node_id
+                emitter << YAML::Key << "fabric_node_id";
+                emitter << YAML::Value;
+                emitter << YAML::BeginMap;
+                emitter << YAML::Key << "mesh_id";
+                emitter << YAML::Value << *mapping.fabric_node_id.mesh_id;
+                emitter << YAML::Key << "chip_id";
+                emitter << YAML::Value << mapping.fabric_node_id.chip_id;
+                emitter << YAML::EndMap;
+
+                // Emit asic_id as the last field
+                emitter << YAML::Key << "asic_id";
+                emitter << YAML::Value << *mapping.asic_id;
+
+                emitter << YAML::EndMap;
+            }
+
+            emitter << YAML::EndSeq;
+            emitter << YAML::EndMap;
+        }
+
+        emitter << YAML::EndSeq;
+        emitter << YAML::EndMap;
     }
 
-    return physical_chip_ids;
+    emitter << YAML::EndSeq;
+    emitter << YAML::EndMap;
+    emitter << YAML::EndMap;
+    write_yaml_document(out_file, emitter);
+    out_file.close();
+
+    log_debug(tt::LogFabric, "Serialized ASIC to Fabric node ID mapping to file: {}", output_file_path.string());
+}
+
+void serialize_intermesh_port_assignment_to_file(
+    const std::map<FabricNodeId, std::unordered_map<chan_id_t, RoutingDirection>>& exit_node_directions,
+    const std::map<FabricNodeId, std::unordered_map<chan_id_t, std::pair<FabricNodeId, chan_id_t>>>&
+        intermesh_chan_to_peer,
+    const std::filesystem::path& output_file_path) {
+    auto dir_to_str = [](RoutingDirection d) -> const char* {
+        switch (d) {
+            case RoutingDirection::N: return "N";
+            case RoutingDirection::E: return "E";
+            case RoutingDirection::S: return "S";
+            case RoutingDirection::W: return "W";
+            case RoutingDirection::Z: return "Z";
+            case RoutingDirection::C: return "C";
+            default: return "NONE";
+        }
+    };
+
+    std::map<std::string, std::vector<std::string>> intermesh_port_assignment;
+    for (const auto& [my_fn, chan_map] : intermesh_chan_to_peer) {
+        std::vector<chan_id_t> chans;
+        chans.reserve(chan_map.size());
+        for (const auto& [c, _peer] : chan_map) {
+            chans.push_back(c);
+        }
+        std::sort(chans.begin(), chans.end());
+        for (auto c : chans) {
+            const auto& [peer_fn, peer_chan] = chan_map.at(c);
+            RoutingDirection dir = RoutingDirection::NONE;
+            if (auto dit = exit_node_directions.find(my_fn); dit != exit_node_directions.end()) {
+                if (auto cit = dit->second.find(c); cit != dit->second.end()) {
+                    dir = cit->second;
+                }
+            }
+            intermesh_port_assignment[fmt::format("M{}->M{}", *my_fn.mesh_id, *peer_fn.mesh_id)].push_back(fmt::format(
+                "D{}ch{}({})>M{}D{}ch{}",
+                my_fn.chip_id,
+                c,
+                dir_to_str(dir),
+                *peer_fn.mesh_id,
+                peer_fn.chip_id,
+                peer_chan));
+        }
+    }
+    for (auto& [_boundary, entries] : intermesh_port_assignment) {
+        std::sort(entries.begin(), entries.end());
+    }
+
+    std::filesystem::create_directories(output_file_path.parent_path());
+
+    std::ofstream out_file(output_file_path);
+    if (!out_file.is_open()) {
+        TT_THROW("Failed to open output file: {}", output_file_path.string());
+    }
+    YAML::Emitter emitter;
+    emitter << YAML::BeginMap;
+    emitter << YAML::Key << "intermesh_port_assignment" << YAML::Value << YAML::BeginMap;
+    for (const auto& [boundary, entries] : intermesh_port_assignment) {
+        emitter << YAML::Key << boundary << YAML::Value << YAML::Flow << YAML::BeginSeq;
+        for (const auto& entry : entries) {
+            emitter << entry;
+        }
+        emitter << YAML::EndSeq;
+    }
+    emitter << YAML::EndMap;
+    emitter << YAML::EndMap;
+    write_yaml_document(out_file, emitter);
+    out_file.close();
+
+    log_debug(tt::LogFabric, "Serialized inter-mesh port assignment to file: {}", output_file_path.string());
 }
 
 }  // namespace tt::tt_fabric

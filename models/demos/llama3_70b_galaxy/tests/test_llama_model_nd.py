@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 import torch
@@ -11,9 +11,8 @@ from models.demos.llama3_70b_galaxy.tt.llama_common import (
 )
 from models.demos.llama3_70b_galaxy.tt.model_config import TtModelArgs, LlamaOptimizations
 from models.demos.llama3_70b_galaxy.tt.llama_model import TtTransformer
-from models.demos.llama3_70b_galaxy.tt.sampling import TTSampling
-from models.demos.t3000.llama2_70b.reference.llama.llama31_8b.tokenizer import Tokenizer
-from models.utility_functions import skip_for_blackhole
+from models.common.sampling.tt_sampling import TTSampling
+from models.common.utility_functions import skip_for_blackhole
 
 
 @torch.no_grad()
@@ -120,8 +119,8 @@ def test_llama_model_inference(
     state_dict_prefix = model_args.get_state_dict_prefix("", None)
 
     prompts = ["Test"] * model_args.max_batch_size
-    tokenizer = Tokenizer(model_args.tokenizer_path)
-    encoded_prompts = [tokenizer.encode(prompt, bos=True, eos=False) for prompt in prompts]
+    tokenizer = model_args.create_tokenizer()
+    encoded_prompts = [model_args.encode_prompt(prompt, instruct=False) for prompt in prompts]
 
     # Embedding on host
     embd = HostEmbedding(model_args)
@@ -166,11 +165,11 @@ def test_llama_model_inference(
         state_dict=state_dict,
         weight_cache_path=model_args.weight_cache_path(dtype),
         paged_attention_config=paged_attention_config,
+        decode_mode_only=True,
     )
     tt_sampling = TTSampling(
         args=model_args,
         mesh_device=mesh_device,
-        temperature=temperature,
         tt_ccl=tt_model.tt_ccl,
     )
     logger.info("Model and caches loaded.")
@@ -218,7 +217,7 @@ def test_llama_model_inference(
                 page_table=page_table_tt,
             )
             # Sampling
-            tt_out_tok = tt_sampling(tt_out[0], top_k, top_p, seed)
+            tt_out_tok = tt_sampling(tt_out[0])
 
             tt_out_tok_device0 = ttnn.get_device_tensors(tt_out_tok)[0]
             tt_out_tok_cpu = tt_out_tok_device0.cpu(blocking=True, cq_id=0)

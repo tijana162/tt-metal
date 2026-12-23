@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -13,23 +13,29 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import (
     comp_allclose,
     comp_pcc,
 )
+from tests.ttnn.unit_tests.operations.sdpa.mla_test_utils import (
+    page_table_setup,
+    to_paged_cache,
+    from_paged_cache,
+)
 import ttnn
 from loguru import logger
 import pytest
-from models.utility_functions import skip_for_blackhole
+from models.common.reference_rope import ReferenceRMSNorm
+from models.common.utility_functions import nearest_y, skip_for_blackhole
 
 from models.demos.deepseek_v3.tt.rope import RotarySetup
+from models.demos.deepseek_v3.tt.mla.mla1d import MLA1D
 from models.demos.deepseek_v3.tt.rms_norm.rms_norm import RMSNorm
-from models.demos.t3000.llama2_70b.reference.llama.llama31_8b.model import RMSNorm as ReferenceRMSNorm
 from models.demos.deepseek_v3.reference.deepseek.rope_helpers import (
     precompute_freqs_cis,
     apply_rotary_emb,
 )
-from models.utility_functions import nearest_y
 from transformers import AutoConfig
 from types import SimpleNamespace
 
 from models.demos.deepseek_v3.utils.run_config import create_run_config
+from models.demos.deepseek_v3.utils.test_utils import get_test_weight_config
 
 TP = 8
 DP = 4
@@ -531,14 +537,22 @@ def run_rope_impl(
     #################
     rope_setup = RotarySetup(
         device=device,
-        batch_size=bsz,
+        batch_size_per_row=bsz,
         hf_config=decode_cfg.args,
     )
 
     if mode == "prefill":
-        tt_cos, tt_sin, tt_trans_mat = rope_setup.get_rot_mats_table(seq_len)
+        match rope_setup.get_rot_mats_table(seq_len):
+            case {"cos_matrix": tt_cos, "sin_matrix": tt_sin, "trans_matrix": tt_trans_mat}:
+                pass
+            case _:
+                raise ValueError("Unexpected return from get_rot_mats_table")
     else:
-        tt_cos, tt_sin, tt_trans_mat = rope_setup.get_rot_mats(position_ids)
+        match rope_setup.get_rot_mats(position_ids):
+            case {"cos_matrix": tt_cos, "sin_matrix": tt_sin, "trans_matrix": tt_trans_mat}:
+                pass
+            case _:
+                raise ValueError("Unexpected return from get_rot_mats")
 
     tt_input = ttnn.from_torch(
         input_torch,
@@ -592,11 +606,25 @@ def run_update_cache_impl(
     input_torch = torch.randn(shape).float()
     current_pos = torch.randint(0, max_seq_len, (bsz,))
 
+    paged_config = MLA1D.get_valid_paged_config(decode_cfg.args.max_seq_len, bsz, dp_factor=1)
+    page_table = page_table_setup(bsz, paged_config)
+
     #################
     ### TT-NN
     #################
-    tt_cache = ttnn.from_torch(
+    tt_page_table = ttnn.from_torch(
+        page_table,
+        device=device,
+        dtype=ttnn.int32,
+    )
+
+    paged_cache = to_paged_cache(
         cache_torch,
+        page_table,
+        paged_config,
+    )
+    tt_cache = ttnn.from_torch(
+        paged_cache,
         device=device,
         dtype=cache_dtype,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -621,8 +649,14 @@ def run_update_cache_impl(
         tt_cache,
         tt_input,
         update_idxs_tensor=tt_current_pos,
+        page_table=tt_page_table,
     )
     tt_cache_torch = ttnn.to_torch(tt_cache)
+    tt_cache_torch = from_paged_cache(
+        tt_cache_torch,
+        page_table,
+        paged_config,
+    )
 
     #################
     ### Validation
@@ -672,13 +706,27 @@ def run_fill_cache_impl(
     batch_idx = torch.randint(0, prefill_cfg.max_batch_size_per_device, (1,)).item()  # Randomly select a batch index
     logger.debug(f"Selected batch index: {batch_idx}")
 
-    cache_torch[batch_idx, :, :seq_len, :] = input_torch
+    paged_config = MLA1D.get_valid_paged_config(
+        prefill_cfg.args.max_seq_len, prefill_cfg.max_batch_size_per_device, dp_factor=1
+    )
+    page_table = page_table_setup(prefill_cfg.max_batch_size_per_device, paged_config)
 
     #################
     ### TT-NN
     #################
-    tt_cache = ttnn.from_torch(
+    tt_page_table = ttnn.from_torch(
+        page_table,
+        device=device,
+        dtype=ttnn.int32,
+    )
+
+    paged_cache = to_paged_cache(
         cache_torch,
+        page_table,
+        paged_config,
+    )
+    tt_cache = ttnn.from_torch(
+        paged_cache,
         device=device,
         dtype=cache_dtype,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -693,16 +741,24 @@ def run_fill_cache_impl(
         layout=layout,
     )
 
-    ttnn.fill_cache(
+    ttnn.experimental.paged_fill_cache(
         tt_cache,
         tt_input,
+        page_table=tt_page_table,
         batch_idx=batch_idx,
     )
     tt_cache_torch = ttnn.to_torch(tt_cache)
+    tt_cache_torch = from_paged_cache(
+        tt_cache_torch,
+        page_table,
+        paged_config,
+    )
 
     #################
     ### Validation
     #################
+    cache_torch[batch_idx, :, :seq_len, :] = input_torch
+
     pcc_threshold = 0.9999
     if cache_dtype == ttnn.bfloat4_b:
         pcc_threshold = 0.99
@@ -758,7 +814,7 @@ def run_rmsnorm_impl(
 
     # Setup: Convert weights and get weight_config
     state_dicts = ({"weight": rms_norm.weight.to(torch.bfloat16)},)  # Tuple of dictionaries
-    weight_config = RMSNorm.convert_weights(hf_config, state_dicts, temp_dir, device)
+    weight_config = get_test_weight_config(RMSNorm, hf_config, state_dicts, temp_dir, device, force_recalculate=True)
 
     # Generate appropriate config
     if mode == "prefill":

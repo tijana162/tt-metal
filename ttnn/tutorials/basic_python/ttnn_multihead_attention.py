@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -63,7 +63,7 @@ def main():
         attention_scores = query @ key
         attention_scores = attention_scores * (1 / (head_size**0.5))
         attention_scores += attention_mask
-        attention_probs = ttnn.softmax(attention_scores, dim=-1)
+        attention_probs = ttnn.softmax(attention_scores, dim=-1, numeric_stable=True)
 
         context_layer = attention_probs @ value
         context_layer = ttnn.permute(context_layer, (0, 2, 1, 3))
@@ -83,7 +83,9 @@ def main():
     hidden_size = num_heads * head_size
 
     torch_hidden_states = torch.randn((batch_size, sequence_size, hidden_size), dtype=torch.bfloat16)
-    torch_attention_mask = torch.randn((batch_size, 1, 1, sequence_size), dtype=torch.bfloat16)
+    # Additive padding mask: 0 to attend, a large negative value to ignore. Never -inf.
+    torch_attention_mask = torch.zeros((batch_size, 1, 1, sequence_size), dtype=torch.bfloat16)
+    torch_attention_mask[..., -32:] = -1e3
     torch_query_weight = torch.randn((hidden_size, hidden_size), dtype=torch.bfloat16)
     torch_query_bias = torch.randn((hidden_size,), dtype=torch.bfloat16)
     torch_key_weight = torch.randn((hidden_size, hidden_size), dtype=torch.bfloat16)
@@ -278,7 +280,12 @@ def main():
     torch_output = ttnn.to_torch(output)
     torch_optimized_output = ttnn.to_torch(optimized_output)
 
-    assert torch.allclose(torch_output, torch_optimized_output)
+    # Compare via Pearson correlation. PCC tolerates the precision gap between the two paths
+    # (optimized uses bfloat8_b matmuls; unoptimized uses bfloat16), where torch.allclose would not.
+    flat_ref = torch_output.flatten().to(torch.float32)
+    flat_opt = torch_optimized_output.flatten().to(torch.float32)
+    pcc = torch.corrcoef(torch.stack([flat_ref, flat_opt]))[0, 1].item()
+    assert pcc >= 0.95, f"Outputs disagree: PCC {pcc:.4f} < 0.95"
 
     ttnn.close_device(device)
 

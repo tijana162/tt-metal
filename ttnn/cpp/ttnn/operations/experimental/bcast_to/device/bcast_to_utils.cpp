@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,18 +6,7 @@
 
 #include <fmt/core.h>
 #include <fmt/format.h>
-#include <magic_enum/magic_enum.hpp>
-
-template <>
-struct fmt::formatter<ttnn::operations::experimental::broadcast_to::Lowercase> : fmt::formatter<std::string_view> {
-    auto format(const ttnn::operations::experimental::broadcast_to::Lowercase& value, fmt::format_context& ctx) const {
-        auto out = ctx.out();
-        for (char c : value.view) {
-            *out++ = std::tolower(static_cast<unsigned char>(c));
-        }
-        return out;
-    }
-};
+#include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::experimental::broadcast_to {
 
@@ -46,6 +35,7 @@ BcastToKernelConfig::BcastToKernelConfig(SubtileBroadcastType subtile_broadcast_
             writer_kernel = KernelName::WriterColBcast;
             compute_kernel = KernelName::ComputeColBcast;
             break;
+        default: TT_THROW("Unsupported subtile broadcast type");
     }
 }
 

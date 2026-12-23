@@ -1,12 +1,14 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include <algorithm>
+#include <functional>
 #include <iterator>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <optional>
 #include <random>
@@ -16,6 +18,7 @@
 #include <ttnn/tensor/types.hpp>
 #include <ttnn/tensor/tensor_impl.hpp>
 #include "ttnn/common/constants.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn {
 
@@ -23,14 +26,39 @@ using tt::tt_metal::DataType;
 using tt::tt_metal::Layout;
 using tt::tt_metal::MemoryConfig;
 using tt::tt_metal::PageConfig;
-using tt::tt_metal::StorageType;
-using tt::tt_metal::Tensor;
 using tt::tt_metal::TensorLayout;
 using tt::tt_metal::TensorMemoryLayout;
 using tt::tt_metal::distributed::MeshDevice;
 
+namespace detail {
+
+inline TensorLayout legacy_tensor_layout_from_padded_shape(
+    DataType dtype,
+    const PageConfig& page_config,
+    const MemoryConfig& memory_config,
+    const ttnn::Shape& logical_shape,
+    const ttnn::Shape& padded_shape) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    auto layout = tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+        dtype, page_config, memory_config, logical_shape, padded_shape);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+    return layout;
+}
+
+}  // namespace detail
+
 template <typename T, bool IS_UPPER>
-static Tensor index_trilu(
+Tensor index_trilu(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     const int32_t diag,
@@ -54,20 +82,16 @@ static Tensor index_trilu(
         for (int32_t y = 0; y < padded_shape[penultimate]; y++) {
             for (int32_t x = 0; x < padded_shape[ultimate]; x++) {
                 int32_t value = (IS_UPPER) ? (x >= (y + diag)) : (y >= (x - diag));
-                if constexpr (std::is_same_v<T, ::bfloat16>) {
-                    output_buffer[index + y * padded_shape[ultimate] + x] = T(static_cast<float>(value));
-                } else {
-                    output_buffer[index + y * padded_shape[ultimate] + x] = static_cast<T>(value);
-                }
+                output_buffer[index + (y * padded_shape[ultimate]) + x] = static_cast<T>(value);
             }  // dim X
         }  // dim Y
         index += offset;
     }
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -77,7 +101,7 @@ static Tensor index_trilu(
 }
 
 template <typename T>
-static Tensor index_width(
+Tensor index_width(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     DataType data_type,
@@ -106,9 +130,9 @@ static Tensor index_width(
     }  // dim N
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -118,7 +142,7 @@ static Tensor index_width(
 }
 
 template <typename T>
-static Tensor index_height(
+Tensor index_height(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     DataType data_type,
@@ -147,9 +171,9 @@ static Tensor index_height(
     }  // dim N
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -159,7 +183,7 @@ static Tensor index_height(
 }
 
 template <typename T>
-static Tensor index_all(
+Tensor index_all(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     DataType data_type,
@@ -187,9 +211,9 @@ static Tensor index_all(
     }  // dim N
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -199,7 +223,7 @@ static Tensor index_all(
 }
 
 template <typename T>
-static Tensor mask_padded_input(
+Tensor mask_padded_input(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     DataType data_type,
@@ -235,7 +259,7 @@ static Tensor mask_padded_input(
 }
 
 template <typename T>
-static Tensor fill_first_val_into_tensor(
+Tensor fill_first_val_into_tensor(
     const Tensor& input_tensor,
     DataType data_type,
     const Layout layout,
@@ -244,16 +268,16 @@ static Tensor fill_first_val_into_tensor(
     auto physical_volume = input_tensor.physical_volume();
     auto output_buffer = std::vector<T>(physical_volume);
     auto input_cpu_tensor = input_tensor.cpu();
-    tt::stl::Span<const T> host_buffer = tt::tt_metal::host_buffer::get_as<T>(input_cpu_tensor);
+    ttsl::Span<const T> host_buffer = tt::tt_metal::host_buffer::get_as<T>(input_cpu_tensor);
     const ttnn::Shape input_tensor_strides = input_tensor.strides();
     for (uint32_t i = 0; i < physical_volume; i++) {
         output_buffer[i] = host_buffer[0];
     }
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           input_tensor.logical_shape(),
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type,
                               PageConfig(Layout::ROW_MAJOR),
                               MemoryConfig{},
@@ -267,7 +291,7 @@ static Tensor fill_first_val_into_tensor(
 }
 
 template <typename T>
-static Tensor prod_result_computation_WH_B0(
+Tensor prod_result_computation_WH_B0(
     const Tensor& input_tensor,
     DataType data_type,
     const Layout layout,
@@ -275,7 +299,7 @@ static Tensor prod_result_computation_WH_B0(
     const MemoryConfig& output_mem_config = MemoryConfig{}) {
     auto output_buffer = std::vector<T>(tt::constants::TILE_HW);
     auto input_cpu_tensor = input_tensor.cpu();
-    tt::stl::Span<const T> input_buffer = tt::tt_metal::host_buffer::get_as<T>(input_cpu_tensor);
+    ttsl::Span<const T> input_buffer = tt::tt_metal::host_buffer::get_as<T>(input_cpu_tensor);
     const ttnn::Shape input_tensor_strides = input_tensor.strides();
     T result = static_cast<T>(1.0f);
 
@@ -286,9 +310,9 @@ static Tensor prod_result_computation_WH_B0(
     output_buffer[0] = result;
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           ttnn::Shape({}),
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type,
                               PageConfig(Layout::ROW_MAJOR),
                               MemoryConfig{},
@@ -303,7 +327,7 @@ static Tensor prod_result_computation_WH_B0(
 }
 
 template <typename T>
-static Tensor index_channel(
+Tensor index_channel(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     DataType data_type,
@@ -332,9 +356,9 @@ static Tensor index_channel(
     }  // dim N
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -344,7 +368,7 @@ static Tensor index_channel(
 }
 
 template <typename T>
-static Tensor index_batch(
+Tensor index_batch(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     DataType data_type,
@@ -372,9 +396,9 @@ static Tensor index_batch(
     }  // dim N
     auto output = Tensor(
                       tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -384,7 +408,7 @@ static Tensor index_batch(
 }
 
 template <typename T>
-static Tensor manual_insertion(
+Tensor manual_insertion(
     const Tensor& input_tensor,
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
@@ -399,9 +423,9 @@ static Tensor manual_insertion(
     auto input_cpu_tensor = input_tensor.cpu();
     auto output = Tensor(
                       tt::tt_metal::host_buffer::get_host_buffer(input_cpu_tensor),
-                      TensorSpec(
+                      tt::tt_metal::TensorSpec(
                           logical_shape,
-                          TensorLayout::fromPaddedShape(
+                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
                               data_type, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape)))
                       .to_layout(layout);
     if (device != nullptr) {
@@ -411,7 +435,7 @@ static Tensor manual_insertion(
 }
 
 template <typename T>
-static Tensor index_tril(
+Tensor index_tril(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     const int32_t diag,
@@ -423,7 +447,7 @@ static Tensor index_tril(
 }
 
 template <typename T>
-static Tensor index_triu(
+Tensor index_triu(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     const int32_t diag,
@@ -452,25 +476,35 @@ template <typename T>
 static Tensor uniform(T low, T high, const ttnn::Shape& shape, const Layout layout = Layout::ROW_MAJOR) {
     constexpr DataType data_type = tt::tt_metal::convert_to_data_type<T>();
 
-    TensorSpec spec(shape, TensorLayout(data_type, PageConfig(layout), MemoryConfig{}));
+    tt::tt_metal::TensorSpec spec(shape, TensorLayout(data_type, PageConfig(layout), MemoryConfig{}));
     auto output_buffer = std::vector<T>(spec.padded_shape().volume());
 
+    // std::ref keeps this generator. std::bind would copy it and repeat the same sequence.
     if constexpr (std::is_same_v<T, uint32_t>) {
-        auto rand_value = std::bind(std::uniform_int_distribution<T>(low, high), RANDOM_GENERATOR);
+        auto rand_value = std::bind(std::uniform_int_distribution<T>(low, high), std::ref(RANDOM_GENERATOR));
         for (auto index = 0; index < output_buffer.size(); index++) {
             output_buffer[index] = rand_value();
         }
     } else if constexpr (std::is_same_v<T, float>) {
-        auto rand_value = std::bind(std::uniform_real_distribution<T>(low, high), RANDOM_GENERATOR);
+        auto rand_value = std::bind(std::uniform_real_distribution<T>(low, high), std::ref(RANDOM_GENERATOR));
         for (auto index = 0; index < output_buffer.size(); index++) {
             output_buffer[index] = rand_value();
         }
     } else if constexpr (std::is_same_v<T, ::bfloat16>) {
-        auto rand_value =
-            std::bind(std::uniform_real_distribution<float>(low.to_float(), high.to_float()), RANDOM_GENERATOR);
+        auto rand_value = std::bind(
+            std::uniform_real_distribution<float>(static_cast<float>(low), static_cast<float>(high)),
+            std::ref(RANDOM_GENERATOR));
         for (auto index = 0; index < output_buffer.size(); index++) {
             output_buffer[index] = ::bfloat16(rand_value());
         }
+    } else if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>) {
+        // uniform_int_distribution can't take 8-bit types, so draw uint32 and narrow.
+        auto rand_value = std::bind(
+            std::uniform_int_distribution<uint32_t>(static_cast<uint32_t>(low), static_cast<uint32_t>(high)),
+            RANDOM_GENERATOR);
+        std::ranges::generate(output_buffer, [&] { return static_cast<T>(rand_value()); });
+    } else {
+        static_assert(sizeof(T) == 0, "uniform: unsupported element type");
     }
 
     return Tensor(tt::tt_metal::HostBuffer(std::move(output_buffer)), spec);
@@ -502,13 +536,13 @@ inline bool nearly_equal(float a, float b, float epsilon = 1e-5f, float abs_thre
 }
 
 template <typename... Args>
-static bool nearly_equal(::bfloat16 a, ::bfloat16 b, Args... args) {
-    return nearly_equal(a.to_float(), b.to_float(), args...);
+bool nearly_equal(::bfloat16 a, ::bfloat16 b, Args... args) {
+    return nearly_equal(static_cast<float>(a), static_cast<float>(b), args...);
 }
 }  // namespace detail
 
 template <typename DataType, typename... Args>
-static bool allclose(const Tensor& tensor_a, const Tensor& tensor_b, Args... args) {
+bool allclose(const Tensor& tensor_a, const Tensor& tensor_b, Args... args) {
     if (tensor_a.padded_shape() != tensor_b.padded_shape()) {
         return false;
     }
@@ -517,8 +551,8 @@ static bool allclose(const Tensor& tensor_a, const Tensor& tensor_b, Args... arg
         return false;
     }
 
-    tt::stl::Span<const DataType> tensor_a_buffer = tt::tt_metal::host_buffer::get_as<DataType>(tensor_a);
-    tt::stl::Span<const DataType> tensor_b_buffer = tt::tt_metal::host_buffer::get_as<DataType>(tensor_b);
+    ttsl::Span<const DataType> tensor_a_buffer = tt::tt_metal::host_buffer::get_as<DataType>(tensor_a);
+    ttsl::Span<const DataType> tensor_b_buffer = tt::tt_metal::host_buffer::get_as<DataType>(tensor_b);
 
     for (int index = 0; index < tensor_a_buffer.size(); index++) {
         using ::ttnn::detail::nearly_equal;

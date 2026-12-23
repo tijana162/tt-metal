@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -11,8 +11,8 @@ import ttnn._ttnn
 import ttnn.operations
 import ttnn.operations.matmul
 import ttnn.operations.reduction
-from models.helper_funcs import Linear as tt_Linear
-from models.utility_functions import torch2tt_tensor, tt2torch_tensor, ttl_complex_2_torch_complex
+from models.common.helper_funcs import Linear as tt_Linear
+from models.common.utility_functions import torch2tt_tensor, tt2torch_tensor, ttl_complex_2_torch_complex
 from models.demos.metal_BERT_large_11.tt import custom_matmuls
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
@@ -216,7 +216,7 @@ def eltwise_erfc(
     **kwargs,
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.erfc(t0, fast_and_approximate_mode=fast_and_approx, memory_config=output_mem_config)
+    t1 = ttnn.erfc(t0, memory_config=output_mem_config)
 
     return tt2torch_tensor(t1)
 
@@ -235,7 +235,7 @@ def eltwise_hardtanh(
     **kwargs,
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.hardtanh(t0, low, high, memory_config=output_mem_config)
+    t1 = ttnn.hardtanh(t0, min_val=low, max_val=high, memory_config=output_mem_config)
 
     return tt2torch_tensor(t1)
 
@@ -271,7 +271,7 @@ def eltwise_elu(
     **kwargs,
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.elu(t0, alpha, memory_config=output_mem_config)
+    t1 = ttnn.elu(t0, alpha=alpha, memory_config=output_mem_config)
 
     return tt2torch_tensor(t1)
 
@@ -298,7 +298,6 @@ def eltwise_gelu(
 def eltwise_rsqrt(
     x,
     *args,
-    fast_and_approx,
     device,
     dtype,
     layout,
@@ -309,16 +308,15 @@ def eltwise_rsqrt(
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
 
     if t0.layout == ttnn.TILE_LAYOUT:
-        t1 = ttnn.rsqrt(t0, fast_and_approximate_mode=fast_and_approx, memory_config=output_mem_config)
+        t1 = ttnn.rsqrt(t0, memory_config=output_mem_config)
     else:
         # this case is for test_eltwise_rsqrt_in_depth.py with shape (3, 11, 92, 100) RM
         # either use this format or move the test to non-working as ttnn does not use run_with_autoformat
-        input_shape = t0.shape
         t0 = t0.cpu().pad_to_tile(0)
         t0 = t0.to(ttnn.TILE_LAYOUT)
         t0 = t0.to(device)
-        t1 = ttnn.rsqrt(t0, fast_and_approximate_mode=fast_and_approx, memory_config=output_mem_config)
-        t1 = t1.cpu().to(ttnn.ROW_MAJOR_LAYOUT).unpad_from_tile(input_shape)
+        t1 = ttnn.rsqrt(t0, memory_config=output_mem_config)
+        t1 = t1.cpu().to(ttnn.ROW_MAJOR_LAYOUT)
 
     return tt2torch_tensor(t1)
 
@@ -758,8 +756,8 @@ def eltwise_div(
     x,
     y,
     *args,
-    accurate_mode,
-    round_mode,
+    fast_and_approximate_mode,
+    rounding_mode,
     device,
     dtype,
     layout,
@@ -769,7 +767,13 @@ def eltwise_div(
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
     t1 = setup_tt_tensor(y, device, layout[1], input_mem_config[1], dtype[1])
-    t2 = ttnn.div(t0, t1, accurate_mode=accurate_mode, round_mode=round_mode, memory_config=output_mem_config)
+    t2 = ttnn.div(
+        t0,
+        t1,
+        fast_and_approximate_mode=fast_and_approximate_mode,
+        rounding_mode=rounding_mode,
+        memory_config=output_mem_config,
+    )
 
     return tt2torch_tensor(t2)
 
@@ -825,7 +829,7 @@ def eltwise_rfloor_div(
     **kwargs,
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.rdiv(t0, value, round_mode="floor", memory_config=output_mem_config)
+    t1 = ttnn.rdiv(t0, value, rounding_mode="floor", memory_config=output_mem_config)
 
     return tt2torch_tensor(t1)
 
@@ -861,7 +865,7 @@ def eltwise_unary_rdiv_trunc(
     **kwargs,
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.rdiv(t0, value, round_mode="trunc", memory_config=output_mem_config)
+    t1 = ttnn.rdiv(t0, value, rounding_mode="trunc", memory_config=output_mem_config)
 
     return tt2torch_tensor(t1)
 
@@ -1346,8 +1350,8 @@ def eltwise_unary_div(
     x,
     *args,
     scalar,
-    accurate_mode,
-    round_mode,
+    fast_and_approximate_mode,
+    rounding_mode,
     device,
     dtype,
     layout,
@@ -1356,7 +1360,13 @@ def eltwise_unary_div(
     **kwargs,
 ):
     t0 = setup_tt_tensor(x, device, layout[0], input_mem_config[0], dtype[0])
-    t1 = ttnn.div(t0, scalar, accurate_mode=accurate_mode, round_mode=round_mode, memory_config=output_mem_config)
+    t1 = ttnn.div(
+        t0,
+        scalar,
+        fast_and_approximate_mode=fast_and_approximate_mode,
+        rounding_mode=rounding_mode,
+        memory_config=output_mem_config,
+    )
 
     return tt2torch_tensor(t1)
 
@@ -1730,20 +1740,10 @@ def tilize_with_val_padding(
 @setup_host_and_device
 def untilize(x, *args, device, dtype, layout, input_mem_config, output_mem_config, **kwargs):
     if input_mem_config[0] is None:
-        t0 = ttnn.Tensor(
-            x.reshape(-1).tolist(),
-            x.shape,
-            dtype[0],
-            ttnn.TILE_LAYOUT,
-        )
+        t0 = ttnn.from_torch(x, dtype=dtype[0], layout=ttnn.TILE_LAYOUT)
     else:
-        t0 = ttnn.Tensor(
-            x.reshape(-1).tolist(),
-            x.shape,
-            dtype[0],
-            ttnn.TILE_LAYOUT,
-            device,
-            input_mem_config[0],
+        t0 = ttnn.from_torch(
+            x, dtype=dtype[0], layout=ttnn.TILE_LAYOUT, device=device, memory_config=input_mem_config[0]
         )
 
     t1 = ttnn.untilize(t0, memory_config=output_mem_config)
@@ -1763,20 +1763,10 @@ def untilize_with_unpadding(
     **kwargs,
 ):
     if input_mem_config[0] is None:
-        t0 = ttnn.Tensor(
-            x.reshape(-1).tolist(),
-            x.shape,
-            dtype[0],
-            ttnn.TILE_LAYOUT,
-        )
+        t0 = ttnn.from_torch(x, dtype=dtype[0], layout=ttnn.TILE_LAYOUT)
     else:
-        t0 = ttnn.Tensor(
-            x.reshape(-1).tolist(),
-            x.shape,
-            dtype[0],
-            ttnn.TILE_LAYOUT,
-            device,
-            input_mem_config[0],
+        t0 = ttnn.from_torch(
+            x, dtype=dtype[0], layout=ttnn.TILE_LAYOUT, device=device, memory_config=input_mem_config[0]
         )
 
     t1 = ttnn.untilize_with_unpadding(t0, output_tensor_end=output_tensor_end, memory_config=output_mem_config)
@@ -2117,7 +2107,6 @@ eltwise_min = make_binary_op(ttnn.minimum)
 eltwise_max = make_binary_op(ttnn.maximum)
 
 matmul = make_binary_op_ttnn(ttnn.matmul)
-outer = make_binary_op(ttnn.outer)
 
 eltwise_nextafter = make_binary_op_ttnn(ttnn.nextafter)
 
@@ -2224,12 +2213,7 @@ def tensor_unpad(
     output_tensor_end,
     **kwargs,
 ):
-    t0 = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype[0],
-        ttnn.ROW_MAJOR_LAYOUT,
-    )
+    t0 = ttnn.from_torch(x, dtype=dtype[0], layout=ttnn.ROW_MAJOR_LAYOUT)
 
     t0 = t0.to(layout[0])
 
@@ -2273,12 +2257,7 @@ def unpad_from_tile(
     output_tensor_shape,
     **kwargs,
 ):
-    t0 = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype[0],
-        ttnn.ROW_MAJOR_LAYOUT,
-    )
+    t0 = ttnn.from_torch(x, dtype=dtype[0], layout=ttnn.ROW_MAJOR_LAYOUT)
 
     t0 = t0.to(layout[0])
 
@@ -2341,12 +2320,7 @@ def bert_large_fused_qkv_matmul(
     b_t = setup_tt_tensor(y, device, layout[1], input_mem_config[1], dtype[1])
 
     bias_t = (
-        ttnn.Tensor(
-            z.flatten().tolist(),
-            z.shape,
-            dtype[2],
-            ttnn.ROW_MAJOR_LAYOUT,
-        )
+        ttnn.from_torch(z, dtype=dtype[2], layout=ttnn.ROW_MAJOR_LAYOUT)
         .pad([1, 1, 32, 3072], [0, 0, 0, 0], 0)
         .to(layout[2])
         .to(device, input_mem_config[2])

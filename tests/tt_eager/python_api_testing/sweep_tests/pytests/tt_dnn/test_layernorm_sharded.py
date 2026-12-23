@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -20,8 +20,8 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import (
     comp_equal,
     comp_pcc,
 )
-from models.utility_functions import is_wormhole_b0, is_wormhole_b0, skip_for_grayskull, is_blackhole
-from models.utility_functions import torch2tt_tensor, tt2torch_tensor, pad_by_zero
+from models.common.utility_functions import is_wormhole_b0, is_wormhole_b0, is_blackhole
+from models.common.utility_functions import torch2tt_tensor
 
 
 def rmsnorm(x, dim, gamma, beta, eps):
@@ -115,20 +115,10 @@ def test_layernorm_sharded_rm(test_id, device, grid_size, seq_len, per_core_k, t
         beta = torch.rand(in0_shape[3]) * 2.0 - 1.1
 
     gamma = gamma.reshape(1, 1, -1, 32)
-    gamma_t = ttnn.Tensor(
-        gamma.reshape(-1).tolist(),
-        gamma.shape,
-        cb_dtype,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(device, gamma_beta_mem_config)
+    gamma_t = ttnn.from_torch(gamma, dtype=cb_dtype, layout=ttnn.ROW_MAJOR_LAYOUT).to(device, gamma_beta_mem_config)
 
     beta = beta.reshape(1, 1, -1, 32)
-    beta_t = ttnn.Tensor(
-        beta.reshape(-1).tolist(),
-        beta.shape,
-        cb_dtype,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(device, gamma_beta_mem_config)
+    beta_t = ttnn.from_torch(beta, dtype=cb_dtype, layout=ttnn.ROW_MAJOR_LAYOUT).to(device, gamma_beta_mem_config)
 
     program_config = ttnn.LayerNormShardedMultiCoreProgramConfig(
         compute_with_storage_grid_size=grid_size,
@@ -268,20 +258,10 @@ def test_layernorm_sharded_mix_precision_rm(test_id, device, grid_size, seq_len,
         beta = torch.rand(in0_shape[3]) * 2.0 - 1.1
 
     gamma = gamma.reshape(1, 1, -1, 32)
-    gamma_t = ttnn.Tensor(
-        gamma.reshape(-1).tolist(),
-        gamma.shape,
-        cb_dtype,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(device, gamma_beta_mem_config)
+    gamma_t = ttnn.from_torch(gamma, dtype=cb_dtype, layout=ttnn.ROW_MAJOR_LAYOUT).to(device, gamma_beta_mem_config)
 
     beta = beta.reshape(1, 1, -1, 32)
-    beta_t = ttnn.Tensor(
-        beta.reshape(-1).tolist(),
-        beta.shape,
-        cb_dtype,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(device, gamma_beta_mem_config)
+    beta_t = ttnn.from_torch(beta, dtype=cb_dtype, layout=ttnn.ROW_MAJOR_LAYOUT).to(device, gamma_beta_mem_config)
 
     program_config = ttnn.LayerNormShardedMultiCoreProgramConfig(
         compute_with_storage_grid_size=grid_size,

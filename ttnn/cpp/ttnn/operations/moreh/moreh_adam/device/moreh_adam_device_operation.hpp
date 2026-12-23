@@ -1,16 +1,19 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include <optional>
 #include <variant>
 #include <vector>
 
-#include "ttnn/decorators.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/types.hpp"
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::operations::moreh::moreh_adam {
 struct MorehAdamOperation {
@@ -37,71 +40,55 @@ struct MorehAdamOperation {
         const std::vector<std::optional<Tensor>> output_tensors;
     };
 
-    using spec_return_value_t = std::vector<std::optional<TensorSpec>>;
+    using spec_return_value_t = std::vector<std::optional<tt::tt_metal::TensorSpec>>;
     using tensor_return_value_t = std::vector<std::optional<Tensor>>;
 
-    struct ProgramFactory {
-        struct shared_variables_t {
-            tt::tt_metal::KernelHandle unary_reader_kernel_id;
-            tt::tt_metal::KernelHandle unary_writer_kernel_id;
-            tt::tt_metal::KernelHandle compute_kernel_group1_id;
-            tt::tt_metal::KernelHandle compute_kernel_group2_id;
-            CoreRangeSet core_group_1;
-            CoreRangeSet core_group_2;
-            std::size_t num_cores;
-            std::size_t num_cores_y;
-        };
-
-        using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
-
-        static cached_program_t create(
+    struct MorehAdamProgramFactory {
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output_tensor);
 
-        static void override_runtime_arguments(
-            cached_program_t& cached_program,
+        // Cache-hit re-apply of the hash-excluded lr/step and every tensor binding. See the .cpp.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
-            tensor_return_value_t& output_tensor);
+            tensor_return_value_t& output_tensor,
+            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
     };
 
-    using program_factory_t = std::variant<ProgramFactory>;
+    using program_factory_t = std::variant<MorehAdamProgramFactory>;
 
     static void validate_inputs(const operation_attributes_t&, const tensor_args_t&);
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
-    static std::tuple<operation_attributes_t, tensor_args_t> invoke(
-        const Tensor& param_in,
-        const Tensor& grad,
-        const Tensor& exp_avg_in,
-        const Tensor& exp_avg_sq_in,
 
-        std::optional<float> lr,
-        std::optional<float> beta1,
-        std::optional<float> beta2,
-        std::optional<float> eps,
-        std::optional<float> weight_decay,
-        std::optional<uint32_t> step,
-        std::optional<bool> amsgrad,
-
-        const std::optional<const Tensor>& max_exp_avg_sq_in,
-        std::optional<const Tensor> param_out,
-        std::optional<const Tensor> exp_avg_out,
-        std::optional<const Tensor> exp_avg_sq_out,
-        std::optional<const Tensor> max_exp_avg_sq_out,
-
-        const std::optional<ttnn::MemoryConfig>& memory_config,
-        const std::optional<DeviceComputeKernelConfig>& compute_kernel_config);
-
-    static tt::stl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 }  // namespace ttnn::operations::moreh::moreh_adam
 
 namespace ttnn::prim {
-constexpr auto moreh_adam =
-    ttnn::register_operation<"ttnn::prim::moreh_adam", ttnn::operations::moreh::moreh_adam::MorehAdamOperation>();
+ttnn::operations::moreh::moreh_adam::MorehAdamOperation::tensor_return_value_t moreh_adam(
+    const Tensor& param_in,
+    const Tensor& grad,
+    const Tensor& exp_avg_in,
+    const Tensor& exp_avg_sq_in,
+
+    std::optional<float> lr,
+    std::optional<float> beta1,
+    std::optional<float> beta2,
+    std::optional<float> eps,
+    std::optional<float> weight_decay,
+    std::optional<uint32_t> step,
+    std::optional<bool> amsgrad,
+
+    const std::optional<const Tensor>& max_exp_avg_sq_in,
+    std::optional<const Tensor> param_out,
+    std::optional<const Tensor> exp_avg_out,
+    std::optional<const Tensor> exp_avg_sq_out,
+    std::optional<const Tensor> max_exp_avg_sq_out,
+
+    const std::optional<ttnn::MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config);
 }

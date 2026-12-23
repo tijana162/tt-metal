@@ -10,9 +10,9 @@ The Allocator maintains a view of on device memory across DRAM and SRAM (i.e. L1
 5. [Memory Reports](#5-memory-reports)
 
 ## 1. Architecture
-We use a first fit memory algorithm to allow both top-down and bottom-up allocations in the same memory region. Buffers are able to specify whether they should be alloated in lower address space or higher address space. This enables Buffers of the same class to be grouped together without being fragmented by other Buffer classes. For example, user data Buffers are alloated bottom-up in DRAM while Program binaries are allocated top-down to avoid binaries fragmenting user data space. A use case for this in SRAM for L1 Buffers and CircularBuffers is described [below](#4-sram-banks-and-circularbuffers). Based on this, while best fit algorithms reduce fragmentation for Buffers of the same class they don't account for fragmentation caused by mixing different classes.
+We use a first fit memory algorithm to allow both top-down and bottom-up allocations in the same memory region. Buffers are able to specify whether they should be allocated in lower address space or higher address space. This enables Buffers of the same class to be grouped together without being fragmented by other Buffer classes. For example, user data Buffers are allocated bottom-up in DRAM while Program binaries are allocated top-down to avoid binaries fragmenting user data space. A use case for this in SRAM for L1 Buffers and CircularBuffers is described [below](#4-sram-banks-and-circularbuffers). Based on this, while best fit algorithms reduce fragmentation for Buffers of the same class they don't account for fragmentation caused by mixing different classes.
 
-Note: This hybrid of top-down and bottom-up alloations can also be enabled by dividing up available memory into different memory pools that are located at higher/lower address spaces and then allocating Buffers of a particular class into their associated memory pool. This approach has not been explored in detail and would first require collecting data to appropriately size these memory pools and then consider dynamic resizing.
+Note: This hybrid of top-down and bottom-up allocations can also be enabled by dividing up available memory into different memory pools that are located at higher/lower address spaces and then allocating Buffers of a particular class into their associated memory pool. This approach has not been explored in detail and would first require collecting data to appropriately size these memory pools and then consider dynamic resizing.
 
 ## 2. Memory Banks
 
@@ -20,13 +20,13 @@ The number and size of DRAM and SRAM banks are architecture specific and derived
 
 There is one DRAM bank per DRAM channel. For example, on Wormhole there are 12 ~1GB DRAM banks while Blackhole devices have 8 ~4GB DRAM banks. Some portion of each DRAM bank is reserved for a barrier.
 
-There is one SRAM bank per Tensix compute core and `N` SRAM banks per storage only core, where `N = SRAM size per core / storage core bank size`. The number of storage cores and the storage core bank size is specified in the core descriptor yaml for the particular arch. Example of SRAM banks in compute core and storage only cores is shown in *Figure 1*.
+There is one SRAM bank per Tensix compute core, as shown in *Figure 1*.
 
-<img src="images/compute-vs-storage-only-sram-banks.png" style="width:200px;"/>
+<img src="images/sram-banks-per-core.png" style="width:170px;"/>
 
-*Figure 1: SRAM banks in compute core and storage only core*
+*Figure 1: SRAM bank in a compute core*
 
-The SRAM bank size is the storage core bank size if specified otherwise it is `total SRAM size - reserved size`. Reserved region in SRAM is used to hold FW, Kernels, and related runtime metadata.
+The SRAM bank size is `total SRAM size - reserved size`. Reserved region in SRAM is used to hold FW, Kernels, and related runtime metadata.
 
 ## 3. Lockstep Allocation
 
@@ -64,7 +64,7 @@ Note: before any `Program` is run on device there is a validation step to ensure
 
 Debug reports can be generated to get a dump of the memory state at a particular point in time or set to log memory state during each `Program`compile.
 
-In both cases three reports are generated in `$TT_METAL_HOME/generated`:
+In both cases three reports are generated in `<logs_dir>/generated/reports/`, where `<logs_dir>` is `TT_METAL_LOGS_PATH` if set, otherwise the current working directory. Per-compile reports are prefixed with `program_` (e.g. `program_l1_usage_summary.csv`), and reports from `DumpDeviceMemoryState` are prefixed with the optional `prefix` argument:
 - `l1_usage_summary.csv` has a table with an entry for each program indicating the minimum largest free SRAM block and size of largest SRAM buffer that can be interleaved across available free SRAM blocks
 - `memory_usage_summary.csv` for each program there is an entry indicating total allocatable, allocated, free, and largest free block sizes for each DRAM and SRAM bank
 - `detailed_memory_usage.csv` expands on the memory usage summary report by including each memory block address, size, and allocation status

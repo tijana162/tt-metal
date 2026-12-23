@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -11,16 +11,15 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import (
     comp_equal,
     comp_pcc,
 )
-from models.utility_functions import (
+from models.common.utility_functions import (
     is_wormhole_b0,
     is_wormhole_b0,
     is_blackhole,
     skip_for_blackhole,
-    skip_for_grayskull,
     run_for_wormhole_b0,
 )
 from loguru import logger
-from models.utility_functions import torch2tt_tensor, tt2torch_tensor, pad_by_zero, roundup32
+from models.common.utility_functions import torch2tt_tensor, tt2torch_tensor, roundup32
 
 
 # TODO (7735): Switch to new interleaved_to_sharded with sharded_mem_config input and re-enable BLOCK sharded tests
@@ -64,12 +63,7 @@ def test_sharded_tile(
 
     x = torch.arange(input_size.numel()).reshape(input_size).bfloat16().float()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        input_dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         ttnn.MemoryConfig(
             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
@@ -104,7 +98,6 @@ def test_sharded_tile(
 
 
 # TODO (7735): Switch to new interleaved_to_sharded with sharded_mem_config input and re-enable BLOCK sharded tests
-@skip_for_blackhole("WIP")
 @pytest.mark.parametrize(
     "input_shape, shard_scheme, shard_size, num_cores",
     [
@@ -151,12 +144,7 @@ def test_sharded_rm(
         pytest.skip(f"Need {num_cores} cores to run this test but core grid is {compute_grid_size}")
     x = torch.arange(input_size.numel()).reshape(input_size).bfloat16().float()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        ttnn.bfloat16,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(
         device,
         ttnn.MemoryConfig(
             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
@@ -172,7 +160,6 @@ def test_sharded_rm(
             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
             buffer_type=ttnn.BufferType.L1,
         ),
-        is_l1_aligned=True,
     )
 
     tt_og = xt.cpu().to_torch()
@@ -215,12 +202,7 @@ def test_sharded_untilize(H, num_cores, in_sharded, out_sharded, dtype, device, 
 
     x = torch.randn((N, C, H, W)).bfloat16()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -272,12 +254,7 @@ def test_sharded_tilize(H, num_cores, output_dtype, device, function_level_defau
 
     x = torch.arange(N * C * H * W).reshape((N, C, H, W)).bfloat16()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        ttnn.bfloat16,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(
         device,
         ttnn.MemoryConfig(
             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
@@ -343,163 +320,7 @@ def test_to_layout_height_sharded(device, H):
     assert passing
 
 
-@pytest.mark.skipif(is_wormhole_b0() or is_blackhole(), reason="WH ND hang, see issue #4392")
-@pytest.mark.parametrize("M", [127 * 32])
-@pytest.mark.parametrize("K", [1 * 32])
-@pytest.mark.parametrize("N", [1 * 32])
-@pytest.mark.parametrize("num_cores", [64])
-def test_height_sharded_matmul_1d_padding(device, M, K, N, num_cores):
-    grid_size = device.compute_with_storage_grid_size()
-    if num_cores > (grid_size.x * grid_size.y):
-        pytest.skip(f"Need {num_cores} cores to run this test but core grid is {grid_size}")
-    grid_size = (8, 8)
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    height_shard_spec = [2 * 32, 32]  # [2, 1] in tiles
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.DRAM,
-    )
-
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=ttnn.bfloat16)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=ttnn.bfloat16)
-
-    in0_t = ttnn.interleaved_to_sharded(
-        in0_t,
-        grid_size,
-        height_shard_spec,
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=K // 32,
-        out_subblock_h=1,
-        out_subblock_w=1,
-        per_core_M=2,
-        per_core_N=1,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    )
-
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=None,
-        program_config=program_config,
-        memory_config=sharded_mem_config,
-        dtype=ttnn.bfloat16,
-    )
-
-    output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-
-    pt_out = in0 @ in1
-    tt_out = tt2torch_tensor(output_t)
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
-@pytest.mark.skipif(is_wormhole_b0() or is_blackhole(), reason="WH ND hang, see issue #4392")
-@pytest.mark.parametrize("in0_sharded", [True, False], ids=["in0_sharded", "in0_unsharded"])
-@pytest.mark.parametrize("out_sharded", [True, False], ids=["out_sharded", "out_unsharded"])
-@pytest.mark.parametrize("M, num_cores", [[25088, 98], [50176, 98]])
-@pytest.mark.parametrize("K, N", [[64, 64], [64, 256], [256, 64], [256, 128]])
-@pytest.mark.parametrize("activations_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-@pytest.mark.parametrize("weights_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_sharded_matmul_1d_in1(
-    device,
-    in0_sharded,
-    out_sharded,
-    M,
-    K,
-    N,
-    num_cores,
-    activations_dtype,
-    weights_dtype,
-    function_level_defaults,
-):
-    grid_size = device.compute_with_storage_grid_size()
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if num_cores > (compute_grid_size.x * compute_grid_size.y):
-        pytest.skip(f"Need {num_cores} cores to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    bias_shape = [1, 1, 1, N]
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.DRAM,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)[0]
-
-    output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
-
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
-            in0_t,
-            grid_size,
-            [M // num_cores, K],
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(12, 9),
-        in0_block_w=K // 32,
-        out_subblock_h=8 // (N // 32),
-        out_subblock_w=N // 32,
-        per_core_M=M // 32 // num_cores,
-        per_core_N=N // 32,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    )
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=activations_dtype,
-    )
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-    pt_out = in0 @ in1 + bias
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
-@pytest.mark.parametrize("H, num_cores", [[64, 64]])
-@pytest.mark.parametrize("num_slices", [2])
+@pytest.mark.parametrize("H, num_cores, num_slices", [[64, 64, 2], [2816, 20, 11]])
 @pytest.mark.parametrize(
     "activations_dtype",
     [ttnn.bfloat16, ttnn.bfloat8_b],
@@ -573,7 +394,183 @@ def test_sharded_partial_op(
     assert passing
 
 
-@pytest.mark.parametrize("H, W, num_cores", [[32 * 32, 16 * 32, 64]])
+# Regression: interleaved_to_sharded_partial excludes slice_index from the program-cache hash (it only
+# feeds the runtime read-offset starting_idx_h) and re-applies it on every cache hit via
+# get_dynamic_runtime_args. Two things this guards:
+#   (1) correctness on cache hit -- reading slice N must return slice N's data, not slice 0's (frozen
+#       starting_idx_h). NOTE: this uses DISTINCT per-slice data; the pre-existing test_sharded_partial_op
+#       uses torch.ones, which cannot detect a slice mixup.
+#   (2) perf -- all slices of one partial-slicing loop share a single cached program, so the op must
+#       contribute exactly ONE program-cache entry (a slice_index re-keying regression would make N).
+@pytest.mark.parametrize("H, num_cores, num_slices", [[64, 64, 2], [256, 64, 4]])
+def test_interleaved_to_sharded_partial_program_cache_reuse(device, H, num_cores, num_slices, function_level_defaults):
+    compute_grid_size = device.compute_with_storage_grid_size()
+    if num_cores > (compute_grid_size.x * compute_grid_size.y):
+        pytest.skip(f"Need {num_cores} cores to run this test but core grid is {compute_grid_size}")
+    grid_size = (8, 8)
+    W = 64
+    in0_shape = [1, 1, H, W]
+    new_height = H // num_slices
+
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.L1,
+    )
+
+    # Distinct data per row so that reading the wrong slice is observable (all-ones would hide it).
+    torch.manual_seed(0)
+    in0 = torch.randn(in0_shape).bfloat16().float()
+    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=ttnn.bfloat16)
+
+    height_shard_spec = [new_height, W]
+
+    entries_before = device.num_program_cache_entries()
+    slice_tensors = []
+    for slice_index in range(num_slices):
+        slice_tensors.append(
+            ttnn.interleaved_to_sharded_partial(
+                in0_t,
+                grid_size,
+                height_shard_spec,
+                num_slices,
+                slice_index,
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.ShardOrientation.ROW_MAJOR,
+            )
+        )
+
+    # Every slice reused one program; slice_index is not part of the key.
+    assert device.num_program_cache_entries() - entries_before == 1, (
+        f"interleaved_to_sharded_partial should build ONE program for all {num_slices} slices, "
+        f"built {device.num_program_cache_entries() - entries_before} (slice_index must not be hashed)"
+    )
+
+    # Correctness on the cache-hit path: slice N must hold input rows [N*new_height:(N+1)*new_height].
+    for slice_index, slice_t in enumerate(slice_tensors):
+        got = tt2torch_tensor(slice_t)
+        expected = in0[:, :, slice_index * new_height : (slice_index + 1) * new_height, :]
+        passing, output = comp_pcc(expected, got)
+        assert passing, f"slice {slice_index} returned wrong data on cache hit (stale starting_idx_h): {output}"
+
+
+# Two tiled inputs with the same padded shape but a different logical shape and Alignment share one program: the key
+# pins the padded shape and frees Alignment via relax_tensor_layout_alignment, matching Metal 2.0 (#59915).
+def test_interleaved_to_sharded_partial_same_padded_shape_different_alignment(device, function_level_defaults):
+    # Each slice is a single shard, so any grid works; take the device's so smaller grids run too.
+    compute_grid = device.compute_with_storage_grid_size()
+    grid_size = (compute_grid.x, compute_grid.y)
+    num_slices = 2
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.L1,
+    )
+
+    torch.manual_seed(0)
+    # Padded to [1, 1, 64, 64] by the default 32x32 tile alignment.
+    tt_default = ttnn.from_torch(
+        torch.randn([1, 1, 64, 64]).bfloat16(),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=interleaved_mem_config,
+    )
+    # Padded to the same [1, 1, 64, 64] explicitly, which gives it a different Alignment.
+    tt_explicit = ttnn.tilize_with_val_padding(
+        ttnn.from_torch(
+            torch.randn([1, 1, 30, 64]).bfloat16(),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=interleaved_mem_config,
+        ),
+        [1, 1, 64, 64],
+        0.0,
+        memory_config=interleaved_mem_config,
+    )
+    assert list(tt_default.padded_shape) == list(tt_explicit.padded_shape) == [1, 1, 64, 64]
+
+    def run(tt_input):
+        return ttnn.to_torch(
+            ttnn.interleaved_to_sharded_partial(
+                tt_input,
+                grid_size,
+                [32, 64],
+                num_slices,
+                0,
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.ShardOrientation.ROW_MAJOR,
+            )
+        )
+
+    # The factory works only from the padded shape, so the two inputs share one program: the key frees
+    # Alignment via relax_tensor_layout_alignment (#59915). Each cache-hit output must match a freshly
+    # built program's output.
+    device.disable_and_clear_program_cache()
+    expected = [run(t) for t in (tt_default, tt_explicit)]
+    device.enable_program_cache()
+
+    entries_before = device.num_program_cache_entries()
+    outputs = [run(t) for t in (tt_default, tt_explicit)]
+    assert device.num_program_cache_entries() - entries_before == 1
+    for output, reference in zip(outputs, expected):
+        assert torch.equal(output, reference)
+
+
+# An input stored wider than its tile rounding (logical width 32, padded width 64) has the same padded shape as a
+# plain 64-wide input, but its output keeps the logical width and so has a narrower padded shape. The key covers
+# the output's padded shape, so the two inputs get separate programs (#59915). Height sharding can't reach this:
+# there the shard width, which is keyed, must equal the output width.
+@pytest.mark.parametrize(
+    "shard_scheme",
+    [ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.TensorMemoryLayout.BLOCK_SHARDED],
+    ids=["width", "block"],
+)
+def test_interleaved_to_sharded_partial_width_overpadded_input_gets_own_program(
+    device, shard_scheme, function_level_defaults
+):
+    num_slices = 2
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.L1,
+    )
+
+    torch.manual_seed(0)
+    torch_plain = torch.randn([1, 1, 64, 64]).bfloat16()
+    torch_overpadded = torch.randn([1, 1, 64, 64]).bfloat16()
+    tt_plain = ttnn.from_torch(
+        torch_plain, layout=ttnn.TILE_LAYOUT, device=device, memory_config=interleaved_mem_config
+    )
+    # Logical width 32 stored at padded width 64.
+    tt_overpadded = ttnn.reshape(
+        ttnn.from_torch(torch_overpadded, layout=ttnn.TILE_LAYOUT, device=device, memory_config=interleaved_mem_config),
+        ttnn.Shape([1, 1, 64, 32]),
+        ttnn.Shape([1, 1, 64, 64]),
+    )
+    assert list(tt_plain.padded_shape) == list(tt_overpadded.padded_shape) == [1, 1, 64, 64]
+
+    def run(tt_input):
+        return ttnn.interleaved_to_sharded_partial(
+            tt_input,
+            (2, 1),
+            [32, 32],
+            num_slices,
+            0,
+            shard_scheme,
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )
+
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    entries_before = device.num_program_cache_entries()
+    out_plain = run(tt_plain)
+    out_overpadded = run(tt_overpadded)
+    assert device.num_program_cache_entries() - entries_before == 2
+
+    assert list(out_plain.padded_shape) == [1, 1, 32, 64]
+    assert list(out_overpadded.padded_shape) == [1, 1, 32, 32]
+    assert torch.equal(ttnn.to_torch(out_plain), torch_plain[:, :, :32, :])
+    assert torch.equal(ttnn.to_torch(out_overpadded), torch_overpadded[:, :, :32, :32])
+
+
+@pytest.mark.parametrize("H, W, num_cores, num_slices", [[32 * 32, 16 * 32, 64, 2], [2816, 16 * 32, 64, 11]])
 @pytest.mark.parametrize(
     "activations_dtype",
     [ttnn.bfloat16, ttnn.bfloat8_b],
@@ -584,7 +581,9 @@ def test_sharded_partial_op(
     [ttnn.bfloat16, ttnn.bfloat8_b],
     ids=["out_BFLOAT16", "out_BFLOAT8_B"],
 )
-def test_block_sharded_partial_op(device, H, W, num_cores, activations_dtype, output_dtype, function_level_defaults):
+def test_block_sharded_partial_op(
+    device, H, W, num_cores, num_slices, activations_dtype, output_dtype, function_level_defaults
+):
     compute_grid_size = device.compute_with_storage_grid_size()
     if num_cores > (compute_grid_size.x * compute_grid_size.y):
         pytest.skip(f"Need {num_cores} cores to run this test but core grid is {compute_grid_size}")
@@ -610,7 +609,6 @@ def test_block_sharded_partial_op(device, H, W, num_cores, activations_dtype, ou
     )
 
     block_shard_spec = [2 * 32, 2 * 32]
-    num_slices = 2
 
     for slice_index in range(num_slices):
         in0_t_slice = ttnn.interleaved_to_sharded_partial(
@@ -716,7 +714,7 @@ def test_bcast_hw(device, num_cores, in0_height_sharded, out_height_sharded, in_
     assert passing
 
 
-@pytest.mark.parametrize("H, W, num_cores, num_slices", [[4 * 32, 32 * 32, 64, 2]])
+@pytest.mark.parametrize("H, W, num_cores, num_slices", [[4 * 32, 32 * 32, 64, 2], [2816, 16 * 32, 64, 11]])
 @pytest.mark.parametrize(
     "activations_dtype",
     [ttnn.bfloat16, ttnn.bfloat8_b],
@@ -789,8 +787,7 @@ def test_width_sharded_partial_op(
 @pytest.mark.parametrize("in0_sharded", [True])
 @pytest.mark.parametrize("in1_sharded", [True])
 @pytest.mark.parametrize("out_sharded", [True])
-@pytest.mark.parametrize("H, num_cores", [[128 * 32, 64]])
-@pytest.mark.parametrize("num_slices", [2])
+@pytest.mark.parametrize("H, num_cores, num_slices", [[128 * 32, 64, 2], [2816, 20, 11]])
 @pytest.mark.parametrize(
     "activations_dtype",
     [ttnn.bfloat16, ttnn.bfloat8_b],
@@ -971,12 +968,7 @@ def test_sharded_program_cache(device, function_level_defaults):
     x = torch.ones((N, C, H, W)).bfloat16().float()
     x2 = torch.zeros((N, C, H, W)).bfloat16().float()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT).to(
         device,
         ttnn.MemoryConfig(
             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
@@ -1000,12 +992,7 @@ def test_sharded_program_cache(device, function_level_defaults):
         ),
     )
 
-    xt2 = ttnn.Tensor(
-        x2.reshape(-1).tolist(),
-        x2.shape,
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt2 = ttnn.from_torch(x2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT).to(
         device,
         ttnn.MemoryConfig(
             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
@@ -1048,365 +1035,6 @@ def test_sharded_program_cache(device, function_level_defaults):
     assert eq
 
 
-@pytest.mark.parametrize("in0_sharded", [True, False], ids=["in0_sharded", "in0_unsharded"])
-@pytest.mark.parametrize("out_sharded", [True, False], ids=["out_sharded", "out_unsharded"])
-@pytest.mark.parametrize("M", [1600])
-@pytest.mark.parametrize("N", [1024])
-@pytest.mark.parametrize("K", [256, 512])
-@pytest.mark.parametrize("activations_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-@pytest.mark.parametrize("weights_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_sharded_matmul_2d(
-    device,
-    in0_sharded,
-    out_sharded,
-    M,
-    N,
-    K,
-    activations_dtype,
-    weights_dtype,
-    function_level_defaults,
-):
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    bias_shape = [1, 1, 1, N]
-
-    grid_size = (8, 5)
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)[0]
-
-    output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
-
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
-            in0_t,
-            grid_size,
-            [M // grid_size[1], K // grid_size[0]],
-            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=4,
-        per_core_M=10,
-        per_core_N=4,
-        transpose_mcast=False,
-        fused_activation=None,
-    )
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=activations_dtype,
-    )
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-    pt_out = in0 @ in1 + bias
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
-@pytest.mark.parametrize("in0_sharded", [True, False], ids=["in0_sharded", "in0_interleaved"])
-@pytest.mark.parametrize("in1_sharded", [True, False], ids=["in1_sharded", "in1_interleaved"])
-@pytest.mark.parametrize("out_sharded", [True, False], ids=["out_sharded", "out_interleaved"])
-@pytest.mark.parametrize("activations_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-@pytest.mark.parametrize("weights_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-@pytest.mark.parametrize("output_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_sharded_matmul_2d_in0_height_sharded_in1_width_sharded(
-    device,
-    in0_sharded,
-    in1_sharded,
-    out_sharded,
-    activations_dtype,
-    weights_dtype,
-    output_dtype,
-    function_level_defaults,
-):
-    M = 6 * 32
-    N = 12 * 32
-    K = 2 * 32
-
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    bias_shape = [1, 1, 1, N]
-
-    grid_size = (6, 6)
-    compute_grid_size = device.compute_with_storage_grid_size()
-
-    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.DRAM,
-    )
-    sharded_block_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    # Generate the tensor
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)[0]
-
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
-            in0_t,
-            ttnn.CoreCoord(1, grid_size[0]),
-            [M // grid_size[0], K],
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        )
-
-    if in1_sharded:
-        in1_t = ttnn.interleaved_to_sharded(
-            in1_t,
-            ttnn.CoreCoord(grid_size[1], 1),
-            [K, N // grid_size[1]],
-            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=K // 32,
-        out_subblock_h=1,
-        out_subblock_w=2,
-        per_core_M=M // (32 * grid_size[0]),
-        per_core_N=N // (32 * grid_size[1]),
-        transpose_mcast=False,
-        fused_activation=None,
-    )
-    output_mem_config = sharded_block_mem_config if out_sharded else interleaved_mem_config
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=output_dtype,
-    )
-
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-
-    pt_out = in0 @ in1 + bias
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
-@pytest.mark.parametrize("in0_sharded", [True, False], ids=["in0_sharded", "in0_unsharded"])
-@pytest.mark.parametrize("out_sharded", [True, False], ids=["out_sharded", "out_unsharded"])
-@pytest.mark.parametrize("M", [1600])
-@pytest.mark.parametrize("N", [1024])
-@pytest.mark.parametrize("activations_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-@pytest.mark.parametrize("weights_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_sharded_matmul_2d_transposed(
-    device,
-    in0_sharded,
-    out_sharded,
-    M,
-    N,
-    activations_dtype,
-    weights_dtype,
-    function_level_defaults,
-):
-    K = 256
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    bias_shape = [1, 1, 1, N]
-
-    grid_size = (10, 8)
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)[0]
-
-    output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
-
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
-            in0_t,
-            grid_size,
-            [M // grid_size[0], K // grid_size[1]],
-            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-            ttnn.ShardOrientation.COL_MAJOR,
-        )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=4,
-        per_core_M=5,
-        per_core_N=4,
-        transpose_mcast=True,
-        fused_activation=None,
-    )
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=activations_dtype,
-    )
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-    pt_out = in0 @ in1 + bias
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
-@pytest.mark.skipif(is_blackhole(), reason="BH ND hang, see issue #14745")
-def test_resharded_binary_to_matmul(device, function_level_defaults):
-    grid_size_binary = device.compute_with_storage_grid_size()
-    num_cores_binary = 98
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if num_cores_binary > (compute_grid_size.x * compute_grid_size.y):
-        pytest.skip(f"Need {num_cores_binary} cores to run this test but core grid is {compute_grid_size}")
-    grid_size_matmul = (10, 8)
-    if grid_size_matmul[0] > compute_grid_size.x or grid_size_matmul[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size_matmul} grid size to run this test but core grid is {compute_grid_size}")
-    in0_shape = [1, 1, 6272, 512]
-    in1_shape = in0_shape
-    weight_shape = [1, 1, 512, 256]
-    bias_shape = [1, 1, 1, 256]
-    H = in0_shape[-2]
-    W = in0_shape[-1]
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    height_sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    block_sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    weight = torch.randn(weight_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config)
-    weight_t = torch2tt_tensor(weight, device, tt_memory_config=interleaved_mem_config)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config)[0]
-
-    in0_t = ttnn.interleaved_to_sharded(
-        in0_t,
-        grid_size_binary,
-        [H // num_cores_binary, W],
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-
-    in1_t = ttnn.interleaved_to_sharded(
-        in1_t,
-        grid_size_binary,
-        [H // num_cores_binary, W],
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-
-    output_binary_t = ttnn.add(in0_t, in1_t, memory_config=interleaved_mem_config)
-    output_binary_t = ttnn.interleaved_to_sharded(
-        output_binary_t,
-        grid_size_matmul,
-        [math.ceil((H // 32) / grid_size_matmul[0]) * 32, W // grid_size_matmul[1]],
-        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        ttnn.ShardOrientation.COL_MAJOR,
-    )
-    program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=grid_size_matmul,
-        in0_block_w=2,
-        out_subblock_h=5,
-        out_subblock_w=1,
-        per_core_M=20,
-        per_core_N=1,
-        transpose_mcast=True,
-        fused_activation=None,
-    )
-    output_matmul_t = ttnn.linear(
-        output_binary_t,
-        weight_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=block_sharded_mem_config,
-    )
-    output_matmul_t = ttnn.sharded_to_interleaved(output_matmul_t, interleaved_mem_config)
-
-    tt_out = tt2torch_tensor(output_matmul_t)
-
-    pt_out = (in0 + in1) @ weight
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
 @pytest.mark.skipif(is_blackhole(), reason="BH ND hang, see issue #14745")
 @pytest.mark.parametrize("in_sharded", [True, False], ids=["in0_sharded", "in0_unsharded"])
 @pytest.mark.parametrize("out_sharded", [False], ids=["out_unsharded"])
@@ -1434,12 +1062,7 @@ def test_sharded_untilize_padded_shard(in_sharded, out_sharded, dtype, device, f
 
     x = torch.arange(N * C * H * W).reshape((N, C, H, W)).bfloat16()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -1510,22 +1133,12 @@ def test_sharded_binary_padded_shard(
     x = torch.ones((N, C, H, W)).bfloat16()
     y = torch.ones((N, C, H, W)).bfloat16() * 2
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        activations_dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=activations_dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
 
-    yt = ttnn.Tensor(
-        y.reshape(-1).tolist(),
-        y.shape,
-        activations_dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    yt = ttnn.from_torch(y, dtype=activations_dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -1594,12 +1207,7 @@ def test_block_sharded_untilize_with_unpadding(in_sharded, out_sharded, dtype, d
 
     x = torch.randn((N, C, H, W)).bfloat16()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -1682,12 +1290,7 @@ def test_width_sharded_untilize_with_unpadding(
 
     x = torch.randn((N, C, H, W)).bfloat16()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -1750,12 +1353,7 @@ def test_sharded_tilize_with_val_padding(input_shape, sharding_config, output_dt
 
     x = torch.arange(N * C * H * W).reshape((N, C, H, W)).bfloat16()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        ttnn.bfloat16,
-        ttnn.ROW_MAJOR_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -1784,7 +1382,7 @@ def test_sharded_tilize_with_val_padding(input_shape, sharding_config, output_dt
             interleaved_mem_config,
         )
 
-    tt_got_back = yt.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch_with_padded_shape()
+    tt_got_back = yt.cpu().to_torch_with_padded_shape()
 
     y = torch.nn.functional.pad(x, [0, 0, 0, roundup32(H) - H], "constant", 1.0)
 
@@ -1794,326 +1392,6 @@ def test_sharded_tilize_with_val_padding(input_shape, sharding_config, output_dt
         passing, output = comp_pcc(y, tt_got_back, 0.999)
     logger.info(output)
 
-    assert passing
-
-
-@pytest.mark.parametrize("N", [8, 16])
-@pytest.mark.parametrize("in_sharded", [True], ids=["in0_sharded"])
-@pytest.mark.parametrize("out_sharded", [True], ids=["out_sharded"])
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_sharded_reduce_h(N, in_sharded, out_sharded, dtype, device, function_level_defaults):
-    grid_size = (8, 4)
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    C = 1
-    H = 64
-    W = 2048
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    out_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
-
-    x = torch.randn((N, C, H, W)).bfloat16()
-
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
-        device,
-        interleaved_mem_config,
-    )
-
-    if in_sharded:
-        xt = ttnn.interleaved_to_sharded(
-            xt,
-            grid_size,
-            [N * C * H, W // (grid_size[0] * grid_size[1])],
-            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-            ttnn.ShardOrientation.COL_MAJOR,
-        )
-
-    yt = ttnn.max(xt, 2, memory_config=out_mem_config)
-
-    if out_sharded:
-        yt = ttnn.sharded_to_interleaved(
-            yt,
-            interleaved_mem_config,
-        )
-
-    tt_got_back = yt.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch()
-
-    y = torch.amax(x, 2)
-
-    if dtype == ttnn.bfloat16:
-        passing, output = comp_equal(y, tt_got_back)
-    else:
-        passing, output = comp_pcc(y, tt_got_back, 0.999)
-    logger.info(output)
-
-    assert passing
-
-
-@pytest.mark.parametrize("in0_sharded", [True, False], ids=["in0_sharded", "in0_unsharded"])
-@pytest.mark.parametrize("out_sharded", [True, False], ids=["out_sharded", "out_unsharded"])
-@pytest.mark.parametrize("M", [32, 64])
-@pytest.mark.parametrize("N", [1024])
-@pytest.mark.parametrize("K", [2048, 4096])
-@pytest.mark.parametrize("activations_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-@pytest.mark.parametrize("weights_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_sharded_matmul_1d_in0(
-    device,
-    in0_sharded,
-    out_sharded,
-    M,
-    K,
-    N,
-    activations_dtype,
-    weights_dtype,
-    function_level_defaults,
-):
-    grid_size = (8, 4)
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    if activations_dtype != weights_dtype and is_wormhole_b0():
-        pytest.skip("WH does not work with mixed precision")
-    num_cores = grid_size[0] * grid_size[1]
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    bias_shape = [1, 1, 1, N]
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config, tt_dtype=weights_dtype)[0]
-
-    output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
-
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
-            in0_t,
-            grid_size,
-            [M, K // num_cores],
-            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=2,
-        out_subblock_h=1,
-        out_subblock_w=1,
-        per_core_M=M // 32,
-        per_core_N=1,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=True,
-    )
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=activations_dtype,
-    )
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-    pt_out = in0 @ in1 + bias
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out, 0.98)
-    logger.info(output)
-    assert passing
-
-
-# Have at least one example of 1d matmul with in1 mcasted that runs on WH
-def test_sharded_matmul_1d_in1_wormhole(device, function_level_defaults):
-    M = 4096
-    K = 64
-    N = 256
-    grid_size = (8, 4)
-    num_cores = grid_size[0] * grid_size[1]
-    dtype = ttnn.bfloat16
-
-    grid_size = device.compute_with_storage_grid_size()
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if num_cores > (compute_grid_size.x * compute_grid_size.y):
-        pytest.skip(f"Need {num_cores} cores to run this test but core grid is {compute_grid_size}")
-    in0_shape = [1, 1, M, K]
-    in1_shape = [1, 1, K, N]
-    bias_shape = [1, 1, 1, N]
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.DRAM,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-    bias = torch.randn(bias_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=dtype)
-    bias_t = pad_by_zero(bias, device, tt_memory_config=interleaved_mem_config, tt_dtype=dtype)[0]
-
-    output_mem_config = sharded_mem_config
-
-    in0_t = ttnn.interleaved_to_sharded(
-        in0_t,
-        grid_size,
-        [M // num_cores, K],
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-
-    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=K // 32,
-        out_subblock_h=1,
-        out_subblock_w=1,
-        per_core_M=M // 32 // num_cores,
-        per_core_N=N // 32,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    )
-    output_t = ttnn.linear(
-        in0_t,
-        in1_t,
-        bias=bias_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=dtype,
-    )
-    output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-    pt_out = in0 @ in1 + bias
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
-
-
-@pytest.mark.skipif(is_blackhole(), reason="BH ND hang, see issue #14745")
-@pytest.mark.parametrize("in0_sharded", [True, False], ids=["in0_sharded", "in0_unsharded"])
-@pytest.mark.parametrize("in1_sharded", [True, False], ids=["in1_sharded", "in1_unsharded"])
-@pytest.mark.parametrize("out_sharded", [True, False], ids=["out_sharded", "out_unsharded"])
-@pytest.mark.parametrize(
-    "B, H, M, K, N, out_subblock_h, out_subblock_w",
-    [[12, 16, 384, 64, 384, 1, 6], [12, 16, 384, 384, 64, 4, 2]],
-)
-@pytest.mark.parametrize("activations_dtype", [ttnn.bfloat8_b])
-def test_sharded_matmul_no_mcast(
-    device,
-    in0_sharded,
-    in1_sharded,
-    out_sharded,
-    B,
-    H,
-    M,
-    K,
-    N,
-    out_subblock_h,
-    out_subblock_w,
-    activations_dtype,
-    function_level_defaults,
-):
-    grid_size = (12, 8)
-    compute_grid_size = device.compute_with_storage_grid_size()
-    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
-        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
-    num_cores = grid_size[0] * grid_size[1]
-    in0_shape = [B, H, M, K]
-    in1_shape = [B, H, K, N]
-
-    interleaved_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
-        buffer_type=ttnn.BufferType.DRAM,
-    )
-    sharded_mem_config = ttnn.MemoryConfig(
-        memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        buffer_type=ttnn.BufferType.L1,
-    )
-
-    in0 = torch.randn(in0_shape).bfloat16().float()
-    in1 = torch.randn(in1_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-
-    output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
-
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
-            in0_t,
-            grid_size,
-            [B * H * M // num_cores, K],
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.ShardOrientation.COL_MAJOR,
-        )
-    if in1_sharded:
-        in1_t = ttnn.interleaved_to_sharded(
-            in1_t,
-            grid_size,
-            [B * H * K // num_cores, N],
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.ShardOrientation.COL_MAJOR,
-        )
-
-    program_config = ttnn.MatmulMultiCoreReuseProgramConfig(
-        compute_with_storage_grid_size=grid_size,
-        in0_block_w=K // 32,
-        out_subblock_h=out_subblock_h,
-        out_subblock_w=out_subblock_w,
-        per_core_M=B * H * M // num_cores // 32,
-        per_core_N=N // 32,
-    )
-
-    output_t = ttnn.matmul(
-        in0_t,
-        in1_t,
-        program_config=program_config,
-        memory_config=output_mem_config,
-        dtype=activations_dtype,
-    )
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
-
-    pt_out = in0 @ in1
-
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
     assert passing
 
 
@@ -2149,35 +1427,76 @@ def test_sharded_concat_heads(
         buffer_type=ttnn.BufferType.L1,
     )
 
-    in0 = torch.randn(in0_shape).bfloat16().float()
-
-    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
-
     output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config
 
-    if in0_sharded:
-        in0_t = ttnn.interleaved_to_sharded(
+    # Two iterations with freshly allocated input/output tensors: the second run is a program
+    # cache hit and must rebind the new L1 shards (regression for stale borrowed-buffer bindings).
+    for _ in range(2):
+        in0 = torch.randn(in0_shape).bfloat16().float()
+
+        in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=activations_dtype)
+
+        if in0_sharded:
+            in0_t = ttnn.interleaved_to_sharded(
+                in0_t,
+                grid_size,
+                [B * num_heads * seq_len // num_cores, head_dim],
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.ShardOrientation.COL_MAJOR,
+            )
+
+        output_t = ttnn.experimental.nlp_concat_heads(
             in0_t,
-            grid_size,
-            [B * num_heads * seq_len // num_cores, head_dim],
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.ShardOrientation.COL_MAJOR,
+            memory_config=output_mem_config,
         )
+        if out_sharded:
+            output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
 
-    output_t = ttnn.experimental.nlp_concat_heads(
-        in0_t,
-        memory_config=output_mem_config,
+        pt_out = torch.transpose(in0, -3, -2).reshape([B, 1, seq_len, num_heads * head_dim])
+
+        tt_out = tt2torch_tensor(output_t)
+
+        passing, output = comp_pcc(pt_out, tt_out)
+        logger.info(output)
+        assert passing
+
+
+@pytest.mark.parametrize("in0_shape, grid_size", [([1, 32, 32, 64], (1, 4))])
+def test_sharded_concat_heads_interleaved_output_rejected(
+    device,
+    in0_shape,
+    grid_size,
+    function_level_defaults,
+    expect_error,
+):
+    # Sharded input + interleaved output is rejected in validation: the sharded kernel writes
+    # directly into the output shard (legacy silently produced garbage in this combination).
+    compute_grid_size = device.compute_with_storage_grid_size()
+    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
+        pytest.skip(f"Need {grid_size} grid size to run this test but core grid is {compute_grid_size}")
+    num_cores = grid_size[0] * grid_size[1]
+    B, num_heads, seq_len, head_dim = in0_shape
+
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.DRAM,
     )
-    if out_sharded:
-        output_t = ttnn.sharded_to_interleaved(output_t, interleaved_mem_config)
 
-    pt_out = torch.transpose(in0, -3, -2).reshape([B, 1, seq_len, num_heads * head_dim])
+    in0 = torch.randn(in0_shape).bfloat16().float()
+    in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config, tt_dtype=ttnn.bfloat8_b)
+    in0_t = ttnn.interleaved_to_sharded(
+        in0_t,
+        grid_size,
+        [B * num_heads * seq_len // num_cores, head_dim],
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.ShardOrientation.COL_MAJOR,
+    )
 
-    tt_out = tt2torch_tensor(output_t)
-
-    passing, output = comp_pcc(pt_out, tt_out)
-    logger.info(output)
-    assert passing
+    with expect_error(RuntimeError, "Sharded input requires a sharded output memory config"):
+        ttnn.experimental.nlp_concat_heads(
+            in0_t,
+            memory_config=interleaved_mem_config,
+        )
 
 
 def run_reshard_test(
@@ -2275,7 +1594,7 @@ def test_sharded_to_from_l1(device, input_shape, shard_scheme, shard_orientation
 
     volume = input_shape[0] * input_shape[1] * input_shape[2] * input_shape[3]
     golden = torch.arange(volume).reshape(input_shape).bfloat16()
-    ttl_golden = ttnn.Tensor(golden.reshape(-1).tolist(), golden.shape, input_dtype, ttnn.ROW_MAJOR_LAYOUT)
+    ttl_golden = ttnn.from_torch(golden, dtype=input_dtype, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     ## TEST to/from ##
     ttl_device = ttl_golden.to(device, mem_config)
@@ -2313,12 +1632,7 @@ def test_interleaved_2_sharded_L1(device, dtype, y):
 
     x = torch.randn((1, 1, y, 144 * 32)).bfloat16().float()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        input_dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -2351,12 +1665,7 @@ def test_interleaved_2_sharded_DRAM(device, dtype, y):
 
     x = torch.randn((1, 1, y, 144 * 32)).bfloat16().float()
 
-    xt = ttnn.Tensor(
-        x.reshape(-1).tolist(),
-        x.shape,
-        input_dtype,
-        ttnn.TILE_LAYOUT,
-    ).to(
+    xt = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT).to(
         device,
         interleaved_mem_config,
     )
@@ -2364,7 +1673,6 @@ def test_interleaved_2_sharded_DRAM(device, dtype, y):
     yt = ttnn.interleaved_to_sharded(xt, shard_grid, (y // 8, 18 * 32), shard_scheme, ttnn.ShardOrientation.ROW_MAJOR)
 
 
-@skip_for_grayskull()
 @pytest.mark.parametrize(
     "seq_len",
     (32,),
@@ -2410,7 +1718,7 @@ def test_llama_mlp_width_sharded_to_interleaved_pcc_err(device, seq_len):
         {
             ttnn.CoreRange(
                 ttnn.CoreCoord(0, 0),
-                ttnn.CoreCoord(device.dram_grid_size().x, 0),
+                ttnn.CoreCoord(device.dram_grid_size().x - 1, 0),
             ),
         }
     )
@@ -2526,7 +1834,6 @@ def test_unused_cores(device):
             grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 1))}),
             shard_shape=[32, 64],
             shard_orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            shard_mode=ttnn.ShardMode.PHYSICAL,
         ),
     )
 

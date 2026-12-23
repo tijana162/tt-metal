@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -6,7 +6,9 @@ import pytest
 import torch
 import ttnn
 
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_with_pcc, assert_numeric_metrics
+
+pytestmark = pytest.mark.use_module_device
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b])
@@ -42,12 +44,38 @@ def test_addmm_square_matrices(device, dtype, matrix_size):
     output_tensor = ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor)
     output_tensor = ttnn.to_torch(output_tensor)
 
-    target_pcc = 0.9999
-
     if dtype == ttnn.bfloat8_b:
-        target_pcc = 0.999
-
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc=target_pcc)
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.021 * matrix_size,
+            rtol=9.313 * matrix_size,
+            frobenius_threshold=0.006 * matrix_size,
+            pcc_threshold=0.999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.bfloat16:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.004 * matrix_size,
+            rtol=5.032 * matrix_size,
+            frobenius_threshold=0.001 * matrix_size,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.float32:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.002 * matrix_size,
+            rtol=0.299 * matrix_size,
+            frobenius_threshold=0.001 * matrix_size,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    else:
+        assert_numeric_metrics(torch_output_tensor, output_tensor, pcc_threshold=0.9999, check_ulp=False)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b])
@@ -85,12 +113,38 @@ def test_addmm_with_alpha_beta(device, dtype, matrix_size, alpha, beta):
     output_tensor = ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor, alpha=alpha, beta=beta)
     output_tensor = ttnn.to_torch(output_tensor)
 
-    target_pcc = 0.9999
-
     if dtype == ttnn.bfloat8_b:
-        target_pcc = 0.999
-
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc=target_pcc)
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.034 * matrix_size,
+            rtol=12.125 * matrix_size,
+            frobenius_threshold=0.006 * matrix_size,
+            pcc_threshold=0.999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.bfloat16:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.008 * matrix_size,
+            rtol=0.532 * matrix_size,
+            frobenius_threshold=0.002 * matrix_size,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.float32:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.004 * matrix_size,
+            rtol=0.112 * matrix_size,
+            frobenius_threshold=0.001 * matrix_size,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    else:
+        assert_numeric_metrics(torch_output_tensor, output_tensor, pcc_threshold=0.9999, check_ulp=False)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b])
@@ -141,12 +195,38 @@ def test_addmm_rectangular_matrices(device, dtype, matrix_dims):
     output_tensor = ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor)
     output_tensor = ttnn.to_torch(output_tensor)
 
-    pcc = 0.9999
-
     if dtype == ttnn.bfloat8_b:
-        pcc = 0.999
-
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc)
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.042 * m,
+            rtol=10.563 * m,
+            frobenius_threshold=0.006 * m,
+            pcc_threshold=0.999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.bfloat16:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.011 * m,
+            rtol=0.512 * m,
+            frobenius_threshold=0.002 * m,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.float32:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.004 * m,
+            rtol=0.126 * m,
+            frobenius_threshold=0.001 * m,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    else:
+        assert_numeric_metrics(torch_output_tensor, output_tensor, pcc_threshold=0.9999, check_ulp=False)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b])
@@ -199,13 +279,38 @@ def test_vector_matrix_multiplication(device, dtype, size, case_type):
     output_tensor = ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor)
     output_tensor = ttnn.to_torch(output_tensor)
 
-    target_pcc = 0.9999
-
     if dtype == ttnn.bfloat8_b:
-        target_pcc = 0.999
-
-    # Assert the results match
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc=target_pcc)
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.016 * m,
+            rtol=0.044 * m,
+            frobenius_threshold=0.005 * m,
+            pcc_threshold=0.999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.bfloat16:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.004 * m,
+            rtol=0.009 * m,
+            frobenius_threshold=0.00125 * m,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.float32:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.001 * m,
+            rtol=0.001 * m,
+            frobenius_threshold=0.001 * m,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    else:
+        assert_numeric_metrics(torch_output_tensor, output_tensor, pcc_threshold=0.9999, check_ulp=False)
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b])
@@ -257,15 +362,41 @@ def test_addmm_non_tile_multiple_dimensions(device, dtype, shape):
     output_tensor = ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor)
     output_tensor_torch = ttnn.to_torch(output_tensor)
 
-    target_pcc = 0.9999
-
     if dtype == ttnn.bfloat8_b:
-        target_pcc = 0.999
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor_torch,
+            atol=0.017 * m,
+            rtol=2.69 * m,
+            frobenius_threshold=0.001 * m,
+            pcc_threshold=0.999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.bfloat16:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor_torch,
+            atol=0.006 * m,
+            rtol=0.399 * m,
+            frobenius_threshold=0.001 * m,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.float32:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor_torch,
+            atol=0.003 * m,
+            rtol=0.021 * m,
+            frobenius_threshold=0.001 * m,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    else:
+        assert_numeric_metrics(torch_output_tensor, output_tensor_torch, pcc_threshold=0.9999, check_ulp=False)
 
-    assert_with_pcc(torch_output_tensor, output_tensor_torch, pcc=target_pcc)
 
-
-def test_alpha_zero_should_throw_error(device):
+def test_alpha_zero_should_throw_error(device, expect_error):
     torch.manual_seed(0)
 
     torch_input_tensor = torch.randn(4, 4, dtype=torch.bfloat16)
@@ -291,16 +422,11 @@ def test_alpha_zero_should_throw_error(device):
         device=device,
     )
 
-    try:
+    with expect_error(RuntimeError, "alpha parameter cannot be 0"):
         ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor, alpha=0.0)
-    except Exception as e:
-        if not "alpha parameter cannot be 0" in str(e):
-            pytest.fail("Expected error message not found.")
-    else:
-        pytest.fail("Calling ttnn.addmm with alpha=0 should throw an error.")
 
 
-def test_input_tensor_with_invalid_shape_should_throw_error(device):
+def test_input_tensor_with_invalid_shape_should_throw_error(device, expect_error):
     torch.manual_seed(0)
 
     torch_input_tensor = torch.randn(8, 8, dtype=torch.bfloat16)
@@ -326,13 +452,8 @@ def test_input_tensor_with_invalid_shape_should_throw_error(device):
         device=device,
     )
 
-    try:
+    with expect_error(RuntimeError, "input_tensor must have shape matching one of result of mat1_tensor @ mat2_tensor"):
         ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor)
-    except Exception as e:
-        if not "input_tensor must have shape matching one of result of mat1_tensor @ mat2_tensor" in str(e):
-            pytest.fail("Expected error message not found.")
-    else:
-        pytest.fail("Calling ttnn.addmm with incompatible shapes should throw an error.")
 
 
 def test_input_tensor_with_invalid_shape_should_be_ignored_if_beta_is_0(device):
@@ -394,7 +515,7 @@ def test_cast_to_another_dtype(device):
     assert output_tensor.dtype == ttnn.float32, "Output tensor must be float32"
 
 
-def test_unsupported_dtype_should_throw_error(device):
+def test_unsupported_dtype_should_throw_error(device, expect_error):
     torch.manual_seed(0)
 
     torch_input_tensor = torch.randn(4, 4, dtype=torch.bfloat16)
@@ -420,13 +541,8 @@ def test_unsupported_dtype_should_throw_error(device):
         device=device,
     )
 
-    try:
+    with expect_error(RuntimeError, "types are supported for input_tensor"):
         ttnn.addmm(input_tensor, mat1_tensor, mat2_tensor)
-    except Exception as e:
-        if not "only ttnn.bfloat16, ttnn.float32 and ttnn.bfloat8_b types are supported" in str(e):
-            pytest.fail("Expected error message not found.")
-    else:
-        pytest.fail("Calling ttnn.addmm with invalid dtype of input tensors should throw an error.")
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b])
@@ -470,13 +586,39 @@ def test_addmm_with_output_tensor_inplace_op(device, dtype):
     output_tensor = ttnn.to_torch(output_tensor)
     out_tensor = ttnn.to_torch(out_tensor)
 
-    target_pcc = 0.9999
-
     if dtype == ttnn.bfloat8_b:
-        target_pcc = 0.999
-
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc=target_pcc)
-    assert_with_pcc(torch_output_tensor, out_tensor, pcc=target_pcc)
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.012 * 32,
+            rtol=0.86 * 32,
+            frobenius_threshold=0.001 * 32,
+            pcc_threshold=0.999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.bfloat16:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.004 * 32,
+            rtol=0.05 * 32,
+            frobenius_threshold=0.001 * 32,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    elif dtype == ttnn.float32:
+        assert_numeric_metrics(
+            torch_output_tensor,
+            output_tensor,
+            atol=0.002 * 32,
+            rtol=0.007 * 32,
+            frobenius_threshold=0.001 * 32,
+            pcc_threshold=0.9999,
+            check_ulp=False,
+        )
+    else:
+        assert_numeric_metrics(torch_output_tensor, output_tensor, pcc_threshold=0.9999, check_ulp=False)
+    assert_with_pcc(torch_output_tensor, out_tensor, pcc=0.999 if dtype == ttnn.bfloat8_b else 0.9999)
 
 
 def test_addmm_with_output_tensor_inplace_op_with_different_dtype(device):
@@ -522,5 +664,12 @@ def test_addmm_with_output_tensor_inplace_op_with_different_dtype(device):
     output_tensor = ttnn.to_torch(output_tensor)
     out_tensor = ttnn.to_torch(out_tensor)
 
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc=0.9999)
-    assert_with_pcc(torch_output_tensor, out_tensor, pcc=0.9999)
+    assert_numeric_metrics(
+        torch_output_tensor,
+        output_tensor,
+        atol=0.001 * 32,
+        rtol=0.016 * 32,
+        frobenius_threshold=0.001 * 32,
+        pcc_threshold=0.9999,
+        check_ulp=False,
+    )

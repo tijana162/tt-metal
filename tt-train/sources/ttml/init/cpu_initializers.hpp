@@ -1,11 +1,16 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include <algorithm>
+#include <random>
+#include <thread>
 #include <vector>
 
+#include "autograd/auto_context.hpp"
+#include "core/random.hpp"
 #include "core/xtensor_utils.hpp"
 
 namespace ttml::init {

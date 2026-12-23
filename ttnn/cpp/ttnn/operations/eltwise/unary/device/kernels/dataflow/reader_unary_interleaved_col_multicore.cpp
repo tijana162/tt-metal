@@ -1,9 +1,12 @@
 
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
 
 void kernel_main() {
     uint32_t src_addr = get_arg_val<uint32_t>(0);
@@ -12,22 +15,24 @@ void kernel_main() {
     uint32_t num_blocks = get_arg_val<uint32_t>(3);
 
     constexpr uint32_t cb_id_in0 = 0;
-    constexpr bool src_is_dram = get_compile_time_arg_val(0) == 1;
-    const uint32_t num_tiles_per_2d = get_compile_time_arg_val(1);
-    const uint32_t third_dim = get_compile_time_arg_val(2);
-    const uint32_t number_blocks_per_core = get_compile_time_arg_val(3);
+    const uint32_t num_tiles_per_2d = get_compile_time_arg_val(0);
+    const uint32_t third_dim = get_compile_time_arg_val(1);
+    const uint32_t number_blocks_per_core = get_compile_time_arg_val(2);
+    constexpr auto src_args = TensorAccessorArgs<3>();
+
+    constexpr uint32_t onetile = 1;
+
+    Noc noc;
+    DataflowBuffer dfb(cb_id_in0);
 
 #ifdef OUT_SHARDED
-    cb_wait_front(cb_id_in0, onetile);
+    dfb.wait_front(onetile);
 #else
 
     // single-tile ublocks
-    constexpr uint32_t onetile = 1;
     const uint32_t tile_bytes = get_tile_size(cb_id_in0);
-    const DataFormat data_format = get_dataformat(cb_id_in0);
 
-    const InterleavedAddrGenFast<src_is_dram> s = {
-        .bank_base_address = src_addr, .page_size = tile_bytes, .data_format = data_format};
+    const auto s = TensorAccessor(src_args, src_addr);
 
 #ifdef BACKWARDS
     uint32_t end_id = -num_tiles_per_2d;
@@ -44,12 +49,11 @@ void kernel_main() {
                  i < end_id + num_tiles_per_2d * dim;
                  i = i + tiles_per_row) {
 #endif
-                cb_reserve_back(cb_id_in0, onetile);
-                uint32_t l1_write_addr = get_write_ptr(cb_id_in0);
-                noc_async_read_tile(i + k, s, l1_write_addr);
+                dfb.reserve_back(onetile);
+                noc.async_read(s, dfb, tile_bytes, {.page_id = static_cast<uint32_t>(i + k)}, {.offset_bytes = 0});
 
-                noc_async_read_barrier();
-                cb_push_back(cb_id_in0, onetile);
+                noc.async_read_barrier();
+                dfb.push_back(onetile);
             }
         }
     }

@@ -1,56 +1,52 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/operations/data_movement/common/kernels/common.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t start_id = get_arg_val<uint32_t>(1);
-    uint32_t num_hw_blocks_per_core = get_arg_val<uint32_t>(2);
+    uint32_t start_id = get_arg(args::start_id);
+    uint32_t num_hw_blocks_per_core = get_arg(args::num_hw_blocks_per_core);
 
-    constexpr uint32_t cb_out0 = get_compile_time_arg_val(0);
-    constexpr bool dst_is_dram = get_compile_time_arg_val(1) == 1;
-    constexpr uint32_t Ht = get_compile_time_arg_val(2);
-    constexpr uint32_t H = get_compile_time_arg_val(3);
-    constexpr uint32_t Wt = get_compile_time_arg_val(4);
-    constexpr uint32_t W_per_tile = get_compile_time_arg_val(5);
-    constexpr uint32_t W_per_tile_last = get_compile_time_arg_val(6);
-    constexpr uint32_t HtWt = get_compile_time_arg_val(7);
-    constexpr uint32_t H_size_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t l1_read_offset_bytes = get_compile_time_arg_val(9);
+    constexpr auto Ht = get_arg(args::Ht);
+    constexpr auto Wt = get_arg(args::Wt);
+    constexpr auto W_per_tile = get_arg(args::W_per_tile);
+    constexpr auto W_per_tile_last = get_arg(args::W_per_tile_last);
+    constexpr auto H_size_bytes = get_arg(args::H_size_bytes);
+    constexpr auto l1_read_offset_bytes = get_arg(args::l1_read_offset_bytes);
 
     // single-tile ublocks
     const uint32_t stick_size_bytes = H_size_bytes;
 
-    constexpr bool stick_size_is_pow2 = get_compile_time_arg_val(10) == 1;
-#if (stick_size_is_pow2)
-    constexpr uint32_t log_base_2_of_page_size = get_compile_time_arg_val(11);
-#else
-    constexpr uint32_t page_size = get_compile_time_arg_val(11);
-#endif
-#if (stick_size_is_pow2)
-    const InterleavedPow2AddrGen<dst_is_dram> s = {
-        .bank_base_address = dst_addr, .log_base_2_of_page_size = log_base_2_of_page_size};
-#else
-    const InterleavedAddrGen<dst_is_dram> s = {.bank_base_address = dst_addr, .page_size = page_size};
-#endif
+    const auto s = TensorAccessor(tensor::dst);
+
+    Noc noc;
+    DataflowBuffer dfb(dfb::out);
 
     uint32_t i_stick = start_id;
 
+    // Uses tt::data_movement::common::noc_async_write_sharded for BLOCK/WIDTH-sharded
+    // RM outputs (see reader kernel comment). PR #42130 dropped this on the writer side
+    // too, silently regressing the same 24+ test cases for output sharding.
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {
-            cb_wait_front(cb_out0, Ht);
-            uint32_t l1_read_addr = get_read_ptr(cb_out0);
+            dfb.wait_front(Ht);
+            const uint32_t dfb_read_ptr = dfb.get_read_ptr();
+            uint32_t l1_read_offset = 0;
             uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
             for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
-                uint64_t write_noc_addr = get_noc_addr(i_stick, s);
-                noc_async_write(l1_read_addr, write_noc_addr, stick_size_bytes);
-                l1_read_addr += l1_read_offset_bytes;
+                tt::data_movement::common::noc_async_write_sharded(
+                    noc, dfb_read_ptr + l1_read_offset, s, i_stick, 0, stick_size_bytes);
+                l1_read_offset += l1_read_offset_bytes;
                 i_stick += 1;
             }
-            noc_async_write_barrier();
-            cb_pop_front(cb_out0, Ht);
+            noc.async_write_barrier();
+            dfb.pop_front(Ht);
         }
     }
 }

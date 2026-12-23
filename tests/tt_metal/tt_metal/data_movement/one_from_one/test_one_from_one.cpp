@@ -1,45 +1,48 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "device_fixture.hpp"
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "dm_common.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
 
 using namespace std;
 using namespace tt;
-using namespace tt::test_utils;
+using namespace test_utils;
 
-namespace unit_tests::dm::core_to_core {
+namespace unit_tests::dm::core_from_core {
 // Test config, i.e. test parameters
 struct OneFromOneConfig {
     uint32_t test_id = 0;
-    CoreCoord master_core_coord = CoreCoord();
-    CoreCoord subordinate_core_coord = CoreCoord();
+    CoreCoord master_core_coord = {0, 0};
+    CoreCoord subordinate_core_coord = {0, 0};
     uint32_t num_of_transactions = 0;
     uint32_t transaction_size_pages = 0;
     uint32_t page_size_bytes = 0;
     DataFormat l1_data_format = DataFormat::Invalid;
-
-    // TODO: Add the following parameters
-    //  1. Virtual Channel
-    //  2. Which NOC to use
+    NOC noc_id = NOC::RISCV_1_default;
+    uint32_t num_virtual_channels = 1;
 };
 
 /// @brief Does Requestor Core --> L1 Responder Core --> L1 Requestor Core
 /// @param device
 /// @param test_config - Configuration of the test -- see struct
+/// @param fixture - DispatchFixture pointer for dispatch-aware operations
 /// @return
-bool run_dm(IDevice* device, const OneFromOneConfig& test_config) {
-    // Program
-    Program program = CreateProgram();
-
+bool run_dm(distributed::MeshDevice& mesh_device, const OneFromOneConfig& test_config) {
     const size_t transaction_size_bytes = test_config.transaction_size_pages * test_config.page_size_bytes;
-    const size_t total_size_bytes = transaction_size_bytes * test_config.num_of_transactions;
 
     // (Logical) Core Coordinates and ranges
     CoreRangeSet master_core_set({CoreRange(test_config.master_core_coord)});
@@ -47,98 +50,174 @@ bool run_dm(IDevice* device, const OneFromOneConfig& test_config) {
     // Obtain L1 Address for Storing Data
     // NOTE: We don't know if the whole block of memory is actually available.
     //       This is something that could probably be checked
-    L1AddressInfo master_l1_info =
-        tt::tt_metal::unit_tests::dm::get_l1_address_and_size(device, test_config.master_core_coord);
+    L1AddressInfo master_l1_info = unit_tests::dm::get_l1_address_and_size(mesh_device, test_config.master_core_coord);
     L1AddressInfo subordinate_l1_info =
-        tt::tt_metal::unit_tests::dm::get_l1_address_and_size(device, test_config.subordinate_core_coord);
+        unit_tests::dm::get_l1_address_and_size(mesh_device, test_config.subordinate_core_coord);
     // Checks that both master and subordinate cores have the same L1 base address and size
     if (master_l1_info.base_address != subordinate_l1_info.base_address ||
         master_l1_info.size != subordinate_l1_info.size) {
-        log_error(tt::LogTest, "Mismatch in L1 address or size between master and subordinate cores");
+        log_error(LogTest, "Mismatch in L1 address or size between master and subordinate cores");
         return false;
     }
     // Check if the L1 size is sufficient for the test configuration
     if (master_l1_info.size < transaction_size_bytes) {
-        log_error(tt::LogTest, "Insufficient L1 size for the test configuration");
+        log_error(LogTest, "Insufficient L1 size for the test configuration");
         return false;
     }
     // Assigns a "safe" L1 local address for the master and subordinate cores
     uint32_t l1_base_address = master_l1_info.base_address;
 
-    // Compile-time arguments for kernels
-    vector<uint32_t> requestor_compile_args = {
-        (uint32_t)l1_base_address,
-        (uint32_t)test_config.num_of_transactions,
-        (uint32_t)transaction_size_bytes,
-        (uint32_t)test_config.test_id};
+    const std::string requestor_kernel_path =
+        "tests/tt_metal/tt_metal/data_movement/one_from_one/kernels/requestor_2_0.cpp";
 
-    // Kernels
-    auto requestor_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/data_movement/one_from_one/kernels/requestor.cpp",
-        master_core_set,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = requestor_compile_args});
+    CoreCoord physical_subordinate_core = mesh_device.worker_core_from_logical_core(test_config.subordinate_core_coord);
 
-    // Runtime Arguments
-    CoreCoord physical_subordinate_core = device->worker_core_from_logical_core(test_config.subordinate_core_coord);
-    SetRuntimeArgs(
-        program, requestor_kernel, master_core_set, {physical_subordinate_core.x, physical_subordinate_core.y});
+    using namespace tt::tt_metal::experimental;
+
+    KernelSpec::CompileTimeArgs cta_bindings = {
+        {"l1_addr", (uint32_t)l1_base_address},
+        {"test_id", (uint32_t)test_config.test_id},
+        {"num_vc", (uint32_t)test_config.num_virtual_channels}};
+
+    DataMovementHardwareConfig requestor_hw_config;
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        requestor_hw_config = DataMovementHardwareConfig{};
+    } else {
+        requestor_hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_1,
+                    .noc = test_config.noc_id,
+                },
+        };
+    }
+    KernelSpec requestor_spec{
+        .unique_id = KernelSpecName{"requestor"},
+        .source = requestor_kernel_path,
+        .num_threads = 1,
+        .compile_time_args = cta_bindings,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"num_of_transactions", "transaction_size_bytes", "responder_x", "responder_y"},
+            },
+        .hw_config = requestor_hw_config,
+    };
+
+    ProgramSpec spec{
+        .name = "one_from_one_test",
+        .kernels = {requestor_spec},
+        .work_units = {WorkUnitSpec{
+            .name = "work_unit",
+            .kernels = {requestor_spec.unique_id},
+            .target_nodes = master_core_set,
+        }},
+    };
+
+    Program program(mesh_device, spec);
+
+    ProgramRunArgs run_params;
+    ProgramRunArgs::KernelRunArgs requestor_run_params{.kernel = requestor_spec.unique_id};
+    AddRuntimeArgsForNode(
+        requestor_run_params.runtime_arg_values,
+        test_config.master_core_coord,
+        {
+            {"num_of_transactions", (uint32_t)test_config.num_of_transactions},
+            {"transaction_size_bytes", (uint32_t)transaction_size_bytes},
+            {"responder_x", (uint32_t)physical_subordinate_core.x},
+            {"responder_y", (uint32_t)physical_subordinate_core.y},
+        });
+    run_params.kernel_run_args.push_back(requestor_run_params);
+    program.set_program_run_args(run_params);
 
     // Assign unique id
-    log_info(tt::LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, unit_tests::dm::runtime_host_id);
+    log_info(LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, unit_tests::dm::runtime_host_id);
     program.set_runtime_id(unit_tests::dm::runtime_host_id++);
 
     // Input
     vector<uint32_t> packed_input = generate_packed_uniform_random_vector<uint32_t, bfloat16>(
         -100.0f,
         100.0f,
-        transaction_size_bytes / bfloat16::SIZEOF,
+        transaction_size_bytes / sizeof(bfloat16),
         chrono::system_clock::now().time_since_epoch().count());
 
     // Golden output
     vector<uint32_t> packed_golden = packed_input;
 
     // Launch program and record outputs
-    detail::WriteToDeviceL1(device, test_config.subordinate_core_coord, l1_base_address, packed_input);
-    MetalContext::instance().get_cluster().l1_barrier(device->id());
-    detail::LaunchProgram(device, program);
+    slow_dispatch::WriteToL1(mesh_device, test_config.subordinate_core_coord, l1_base_address, packed_input);
+    MetalContext::instance().get_cluster().l1_barrier(mesh_device.get_device_ids().front());
+
+    auto mesh_workload = distributed::MeshWorkload();
+    vector<uint32_t> coord_data = {0, 0};
+    auto target_devices = distributed::MeshCoordinateRange(distributed::MeshCoordinate(coord_data));
+    mesh_workload.add_program(target_devices, std::move(program));
+
+    auto& cq = mesh_device.mesh_command_queue(0);
+    distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
+    Finish(cq);
     vector<uint32_t> packed_output;
-    detail::ReadFromDeviceL1(
-        device, test_config.master_core_coord, l1_base_address, transaction_size_bytes, packed_output);
+    slow_dispatch::ReadFromL1(
+        mesh_device, test_config.master_core_coord, l1_base_address, transaction_size_bytes, packed_output);
 
     // Results comparison
-    bool pcc = is_close_packed_vectors<bfloat16, uint32_t>(
-        packed_output, packed_golden, [&](const bfloat16& a, const bfloat16& b) { return is_close(a, b); });
+    bool is_equal = (packed_output == packed_golden);
 
-    if (!pcc) {
-        log_error(tt::LogTest, "PCC Check failed");
-        log_info(tt::LogTest, "Golden vector");
+    if (!is_equal) {
+        log_error(LogTest, "Equality Check failed");
+        log_info(LogTest, "Golden vector");
         print_vector<uint32_t>(packed_golden);
-        log_info(tt::LogTest, "Output vector");
+        log_info(LogTest, "Output vector");
         print_vector<uint32_t>(packed_output);
     }
 
-    return pcc;
+    return is_equal;
 }
-}  // namespace unit_tests::dm::core_to_core
 
-/* ========== Test case for one from one data movement; Test id = 5 ========== */
-TEST_F(DeviceFixture, TensixDataMovementOneFromOnePacketSizes) {
-    // Physical Constrains
+void directed_ideal_test(
+    distributed::MeshDevice& mesh_device,
+    uint32_t test_id,
+    CoreCoord master_core_coord,
+    CoreCoord subordinate_core_coord,
+    NOC noc_id = NOC::RISCV_1_default) {
+    // Physical Constraints
     auto [page_size_bytes, max_transmittable_bytes, max_transmittable_pages] =
-        tt::tt_metal::unit_tests::dm::compute_physical_constraints(arch_, devices_.at(0));
+        tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
+
+    // Parameters
+    // Ideal: Less transactions, more data per transaction
+    uint32_t num_of_transactions = 1;
+    uint32_t transaction_size_pages = max_transmittable_pages / num_of_transactions;
+
+    // Test config
+    OneFromOneConfig test_config = {
+        .test_id = test_id,
+        .master_core_coord = master_core_coord,
+        .subordinate_core_coord = subordinate_core_coord,
+        .num_of_transactions = num_of_transactions,
+        .transaction_size_pages = transaction_size_pages,
+        .page_size_bytes = page_size_bytes,
+        .l1_data_format = DataFormat::Float16_b,
+        .noc_id = noc_id,
+    };
+
+    // Run
+    EXPECT_TRUE(run_dm(mesh_device, test_config));
+}
+
+void packet_sizes_test(
+    distributed::MeshDevice& mesh_device,
+    uint32_t test_id,
+    CoreCoord master_core_coord,
+    CoreCoord subordinate_core_coord,
+    NOC noc_id = NOC::RISCV_1_default) {
+    // Physical Constraints
+    auto [page_size_bytes, max_transmittable_bytes, max_transmittable_pages] =
+        unit_tests::dm::compute_physical_constraints(mesh_device);
 
     // Parameters
     uint32_t max_transactions = 256;
     uint32_t max_transaction_size_pages =
-        arch_ == tt::ARCH::BLACKHOLE ? 1024 : 2048;  // Max total transaction size == 64 KB
-
-    // Cores
-    CoreCoord master_core_coord = {0, 0};
-    CoreCoord subordinate_core_coord = {1, 1};
+        mesh_device.arch() == ARCH::BLACKHOLE ? 1024 : 2048;  // Max total transaction size == 64 KB
 
     for (uint32_t num_of_transactions = 1; num_of_transactions <= max_transactions; num_of_transactions *= 4) {
         for (uint32_t transaction_size_pages = 1; transaction_size_pages <= max_transaction_size_pages;
@@ -148,57 +227,254 @@ TEST_F(DeviceFixture, TensixDataMovementOneFromOnePacketSizes) {
             }
 
             // Test config
-            unit_tests::dm::core_to_core::OneFromOneConfig test_config = {
-                .test_id = 5,
+            OneFromOneConfig test_config = {
+                .test_id = test_id,
                 .master_core_coord = master_core_coord,
                 .subordinate_core_coord = subordinate_core_coord,
                 .num_of_transactions = num_of_transactions,
                 .transaction_size_pages = transaction_size_pages,
                 .page_size_bytes = page_size_bytes,
                 .l1_data_format = DataFormat::Float16_b,
+                .noc_id = noc_id,
             };
 
             // Run
-            for (unsigned int id = 0; id < num_devices_; id++) {
-                EXPECT_TRUE(run_dm(devices_.at(id), test_config));
+            EXPECT_TRUE(run_dm(mesh_device, test_config));
+        }
+    }
+}
+
+void virtual_channels_test(
+    distributed::MeshDevice& mesh_device,
+    uint32_t test_id,
+    CoreCoord master_core_coord = {0, 0},
+    CoreCoord subordinate_core_coord = {1, 1}) {
+    // Physical Constraints
+    auto [bytes_per_page, max_transmittable_bytes, max_transmittable_pages] =
+        tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
+
+    std::uint32_t max_num_pages_per_transaction = 1 << 12;
+    std::uint32_t num_of_transactions = 256;  // Constant value
+    std::uint32_t max_num_virtual_channels = 4;
+
+    // Loop through:
+    // 1. NOCs (NOC_0, NOC_1)
+    // 2. Size of transactions
+    // 3. Numbers of virtual channels
+    for (NOC noc_id : {NOC::NOC_0, NOC::NOC_1}) {
+        for (uint32_t pages_per_transaction = 1; pages_per_transaction <= max_num_pages_per_transaction;
+             pages_per_transaction *= 2) {
+            for (uint32_t num_virtual_channels = 1; num_virtual_channels <= max_num_virtual_channels;
+                 num_virtual_channels++) {
+                if (pages_per_transaction > max_transmittable_pages) {
+                    continue;
+                }
+
+                // Test config
+                OneFromOneConfig test_config = {
+                    .test_id = test_id,
+                    .master_core_coord = master_core_coord,
+                    .subordinate_core_coord = subordinate_core_coord,
+                    .num_of_transactions = num_of_transactions,
+                    .transaction_size_pages = pages_per_transaction,
+                    .page_size_bytes = bytes_per_page,
+                    .l1_data_format = DataFormat::Float16_b,
+                    .noc_id = noc_id,
+                    .num_virtual_channels = num_virtual_channels,
+                };
+
+                // Run
+                EXPECT_TRUE(run_dm(mesh_device, test_config));
             }
         }
     }
 }
 
-/* ========== Test case for one from one data movement; Test id = 51 ========== */
-TEST_F(DeviceFixture, TensixDataMovementOneFromOneDirectedIdeal) {
-    uint32_t test_id = 51;  // Arbitrary test ID
+void custom_test(
+    distributed::MeshDevice& mesh_device,
+    uint32_t test_id,
+    CoreCoord master_core_coord,
+    CoreCoord subordinate_core_coord,
+    uint32_t num_of_transactions,
+    uint32_t pages_per_transaction,
+    uint32_t num_virtual_channels,
+    NOC noc_id = NOC::RISCV_1_default) {
+    // Physical Constraints
+    auto [bytes_per_page, max_transmittable_bytes, max_transmittable_pages] =
+        tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
 
-    auto [page_size_bytes, max_transmittable_bytes, max_transmittable_pages] =
-        tt::tt_metal::unit_tests::dm::compute_physical_constraints(arch_, devices_.at(0));
-    // Adjustable Parameters
-    // Ideal: Less transactions, more data per transaction
-    uint32_t num_of_transactions = 1;
-    uint32_t transaction_size_pages = max_transmittable_pages / num_of_transactions;
-    // Cores
-    /*
-        Any two cores that are next to each other on the torus
-         - May be worth considering the performance of this test with different pairs of adjacent cores
-    */
-    CoreCoord master_core_coord = {0, 0};
-    CoreCoord subordinate_core_coord = {0, 1};
+    if (pages_per_transaction > max_transmittable_pages) {
+        log_trace(LogTest, "Skipping test due to page size limitations");
+        return;
+    }
 
-    // Test Config
-    unit_tests::dm::core_to_core::OneFromOneConfig test_config = {
+    // Test config
+    OneFromOneConfig test_config = {
         .test_id = test_id,
         .master_core_coord = master_core_coord,
         .subordinate_core_coord = subordinate_core_coord,
         .num_of_transactions = num_of_transactions,
-        .transaction_size_pages = transaction_size_pages,
-        .page_size_bytes = page_size_bytes,
+        .transaction_size_pages = pages_per_transaction,
+        .page_size_bytes = bytes_per_page,
         .l1_data_format = DataFormat::Float16_b,
+        .noc_id = noc_id,
+        .num_virtual_channels = num_virtual_channels,
     };
 
     // Run
-    for (unsigned int id = 0; id < num_devices_; id++) {
-        EXPECT_TRUE(run_dm(devices_.at(id), test_config));
+    EXPECT_TRUE(run_dm(mesh_device, test_config));
+}
+
+}  // namespace unit_tests::dm::core_from_core
+
+/* ========== TEST CASES ========== */
+
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementOneFromOnePacketSizes) {
+    if (this->device().arch() == ARCH::QUASAR) {
+        // subordinate_core_coord {1, 0} requires at least 2 columns in the compute grid
+        if (this->device().compute_with_storage_grid_size().x < 2) {
+            GTEST_SKIP() << "Skipping: subordinate core {1, 0} requires >= 2 columns, but grid has "
+                         << this->device().compute_with_storage_grid_size().x
+                         << " column(s). Use emu-quasar-2x3 or larger.";
+        }
+        auto [bytes_per_page, max_transmittable_bytes, max_transmittable_pages] =
+            unit_tests::dm::compute_physical_constraints(this->device());
+        unit_tests::dm::core_from_core::OneFromOneConfig test_config = {
+            .test_id = 5,
+            .master_core_coord = {0, 0},
+            .subordinate_core_coord = {1, 0},
+            .num_of_transactions = 4,
+            .transaction_size_pages = 4,
+            .page_size_bytes = bytes_per_page,
+            .l1_data_format = DataFormat::Float16_b};
+        EXPECT_TRUE(run_dm(this->device(), test_config));
+        return;
     }
+    uint32_t test_id = 5;
+    CoreCoord master_core_coord = {0, 0};
+    CoreCoord subordinate_core_coord = {1, 1};
+    unit_tests::dm::core_from_core::packet_sizes_test(
+        this->device(), test_id, master_core_coord, subordinate_core_coord);
+}
+
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementOneFromOneDirectedIdeal) {
+    if (this->device().arch() == ARCH::QUASAR) {
+        // subordinate_core_coord {1, 0} requires at least 2 columns in the compute grid
+        if (this->device().compute_with_storage_grid_size().x < 2) {
+            GTEST_SKIP() << "Skipping: subordinate core {1, 0} requires >= 2 columns, but grid has "
+                         << this->device().compute_with_storage_grid_size().x
+                         << " column(s). Use emu-quasar-2x3 or larger.";
+        }
+        auto [bytes_per_page, max_transmittable_bytes, max_transmittable_pages] =
+            unit_tests::dm::compute_physical_constraints(this->device());
+        unit_tests::dm::core_from_core::OneFromOneConfig test_config = {
+            .test_id = 51,
+            .master_core_coord = {0, 0},
+            .subordinate_core_coord = {1, 0},
+            .num_of_transactions = 4,
+            .transaction_size_pages = 1,
+            .page_size_bytes = bytes_per_page,
+            .l1_data_format = DataFormat::Float16_b};
+        EXPECT_TRUE(run_dm(this->device(), test_config));
+        return;
+    }
+    uint32_t test_id = 51;
+    CoreCoord master_core_coord = {0, 0};
+    CoreCoord subordinate_core_coord = {0, 1};
+    unit_tests::dm::core_from_core::directed_ideal_test(
+        this->device(), test_id, master_core_coord, subordinate_core_coord);
+}
+
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementOneFromOneVirtualChannels) {
+    GTEST_SKIP() << "Skipping test";
+    // Test ID (Arbitrary)
+    uint32_t test_id = 152;
+
+    unit_tests::dm::core_from_core::virtual_channels_test(
+        this->device(),
+        test_id,
+        CoreCoord(0, 0),  // Master Core
+        CoreCoord(0, 1)   // Subordinate Core
+    );
+}
+
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementOneFromOneCustom) {
+    GTEST_SKIP() << "Skipping test";
+    uint32_t test_id = 153;
+
+    // Parameters
+    uint32_t num_of_transactions = 256;
+    uint32_t pages_per_transaction = 1;
+    uint32_t num_virtual_channels = 4;
+
+    unit_tests::dm::core_from_core::custom_test(
+        this->device(),
+        test_id,
+        CoreCoord(0, 0),  // Master Core
+        CoreCoord(0, 1),  // Subordinate Core
+        num_of_transactions,
+        pages_per_transaction,
+        num_virtual_channels);
+}
+
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementOneFromOnePacketSizes2_0) {
+    if (this->device().arch() == ARCH::QUASAR) {
+        // Quasar emulator (1x3 or 2x3): pick a subordinate that exists on the grid
+        // and run a single small config. Full sweep is too large for emulator.
+        auto grid = this->device().compute_with_storage_grid_size();
+        CoreCoord subordinate;
+        if (grid.x >= 2) {
+            subordinate = {1, 0};
+        } else if (grid.y >= 2) {
+            subordinate = {0, 1};
+        } else {
+            GTEST_SKIP() << "Skipping: need at least a 1x2 or 2x1 grid, got " << grid.x << "x" << grid.y;
+        }
+        auto [bytes_per_page, max_transmittable_bytes, max_transmittable_pages] =
+            unit_tests::dm::compute_physical_constraints(this->device());
+        unit_tests::dm::core_from_core::OneFromOneConfig test_config = {
+            .test_id = 159,
+            .master_core_coord = {0, 0},
+            .subordinate_core_coord = subordinate,
+            .num_of_transactions = 4,
+            .transaction_size_pages = 4,
+            .page_size_bytes = bytes_per_page,
+            .l1_data_format = DataFormat::Float16_b,
+        };
+        EXPECT_TRUE(unit_tests::dm::core_from_core::run_dm(this->device(), test_config));
+        return;
+    }
+    uint32_t test_id = 159;
+    unit_tests::dm::core_from_core::packet_sizes_test(this->device(), test_id, CoreCoord(0, 0), CoreCoord(1, 1));
+}
+
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementOneFromOneDirectedIdeal2_0) {
+    if (this->device().arch() == ARCH::QUASAR) {
+        auto grid = this->device().compute_with_storage_grid_size();
+        CoreCoord subordinate;
+        if (grid.x >= 2) {
+            subordinate = {1, 0};
+        } else if (grid.y >= 2) {
+            subordinate = {0, 1};
+        } else {
+            GTEST_SKIP() << "Skipping: need at least a 1x2 or 2x1 grid, got " << grid.x << "x" << grid.y;
+        }
+        auto [bytes_per_page, max_transmittable_bytes, max_transmittable_pages] =
+            unit_tests::dm::compute_physical_constraints(this->device());
+        unit_tests::dm::core_from_core::OneFromOneConfig test_config = {
+            .test_id = 161,
+            .master_core_coord = {0, 0},
+            .subordinate_core_coord = subordinate,
+            .num_of_transactions = 4,
+            .transaction_size_pages = 1,
+            .page_size_bytes = bytes_per_page,
+            .l1_data_format = DataFormat::Float16_b,
+        };
+        EXPECT_TRUE(unit_tests::dm::core_from_core::run_dm(this->device(), test_config));
+        return;
+    }
+    unit_tests::dm::core_from_core::directed_ideal_test(
+        this->device(), 161, CoreCoord(0, 0), CoreCoord(0, 1), NOC::RISCV_1_default);
 }
 
 }  // namespace tt::tt_metal

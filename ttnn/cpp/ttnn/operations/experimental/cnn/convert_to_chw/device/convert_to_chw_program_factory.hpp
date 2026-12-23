@@ -1,14 +1,28 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include "ttnn/operation.hpp"
+#include "convert_to_chw_device_operation_types.hpp"
 
-namespace ttnn::operations::experimental::cnn::detail {
+#include "ttnn/metal_v2_artifacts.hpp"
 
-tt::tt_metal::operation::ProgramWithCallbacks multi_core_convert_to_chw(
-    const Tensor& a, Tensor& output, CoreCoord compute_with_storage_grid_size);
+#include <optional>
 
-}  // namespace ttnn::operations::experimental::cnn::detail
+#include "ttnn/distributed/types.hpp"
+
+namespace ttnn::experimental::prim {
+
+struct ConvertToCHWProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const ConvertToCHWParams& operation_attributes, const Tensor& tensor_args, Tensor& tensor_return_value);
+
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const ConvertToCHWParams& operation_attributes,
+        const Tensor& tensor_args,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
+}  // namespace ttnn::experimental::prim

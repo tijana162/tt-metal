@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,10 +6,11 @@
 
 #include <string>
 #include <map>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <memory>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace tt::tt_metal::tools::mem_bench {
 
@@ -40,18 +41,18 @@ struct L1MemoryMap {
 };
 
 struct Context {
-    std::map<chip_id_t, IDevice*> devices;
-    L1MemoryMap device_address;
+    std::map<ChipId, std::shared_ptr<distributed::MeshDevice>> devices;
+    L1MemoryMap device_address{};
     uint32_t total_size{0};
     uint32_t page_size{0};
     int threads{0};
     int number_reader_kernels{0};
     int number_writer_kernels{0};
-    bool enable_host_copy_with_kernels{0};
+    bool enable_host_copy_with_kernels{false};
     int iterations{0};
 
     Context(
-        const std::map<chip_id_t, IDevice*>& devices_,
+        const std::map<ChipId, std::shared_ptr<distributed::MeshDevice>>& devices_,
         uint32_t total_size_,
         uint32_t page_size_,
         int threads_,

@@ -1,40 +1,56 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 using uint32_t = std::uint32_t;
 
 // tile index to address
-inline uint32_t TADDR(uint32_t ti) { return ti << 11; }
-
 void kernel_main() {
-    uint32_t src0_addr = get_arg_val<uint32_t>(0);
-    uint32_t input_Wt = get_arg_val<uint32_t>(1);
-    uint32_t output_N = get_arg_val<uint32_t>(2);
-    uint32_t output_C = get_arg_val<uint32_t>(3);
-    uint32_t output_Ht = get_arg_val<uint32_t>(4);
-    uint32_t output_Wt = get_arg_val<uint32_t>(5);
+    uint32_t input_Wt = get_arg(args::input_Wt);
+    uint32_t output_N = get_arg(args::output_N);
+    uint32_t output_C = get_arg(args::output_C);
+    uint32_t output_Ht = get_arg(args::output_Ht);
+    uint32_t output_Wt = get_arg(args::output_Wt);
 
-    constexpr uint32_t ALIGNMENT = get_compile_time_arg_val(0);
-    constexpr auto src0_args = TensorAccessorArgs<1>();
+    constexpr uint32_t ALIGNMENT = get_arg(args::ALIGNMENT);
+    constexpr uint32_t ELEMENT_SIZE = get_arg(args::ELEMENT_SIZE);
 
     uint32_t num_sticks_per_input_tile_row = input_Wt << 5;  // Tile height is 32
     uint32_t num_sticks_per_output_tile_row = output_Wt << 5;
 
-    constexpr uint32_t SUBTILE_LINE_BYTES = (16 << 1);
+    // A tile is four 16x16 faces; a face row is 16 values and each tile row spans two faces.
+    constexpr uint32_t SUBTILE_LINE_BYTES = 16 * ELEMENT_SIZE;
+    constexpr uint32_t FACE_BYTES = 16 * SUBTILE_LINE_BYTES;
     constexpr uint32_t onetile = 1;
-    constexpr uint32_t cb_id_in0 = 0;
 
     constexpr bool MISALIGNED = ALIGNMENT > SUBTILE_LINE_BYTES;
-    uint32_t intermed_l1_scratch = MISALIGNED ? get_write_ptr(1) : 0;
+    // The host declares the scratch DFB, and sets WIDE_ALIGNMENT_SCRATCH, only when the DRAM or L1 alignment is
+    // wider than one face row of this element type. That is the same test as MISALIGNED above.
+    // The host and the kernel spell the test separately. The asserts below fail the build if they disagree.
+    // Without the define the token dfb::intermed does not exist. The handle then cannot be built.
+    // A kernel that needs the scratch address but has no handle would copy through L1 address 0.
+#ifdef WIDE_ALIGNMENT_SCRATCH
+    static_assert(MISALIGNED, "host declared the scratch DFB but the kernel's own test disagrees");
+    DataflowBuffer dfb_intermed(dfb::intermed);
+    uint32_t intermed_l1_scratch = dfb_intermed.get_write_ptr();
+#else
+    static_assert(!MISALIGNED, "kernel needs the scratch DFB but the host did not declare it");
+    uint32_t intermed_l1_scratch = 0;
+#endif
     volatile tt_l1_ptr uint8_t* intermed_l1_scratch_ptr = (volatile uint8_t*)intermed_l1_scratch;
 
-    const uint32_t tile_bytes = get_tile_size(cb_id_in0);
+    const auto s0 = TensorAccessor(tensor::src0);
 
-    const auto s0 = TensorAccessor(src0_args, src0_addr, tile_bytes);
+    Noc noc;
+    DataflowBuffer dfb_in0(dfb::in0);
 
     // Sticks are a row of elements in a single tile (32 elements)
     // Stick id increments row-wise
@@ -46,7 +62,7 @@ void kernel_main() {
                 uint32_t base_tile_stick_id = base_tile_row_stick_id;
                 for (uint32_t w = 0; w < output_Wt; w++) {
                     uint32_t output_stick_id = base_tile_stick_id;  // Offset tile id of the current sub tile row
-                    cb_reserve_back(cb_id_in0, onetile);
+                    dfb_in0.reserve_back(onetile);
                     for (uint32_t tile_h = 0; tile_h < 32; tile_h++) {
                         uint32_t input_tile_row_to_read = output_stick_id / num_sticks_per_input_tile_row;
                         uint32_t input_tile_col_to_read = output_stick_id % input_Wt;
@@ -54,54 +70,62 @@ void kernel_main() {
                         uint32_t input_tile_sub_row_to_read =
                             output_stick_id % num_sticks_per_input_tile_row / input_Wt;
 
-                        uint64_t banked_addr = get_noc_addr(input_tile_to_read, s0);
-                        banked_addr +=
-                            (((input_tile_sub_row_to_read >> 4) << 1)
-                             << 9);  // if intra-tile source h is > 16, add 2*512 to subtile offset
-                        banked_addr += ((input_tile_sub_row_to_read & 15) << 5);  // 16 * 2 bytes per face row
+                        // intra-tile offset within the source tile
+                        uint32_t intra_tile_offset = (input_tile_sub_row_to_read >> 4) * 2 * FACE_BYTES +
+                                                     (input_tile_sub_row_to_read & 15) * SUBTILE_LINE_BYTES;
 
-                        uint32_t dest_tr0_l1 = get_write_ptr(cb_id_in0);
-                        dest_tr0_l1 +=
-                            (((tile_h >> 4) << 1) << 9);  // if intra-tile source h is > 16, add 2*512 to subtile offset
-                        dest_tr0_l1 += ((tile_h & 15) << 5);  // 16 * 2 bytes per face row
+                        uint32_t dest_tr0_l1 = dfb_in0.get_write_ptr();
+                        dest_tr0_l1 += (tile_h >> 4) * 2 * FACE_BYTES;  // rows 16-31 are in the bottom two faces
+                        dest_tr0_l1 += (tile_h & 15) * SUBTILE_LINE_BYTES;
 
                         for (uint8_t i = 0; i < 2; ++i) {
                             if (MISALIGNED) {
-                                // if banked addr and dest addr don't share alignment then we need to read to the
-                                // intermediate buffer and then copy it to the correct location
+                                // Need the absolute noc addr to compute alignment relative to source.
+                                uint64_t banked_addr = s0.get_noc_addr(input_tile_to_read) + intra_tile_offset;
                                 uint32_t banked_alignment = banked_addr % ALIGNMENT;
                                 if (dest_tr0_l1 % ALIGNMENT != banked_alignment) {
-                                    // we write to the top of the intermediate buffer as that's aligned, and we write
-                                    // from the closest align source address if source is not aligned to ALIGNMENT then
-                                    // we go to the nearest address that is aligned and copy from there
-                                    noc_async_read(banked_addr - (banked_alignment), intermed_l1_scratch, ALIGNMENT);
+                                    CoreLocalMem<uint32_t> scratch_dst(intermed_l1_scratch);
+                                    noc.async_read(
+                                        s0,
+                                        scratch_dst,
+                                        ALIGNMENT,
+                                        {.page_id = input_tile_to_read,
+                                         .offset_bytes = intra_tile_offset - banked_alignment},
+                                        {.offset_bytes = 0});
                                     volatile tt_l1_ptr uint8_t* dest_tr0_l1_ptr = (volatile uint8_t*)dest_tr0_l1;
-                                    // need the barrier to ensure that we can copy from the intermediate buffer
-                                    noc_async_read_barrier();
-                                    // if source is not aligned to ALIGNMENT then we need to skip forward by the amount
-                                    // needed to align to get to the correct data
+                                    noc.async_read_barrier();
                                     for (uint32_t i = 0; i < SUBTILE_LINE_BYTES; i++) {
                                         dest_tr0_l1_ptr[i] = intermed_l1_scratch_ptr[i + banked_alignment];
                                     }
                                 } else {
-                                    // if source and destination alignment are equivalent then we can read directly to
-                                    // the destination
-                                    noc_async_read(banked_addr, dest_tr0_l1, SUBTILE_LINE_BYTES);
+                                    CoreLocalMem<uint32_t> dst(dest_tr0_l1);
+                                    noc.async_read(
+                                        s0,
+                                        dst,
+                                        SUBTILE_LINE_BYTES,
+                                        {.page_id = input_tile_to_read, .offset_bytes = intra_tile_offset},
+                                        {.offset_bytes = 0});
                                 }
                             } else {
-                                noc_async_read(banked_addr, dest_tr0_l1, SUBTILE_LINE_BYTES);
+                                CoreLocalMem<uint32_t> dst(dest_tr0_l1);
+                                noc.async_read(
+                                    s0,
+                                    dst,
+                                    SUBTILE_LINE_BYTES,
+                                    {.page_id = input_tile_to_read, .offset_bytes = intra_tile_offset},
+                                    {.offset_bytes = 0});
                             }
                             // Read the 16 elements for the row of the face directly adjacent since this comes from the
                             // same input tile
-                            dest_tr0_l1 += 512;  // 16 subtile rows of 16 elements of 2 bytes for bfloat16 (16 * 16 * 2)
-                            banked_addr += 512;
+                            dest_tr0_l1 += FACE_BYTES;
+                            intra_tile_offset += FACE_BYTES;
                         }
 
                         output_stick_id += output_Wt;
                     }
-                    noc_async_read_barrier();
+                    noc.async_read_barrier();
                     // notifies the unpacker that the buffer is populated
-                    cb_push_back(cb_id_in0, onetile);
+                    dfb_in0.push_back(onetile);
 
                     base_tile_stick_id += 1;
                 }

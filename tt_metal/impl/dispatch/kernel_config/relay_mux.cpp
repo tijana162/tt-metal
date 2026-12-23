@@ -1,21 +1,21 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "relay_mux.hpp"
-#include "context/metal_context.hpp"
+#include "context/context_descriptor.hpp"
 #include "dispatch/kernel_config/fd_kernel.hpp"
-#include "dispatch_core_common.hpp"
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/fabric_context.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <bit>
 #include <tt-logger/tt-logger.hpp>
-#include "tt_align.hpp"
-#include "tt_metal.hpp"
-#include "umd/device/tt_core_coordinates.h"
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/execution/slow_dispatch.hpp"
+#include <tt-umd/types/core_coordinates.hpp>
 #include <algorithm>
-#include <tt-metalium/fabric.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 namespace tt::tt_metal {
 
@@ -24,23 +24,21 @@ void RelayMux::GenerateStaticConfigs() {
     uint32_t l1_size = 0;
 
     if (GetCoreType() == CoreType::WORKER) {
-        l1_base = tt::tt_metal::MetalContext::instance().hal().get_dev_addr(
+        l1_base = descriptor_.hal().get_dev_addr(
             tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
-        l1_size = tt::tt_metal::MetalContext::instance().hal().get_dev_size(
+        l1_size = descriptor_.hal().get_dev_size(
             tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE);
     } else {
-        l1_base = MetalContext::instance().hal().get_dev_addr(
+        l1_base = descriptor_.hal().get_dev_addr(
             tt::tt_metal::HalProgrammableCoreType::IDLE_ETH, tt::tt_metal::HalL1MemAddrType::UNRESERVED);
-        l1_size = MetalContext::instance().hal().get_dev_size(
+        l1_size = descriptor_.hal().get_dev_size(
             tt::tt_metal::HalProgrammableCoreType::IDLE_ETH, tt::tt_metal::HalL1MemAddrType::BASE);
     }
     static_config_.buffer_base_address =
-        tt::align(l1_base, tt::tt_metal::MetalContext::instance().hal().get_alignment(tt::tt_metal::HalMemType::L1));
+        tt::align(l1_base, descriptor_.hal().get_alignment(tt::tt_metal::HalMemType::L1));
 
-    const uint16_t channel =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(device_->id());
-    logical_core_ = MetalContext::instance().get_dispatch_core_manager().fabric_mux_core(
-        device_->id(), channel, this->cq_id_, tunnel_id_);
+    const uint16_t channel = descriptor_.cluster().get_assigned_channel_for_device(device_->id());
+    logical_core_ = dispatch_core_manager_.fabric_mux_core(device_->id(), channel, this->cq_id_, tunnel_id_);
 
     // Count number of value kernels that need the channels
     const auto kernels_requiring_full_size_channel =
@@ -56,12 +54,12 @@ void RelayMux::GenerateStaticConfigs() {
     static_config_.num_full_size_channels = kernels_requiring_full_size_channel;
     static_config_.num_header_only_channels = kernels_requiring_header_only_channel;
 
-    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& control_plane = get_control_plane_ref();
     const auto& fabric_context = control_plane.get_fabric_context();
 
     // Buffer size for the Mux must matching downstream fabric router size
     // Round down to nearest power of 2
-    uint32_t mux_buffer_size = std::bit_floor(tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    uint32_t mux_buffer_size = std::bit_floor(fabric_context.get_fabric_max_payload_size_bytes());
     uint32_t header_size = fabric_context.get_fabric_packet_header_size_bytes();
     static_config_.buffer_size_bytes = header_size + mux_buffer_size;
     uint32_t num_slots = 16;
@@ -73,6 +71,7 @@ void RelayMux::GenerateStaticConfigs() {
     // FabricMuxConfig only accepts Worker or Idle Eth. Eth is not accepted.
     CoreType mux_config_core = GetCoreType() == CoreType::WORKER ? CoreType::WORKER : CoreType::IDLE_ETH;
     mux_kernel_config_ = std::make_shared<tt::tt_fabric::FabricMuxConfig>(
+        control_plane,
         static_config_.num_full_size_channels.value(),
         static_config_.num_header_only_channels.value(),
         num_slots,
@@ -80,7 +79,8 @@ void RelayMux::GenerateStaticConfigs() {
         static_config_.buffer_size_bytes.value(),
         static_config_.buffer_base_address.value(),
         mux_config_core);
-    mux_ct_args_ = mux_kernel_config_->get_fabric_mux_compile_time_args();
+
+    mux_ct_args_ = mux_kernel_config_->get_fabric_mux_compile_time_args_for_relay_mux();
 
     uint32_t mux_buffer_end = mux_kernel_config_->get_memory_map_end_address();
     TT_ASSERT(mux_buffer_end < l1_size, "RelayMux Buffer End {} Exceeds Max L1 {}", mux_buffer_end, l1_size);
@@ -89,46 +89,16 @@ void RelayMux::GenerateStaticConfigs() {
     TT_FATAL(!(d2h_ && device_->is_mmio_capable()), "There is no D2H (return path) for MMIO devices");
     if (d2h_) {
         // Get the device which is upstream
-        destination_device_id = tt::tt_metal::FDKernel::GetUpstreamDeviceId(device_id_);
+        destination_device_id = tt::tt_metal::FDKernel::GetUpstreamDeviceId(descriptor_, device_id_);
     } else {
         // Get the device which is downstream on the specified tunnel
-        destination_device_id = tt::tt_metal::FDKernel::GetDownstreamDeviceId(device_id_, tunnel_id_);
+        destination_device_id = tt::tt_metal::FDKernel::GetDownstreamDeviceId(descriptor_, device_id_, tunnel_id_);
     }
-    const auto src_fabric_node_id = tt::tt_fabric::get_fabric_node_id_from_physical_chip_id(device_id_);
-    const auto dst_fabric_node_id = tt::tt_fabric::get_fabric_node_id_from_physical_chip_id(destination_device_id);
+    const auto src_fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(device_id_);
+    const auto dst_fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(destination_device_id);
 
-    auto get_link_idx = [&](tt::tt_fabric::FabricNodeId src_fabric_node_id,
-                            tt::tt_fabric::FabricNodeId dst_fabric_node_id) -> uint32_t {
-        if (tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster() && device_->is_mmio_capable()) {
-            const auto forwarding_direction =
-                control_plane.get_forwarding_direction(src_fabric_node_id, dst_fabric_node_id);
-            TT_FATAL(
-                forwarding_direction.has_value(),
-                "No forwarding directions found from {} to {}",
-                src_fabric_node_id,
-                dst_fabric_node_id);
-            const auto& fabric_channels =
-                control_plane.get_active_fabric_eth_channels_in_direction(src_fabric_node_id, *forwarding_direction);
-
-            for (auto i = 0; i < fabric_channels.size(); i++) {
-                const auto fabric_route =
-                    control_plane.get_fabric_route(src_fabric_node_id, dst_fabric_node_id, fabric_channels[i]);
-                if (fabric_route.size() == 1) {
-                    return i;
-                }
-            }
-        } else {
-            const auto& available_links =
-                tt_fabric::get_forwarding_link_indices(src_fabric_node_id, dst_fabric_node_id);
-            TT_FATAL(
-                !available_links.empty(), "No links available from {} to {}", src_fabric_node_id, dst_fabric_node_id);
-            return available_links.back();
-        }
-
-        TT_THROW("Unable to find forwarding link from {} to {}", src_fabric_node_id, dst_fabric_node_id);
-    };
-
-    auto link_index = get_link_idx(src_fabric_node_id, dst_fabric_node_id);
+    auto link_index = get_dispatch_link_index(
+        control_plane, descriptor_.cluster().is_galaxy_cluster(), src_fabric_node_id, dst_fabric_node_id, device_);
     log_debug(
         tt::LogMetal,
         "RelayMux Device:{}, HeaderCh:{}, FullCh:{}, FullB:{}, Logical:{}, Virtual: {}, D2H: {} Channel Size: {}, Num "
@@ -148,14 +118,13 @@ void RelayMux::GenerateStaticConfigs() {
         link_index);
 
     mux_rt_args_ = mux_kernel_config_->get_fabric_mux_run_time_args(
-        src_fabric_node_id, dst_fabric_node_id, link_index, *program_, {logical_core_});
+        control_plane, src_fabric_node_id, dst_fabric_node_id, link_index, *program_, {logical_core_});
 }
 
 void RelayMux::GenerateDependentConfigs() {}
 
 void RelayMux::CreateKernel() {
-    auto mux_kernel =
-        configure_kernel_variant(dispatch_kernel_file_names[FABRIC_MUX], mux_ct_args_, {}, false, false, false);
+    auto mux_kernel = configure_kernel_variant(dispatch_kernel_file_names[FABRIC_MUX], mux_ct_args_, {});
 
     tt::tt_metal::SetRuntimeArgs(*program_, mux_kernel, logical_core_, mux_rt_args_);
 }
@@ -198,9 +167,8 @@ void assemble_fabric_mux_client_config_args(
         fabric_mux->GetMuxKernelConfig()->get_channel_credits_stream_id(ch_type, ch_index);
 }
 
-int get_num_hops(chip_id_t mmio_dev_id, chip_id_t downstream_dev_id) {
-    const auto dev_mmio_device_id =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_associated_mmio_device(mmio_dev_id);
+int get_num_hops(const ContextDescriptor& descriptor, ChipId mmio_dev_id, ChipId downstream_dev_id) {
+    const auto dev_mmio_device_id = descriptor.cluster().get_associated_mmio_device(mmio_dev_id);
 
     if (dev_mmio_device_id != mmio_dev_id) {
         TT_THROW(
@@ -209,8 +177,7 @@ int get_num_hops(chip_id_t mmio_dev_id, chip_id_t downstream_dev_id) {
             dev_mmio_device_id);
     }
 
-    auto tunnels_from_mmio =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_tunnels_from_mmio_device(mmio_dev_id);
+    auto tunnels_from_mmio = descriptor.cluster().get_tunnels_from_mmio_device(mmio_dev_id);
 
     constexpr size_t k_MaxTunnelSize = 5;  // 4 remote + 1 mmio
     for (const auto& tunnel : tunnels_from_mmio) {
@@ -229,4 +196,39 @@ int get_num_hops(chip_id_t mmio_dev_id, chip_id_t downstream_dev_id) {
         "RelayMux Downstream device {} is not found in tunnel from MMIO device {}", downstream_dev_id, mmio_dev_id);
     return -1;
 }
+
+uint32_t RelayMux::get_dispatch_link_index(
+    const tt_fabric::ControlPlane& control_plane,
+    bool is_galaxy_cluster,
+    tt::tt_fabric::FabricNodeId src_fabric_node_id,
+    tt::tt_fabric::FabricNodeId dst_fabric_node_id,
+    IDevice* device) {
+    if (is_galaxy_cluster && device->is_mmio_capable()) {
+        const auto forwarding_direction =
+            control_plane.get_forwarding_direction(src_fabric_node_id, dst_fabric_node_id);
+        TT_FATAL(
+            forwarding_direction.has_value(),
+            "No forwarding directions found from {} to {}",
+            src_fabric_node_id,
+            dst_fabric_node_id);
+        const auto& fabric_channels =
+            control_plane.get_active_fabric_eth_channels_in_direction(src_fabric_node_id, *forwarding_direction);
+
+        for (auto i = 0; i < fabric_channels.size(); i++) {
+            const auto fabric_route =
+                control_plane.get_fabric_route(src_fabric_node_id, dst_fabric_node_id, fabric_channels[i]);
+            if (fabric_route.size() == 1) {
+                return i;
+            }
+        }
+    } else {
+        const auto& available_links =
+            tt_fabric::get_forwarding_link_indices(control_plane, src_fabric_node_id, dst_fabric_node_id);
+        TT_FATAL(!available_links.empty(), "No links available from {} to {}", src_fabric_node_id, dst_fabric_node_id);
+        return available_links.back();
+    }
+
+    TT_THROW("Unable to find forwarding link from {} to {}", src_fabric_node_id, dst_fabric_node_id);
+}
+
 }  // namespace tt::tt_metal

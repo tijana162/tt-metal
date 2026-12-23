@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -7,10 +7,11 @@
 #include "flatbuffer/base_types_to_flatbuffer.hpp"
 #include "lightmetal/host_api_capture_helpers.hpp"
 #include "program_types_generated.h"
-#include <core_coord.hpp>
-#include <kernel_types.hpp>
-#include <sub_device_types.hpp>
-#include <buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include "kernels/kernel.hpp"
 
 namespace tt::tt_metal {
 
@@ -60,6 +61,6 @@ flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<flatbuffer::RuntimeA
     flatbuffers::FlatBufferBuilder& builder, const std::shared_ptr<RuntimeArgs>& runtime_args);
 
 flatbuffers::Offset<flatbuffers::Vector<uint8_t>> to_flatbuffer(
-    flatbuffers::FlatBufferBuilder& builder, tt::stl::Span<const SubDeviceId> sub_device_ids);
+    flatbuffers::FlatBufferBuilder& builder, ttsl::Span<const SubDeviceId> sub_device_ids);
 
 }  // namespace tt::tt_metal

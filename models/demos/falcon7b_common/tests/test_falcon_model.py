@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -6,6 +6,7 @@ import pytest
 import torch
 from loguru import logger
 
+from models.common.utility_functions import tt_tensors_to_torch_tensors
 from models.demos.falcon7b_common.tests.test_utils import (
     concat_device_out_layer_present,
     get_num_devices,
@@ -14,8 +15,7 @@ from models.demos.falcon7b_common.tests.test_utils import (
 )
 from models.demos.falcon7b_common.tt.falcon_model import TtFalconModel
 from models.demos.falcon7b_common.tt.model_config import get_model_config
-from models.utility_functions import tt_tensors_to_torch_tensors
-from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
+from tt_py_test_utils_common.comparison_funcs import comp_pcc
 
 
 class PytorchFalconModel(torch.nn.Module):
@@ -47,11 +47,10 @@ def run_test_FalconModel_inference(
     pcc,
     model_config,
     tt_cache_path,
-    model_location_generator,
 ):
     num_devices = get_num_devices(mesh_device)
     global_batch = batch * num_devices
-    hugging_face_reference_model, state_dict = load_hf_model(model_location_generator, model_version)
+    hugging_face_reference_model, state_dict = load_hf_model(model_version)
     configuration = hugging_face_reference_model.config
 
     # Prepare input ------------------------------------------------------------------------

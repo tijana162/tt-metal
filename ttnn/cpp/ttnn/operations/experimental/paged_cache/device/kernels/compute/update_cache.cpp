@@ -1,14 +1,16 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
 
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/pack_untilize.h"
-#include "compute_kernel_api/tilize.h"
-
-namespace NAMESPACE {
+#include "api/compute/common.h"
+#include "api/compute/pack_untilize.h"
+#include "api/compute/tilize.h"
+#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "experimental/kernel_args.h"
+#include "api/compute/pack.h"
 
 // Helper constexpr function to compute num_blocks_per_col
 constexpr uint32_t compute_num_blocks_per_col(uint32_t per_core_block_tile_cnt) {
@@ -23,65 +25,40 @@ constexpr uint32_t compute_num_blocks_per_col(uint32_t per_core_block_tile_cnt) 
     return 1;
 }
 
-void MAIN {
-    constexpr uint32_t cache_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t in_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t untilized_cache_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t untilized_cache2_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t untilized_in_cb = get_compile_time_arg_val(4);
-    constexpr uint32_t out_cb = get_compile_time_arg_val(5);
-    constexpr uint32_t Wt = get_compile_time_arg_val(6);
-    constexpr uint32_t num_heads = get_compile_time_arg_val(7);
+void kernel_main() {
+    constexpr auto Wt = get_arg(args::Wt);
+    constexpr auto num_heads = get_arg(args::num_heads);
 
-    constexpr uint32_t num_blocks_per_col = compute_num_blocks_per_col(Wt);
-    constexpr uint32_t block_ct_dim = Wt / num_blocks_per_col;
-    constexpr uint32_t full_ct_dim = Wt;
+    // Build each DataflowBuffer once, at kernel scope, and pass it to the helpers by reference. The id-only
+    // helper forms build their own buffers, and on Quasar a DataflowBuffer drains when it goes out of scope
+    // (#60848): the input untilize's untilized_in would wait at helper return for the writer, which pops it
+    // only after the head loop, and each head's cache drain would wait on the reader's next head.
+    DataflowBuffer in(dfb::in), untilized_in(dfb::untilized_in);
+    DataflowBuffer cache(dfb::cache), untilized_cache(dfb::untilized_cache);
+    DataflowBuffer untilized_cache2(dfb::untilized_cache2), out(dfb::out);
 
-    compute_kernel_hw_startup(in_cb, untilized_in_cb);
-    pack_untilize_init<block_ct_dim, full_ct_dim>(in_cb, untilized_in_cb);
+    compute_kernel_hw_startup(dfb::in, dfb::untilized_in);
 
-    cb_reserve_back(untilized_in_cb, Wt);
-    for (uint32_t b = 0; b < num_blocks_per_col; ++b) {
-        cb_wait_front(in_cb, block_ct_dim);
-        pack_untilize_block<block_ct_dim, full_ct_dim>(in_cb, 1, untilized_in_cb, b);
-        cb_pop_front(in_cb, block_ct_dim);
-    }
-    cb_push_back(untilized_in_cb, Wt);
+    // Untilize input (standalone operation)
+    compute_kernel_lib::untilize<
+        Wt,
+        dfb::in,
+        dfb::untilized_in,
+        compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
+        compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(in, untilized_in, 1);
 
-    reconfig_data_format_srca(in_cb, cache_cb);
-    pack_reconfig_data_format(untilized_in_cb, untilized_cache_cb);
     for (uint32_t cur_head = 0; cur_head < num_heads; ++cur_head) {
-        pack_untilize_init<block_ct_dim, full_ct_dim>(cache_cb, untilized_cache_cb);
+        compute_kernel_lib::untilize<Wt, dfb::cache, dfb::untilized_cache>(cache, untilized_cache, 1);
 
-        // Untilize a block from the cache
-        cb_reserve_back(untilized_cache_cb, Wt);
-
-        for (uint32_t b = 0; b < num_blocks_per_col; ++b) {
-            cb_wait_front(cache_cb, block_ct_dim);
-            pack_untilize_block<block_ct_dim, full_ct_dim>(cache_cb, 1, untilized_cache_cb, b);
-            cb_pop_front(cache_cb, block_ct_dim);
-        }
-
-        cb_push_back(untilized_cache_cb, Wt);
-
-        pack_untilize_uninit(untilized_cache_cb);
-
-        reconfig_data_format_srca(cache_cb, untilized_cache2_cb);
-        pack_reconfig_data_format(untilized_cache_cb, out_cb);
-
-        tilize_init(untilized_cache2_cb, Wt, out_cb);
-
-        // Wait on writer to update block. Tilize.
-        cb_wait_front(untilized_cache2_cb, Wt);
-
-        cb_reserve_back(out_cb, Wt);
-
-        tilize_block(untilized_cache2_cb, Wt, out_cb);
-
-        cb_push_back(out_cb, Wt);
-        cb_pop_front(untilized_cache2_cb, Wt);
-        tilize_uninit_with_dt(untilized_cache2_cb, cache_cb, out_cb);
-        pack_reconfig_data_format(out_cb, untilized_cache_cb);
+        // Wait on writer to update block, then tilize back
+#ifdef ARCH_QUASAR
+        // Quasar: tilize_init programs unpack+math only and pack_reconfig_data_format is gasket-only, so
+        // the packer's L1 destination (BFD) still points at dfb::untilized_cache from the untilize above
+        // -> the re-tilized block would land in the untilize ring and dfb::out would never be written
+        // (all-zero cache block). Retarget the packer BFD before packing.
+        pack_init(dfb::out);
+#endif
+        compute_kernel_lib::tilize<Wt, dfb::untilized_cache2, dfb::out>(untilized_cache2, out, 1);
     }
 }
-}  // namespace NAMESPACE

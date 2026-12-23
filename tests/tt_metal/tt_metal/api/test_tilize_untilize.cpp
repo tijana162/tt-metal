@@ -1,24 +1,25 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <limits>
+#include <numeric>
 #include <vector>
 #include <type_traits>
 #include <sys/types.h>
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/assert.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
 
 namespace reference {
 template <typename T>
 std::vector<T> untilize_nchw(
-    tt::stl::Span<const T> in, const PhysicalSize& shape, std::optional<PhysicalSize> tile_shape) {
+    ttsl::Span<const T> in, const PhysicalSize& shape, std::optional<PhysicalSize> tile_shape) {
     std::vector<T> result;
     if (in.size() == 0) {
         return result;
@@ -27,7 +28,7 @@ std::vector<T> untilize_nchw(
     auto tile_H = tile_shape.has_value() ? tile_shape.value()[0] : tt::constants::TILE_HEIGHT;
     auto tile_W = tile_shape.has_value() ? tile_shape.value()[1] : tt::constants::TILE_WIDTH;
 
-    TT_ASSERT(shape[0] % tile_H == 0 && shape[1] % tile_W == 0);
+    TT_FATAL(shape[0] % tile_H == 0 && shape[1] % tile_W == 0, "Shape dimensions must be divisible by tile dimensions");
 
     // Untilize into row major
     uint32_t H = shape[0];
@@ -42,7 +43,7 @@ std::vector<T> untilize_nchw(
                     T val = in[linear];
                     auto w = wt + ws;
                     auto h = ht + hs;
-                    auto offs = w + h * W;  // + batch_index * H * W;
+                    auto offs = w + (h * W);  // + batch_index * H * W;
                     result[offs] = val;
                     linear++;
                 }
@@ -56,7 +57,7 @@ std::vector<T> untilize_nchw(
 // Converts a linear non-zero-padded row-major tensor to 32-swizzled tilized row-major tensor
 template <typename T>
 std::vector<T> tilize_nchw(
-    tt::stl::Span<const T> in_rowmajor, const PhysicalSize& shape, std::optional<PhysicalSize> tile_shape) {
+    ttsl::Span<const T> in_rowmajor, const PhysicalSize& shape, std::optional<PhysicalSize> tile_shape) {
     std::vector<T> tilized_result;
     if (in_rowmajor.size() == 0) {
         return tilized_result;
@@ -65,7 +66,7 @@ std::vector<T> tilize_nchw(
     auto tile_H = tile_shape.has_value() ? tile_shape.value()[0] : tt::constants::TILE_HEIGHT;
     auto tile_W = tile_shape.has_value() ? tile_shape.value()[1] : tt::constants::TILE_WIDTH;
 
-    TT_ASSERT(shape[0] % tile_H == 0 && shape[1] % tile_W == 0);
+    TT_FATAL(shape[0] % tile_H == 0 && shape[1] % tile_W == 0, "Shape dimensions must be divisible by tile dimensions");
 
     uint32_t H = shape[0];
     uint32_t W = shape[1];
@@ -78,7 +79,7 @@ std::vector<T> tilize_nchw(
                 for (auto wt = 0; wt < tile_W; wt++) {
                     auto w = wt + ws;
                     auto h = ht + hs;
-                    auto in_offs = w + h * W;
+                    auto in_offs = w + (h * W);
                     auto val = in_rowmajor[in_offs];
                     tilized_result[out_index] = val;
                     out_index++;
@@ -92,7 +93,7 @@ std::vector<T> tilize_nchw(
 
 template <class T>
 std::vector<T> convert_to_tile_layout(
-    tt::stl::Span<const T> data,
+    ttsl::Span<const T> data,
     std::optional<PhysicalSize> tile_shape,
     std::optional<PhysicalSize> face_shape,
     const bool transpose_face,
@@ -109,7 +110,7 @@ std::vector<T> convert_to_tile_layout(
     auto face_W = face_shape.has_value() ? face_shape.value()[1] : tt::constants::FACE_WIDTH;
     auto tile_HW = tile_H * tile_W;
     auto face_HW = face_H * face_W;
-    TT_ASSERT(data.size() % tile_HW == 0);
+    TT_FATAL(data.size() % tile_HW == 0, "data size must be divisible by tile_HW");
     int num_tiles = data.size() / tile_HW;
     for (int tile_idx = 0; tile_idx < num_tiles; tile_idx++) {
         std::vector<T> top_left;
@@ -119,7 +120,7 @@ std::vector<T> convert_to_tile_layout(
 
         if (transpose_face) {
             for (int col = 0; col < tile_W; col++) {
-                int index = tile_idx * tile_HW + col;
+                int index = (tile_idx * tile_HW) + col;
                 for (int row = 0; row < tile_H; row++) {
                     if (row < face_H and col < face_W) {
                         top_left.push_back(data[index]);
@@ -130,7 +131,7 @@ std::vector<T> convert_to_tile_layout(
                     } else if (row >= face_H and col >= face_W) {
                         bottom_right.push_back(data[index]);
                     } else {
-                        TT_ASSERT(false);
+                        TT_FATAL(false, "Unexpected face index");
                     }
                     index += tile_W;
                 }
@@ -148,16 +149,17 @@ std::vector<T> convert_to_tile_layout(
                     } else if (row >= face_H and col >= face_W) {
                         bottom_right.push_back(data[index]);
                     } else {
-                        TT_ASSERT(false);
+                        TT_FATAL(false, "Unexpected face index");
                     }
                     index++;
                 }
             }
         }
-        TT_ASSERT(top_left.size() == face_HW);
-        TT_ASSERT((top_right.size() == 0) or (top_right.size() == face_HW));
-        TT_ASSERT((bottom_left.size() == 0) or (bottom_left.size() == face_HW));
-        TT_ASSERT((bottom_right.size() == 0) or (bottom_right.size() == face_HW));
+        TT_FATAL(top_left.size() == face_HW, "top_left size must equal face_HW");
+        TT_FATAL((top_right.size() == 0) or (top_right.size() == face_HW), "top_right size must be 0 or face_HW");
+        TT_FATAL((bottom_left.size() == 0) or (bottom_left.size() == face_HW), "bottom_left size must be 0 or face_HW");
+        TT_FATAL(
+            (bottom_right.size() == 0) or (bottom_right.size() == face_HW), "bottom_right size must be 0 or face_HW");
 
         if (transpose_face_order) {
             result.insert(result.end(), top_left.begin(), top_left.end());
@@ -177,7 +179,7 @@ std::vector<T> convert_to_tile_layout(
 
 template <class T>
 std::vector<T> convert_to_flat_layout(
-    tt::stl::Span<const T> data,
+    ttsl::Span<const T> data,
     std::optional<PhysicalSize> tile_shape,
     std::optional<PhysicalSize> face_shape,
     const bool transpose_face,
@@ -195,7 +197,7 @@ std::vector<T> convert_to_flat_layout(
     auto face_HW = face_H * face_W;
     auto num_faces_col = tile_W / face_W;
     auto num_faces_row = tile_H / face_H;
-    TT_ASSERT(data.size() % tile_HW == 0);
+    TT_FATAL(data.size() % tile_HW == 0, "data size must be divisible by tile_HW");
     int num_tiles = data.size() / tile_HW;
     for (int tile_idx = 0; tile_idx < num_tiles; tile_idx++) {
         int tile_start = tile_idx * tile_HW;
@@ -203,10 +205,10 @@ std::vector<T> convert_to_flat_layout(
         if (transpose_face) {
             if (num_faces_row >= 1 && num_faces_col <= 1) {  // 32x16
                 for (int face_y = 0; face_y < num_faces_row; face_y++) {
-                    int start = tile_start + face_y * (face_H * tile_W);
+                    int start = tile_start + (face_y * (face_H * tile_W));
                     for (int col = 0; col < face_W; col++) {
                         for (int row = 0; row < face_H; row++) {
-                            result.push_back(data[start + col + row * face_W]);
+                            result.push_back(data[start + col + (row * face_W)]);
                         }
                     }
                 }
@@ -216,18 +218,18 @@ std::vector<T> convert_to_flat_layout(
                     for (int face_x = 0; face_x < num_faces_col; face_x++) {
                         int offset = face_x * face_HW;
                         for (int row = 0; row < face_H; row++) {
-                            result.push_back(data[start + offset + row * face_W]);
+                            result.push_back(data[start + offset + (row * face_W)]);
                         }
                     }
                 }
             } else {
                 for (int face_x = 0; face_x < num_faces_col; face_x++) {
                     for (int col = 0; col < face_W; col++) {
-                        int start = tile_start + face_x * face_HW + col;
+                        int start = tile_start + (face_x * face_HW) + col;
                         for (int face_y = 0; face_y < num_faces_row; face_y++) {
                             int offset = face_y * (face_H * tile_W);
                             for (int row = 0; row < face_H; row++) {
-                                result.push_back(data[start + offset + row * face_W]);
+                                result.push_back(data[start + offset + (row * face_W)]);
                             }
                         }
                     }
@@ -236,7 +238,7 @@ std::vector<T> convert_to_flat_layout(
         } else {
             for (int face_y = 0; face_y < num_faces_row; face_y++) {
                 for (int row = 0; row < face_H; row++) {
-                    int start = tile_start + face_y * (face_H * tile_W) + row * face_W;
+                    int start = tile_start + (face_y * (face_H * tile_W)) + (row * face_W);
                     for (int face_x = 0; face_x < num_faces_col; face_x++) {
                         int offset = face_x * face_HW;
                         for (int col = offset; col < offset + face_W; col++) {
@@ -253,7 +255,7 @@ std::vector<T> convert_to_flat_layout(
 
 template <typename T>
 std::vector<T> convert_layout(
-    tt::stl::Span<const T> inp,
+    ttsl::Span<const T> inp,
     const PhysicalSize& shape,
     TensorLayoutType inL,
     TensorLayoutType outL,
@@ -273,7 +275,7 @@ std::vector<T> convert_layout(
             } else if (outL == TensorLayoutType::LIN_ROW_MAJOR) {
                 return untilize_nchw<T>(inp, shape, tile_shape);
             } else {
-                TT_ASSERT(false && "Unsupported conversion.");
+                TT_FATAL(false, "Unsupported conversion.");
             }
             break;
         case TensorLayoutType::LIN_ROW_MAJOR:
@@ -284,7 +286,7 @@ std::vector<T> convert_layout(
                 return convert_to_tile_layout<T>(
                     swiz32, tile_shape, face_shape, transpose_within_face, transpose_of_faces);
             } else {
-                TT_ASSERT(false && "Unsupported conversion.");
+                TT_FATAL(false, "Unsupported conversion.");
             }
             break;
         case TensorLayoutType::TILED_NFACES:
@@ -296,10 +298,10 @@ std::vector<T> convert_layout(
                     convert_to_flat_layout<T>(inp, tile_shape, face_shape, transpose_within_face, transpose_of_faces);
                 return untilize_nchw<T>(swiz32, shape, tile_shape);
             } else {
-                TT_ASSERT(false && "Unsupported conversion");
+                TT_FATAL(false, "Unsupported conversion");
             }
             break;
-        default: TT_ASSERT(false && "Unsupported conversion");
+        default: TT_FATAL(false, "Unsupported conversion");
     }
     return std::vector<T>();
 }
@@ -345,7 +347,7 @@ using TilizeUntilizeParams = std::tuple<
 
 class TilizeUntilizeTestsFixture : public ::testing::TestWithParam<TilizeUntilizeParams> {};
 
-TEST_P(TilizeUntilizeTestsFixture, ConvertLayout) {
+TEST_P(TilizeUntilizeTestsFixture, CPU_ConvertLayout) {
     auto params = GetParam();
     int n_batches = std::get<0>(params);
     PhysicalSize shape = std::get<1>(params);
@@ -380,7 +382,7 @@ TEST_P(TilizeUntilizeTestsFixture, ConvertLayout) {
     auto run_for_type = [&](auto type) {
         using Type = decltype(type);
         const auto& data = get_test_data<Type>();
-        tt::stl::Span<const Type> input(data.data(), n_elements);
+        ttsl::Span<const Type> input(data.data(), n_elements);
 
         auto output = convert_layout(
             input, shape, from_layout, to_layout, tile_shape, face_shape, transpose_within_face, transpose_of_faces);
@@ -399,7 +401,7 @@ TEST_P(TilizeUntilizeTestsFixture, ConvertLayout) {
     run_for_type(uint32_t{});
 }
 
-TEST_P(TilizeUntilizeTestsFixture, TilizeUntilize) {
+TEST_P(TilizeUntilizeTestsFixture, CPU_TilizeUntilize) {
     auto params = GetParam();
     int n_batches = std::get<0>(params);
     PhysicalSize shape = std::get<1>(params);
@@ -421,13 +423,13 @@ TEST_P(TilizeUntilizeTestsFixture, TilizeUntilize) {
     auto run_for_type = [&](auto type) {
         using Type = decltype(type);
         const auto& data = get_test_data<Type>();
-        tt::stl::Span<const Type> input(data.data(), n_elements);
+        ttsl::Span<const Type> input(data.data(), n_elements);
 
         auto converted = convert_layout(
             input, shape, from_layout, to_layout, tile_shape, face_shape, transpose_within_face, transpose_of_faces);
 
         auto converted_back = convert_layout(
-            tt::stl::make_const_span(converted),
+            ttsl::make_const_span(converted),
             shape,
             to_layout,
             from_layout,
@@ -436,7 +438,7 @@ TEST_P(TilizeUntilizeTestsFixture, TilizeUntilize) {
             transpose_within_face,
             transpose_of_faces);
 
-        auto converted_back_span = tt::stl::make_const_span(converted_back);
+        auto converted_back_span = ttsl::make_const_span(converted_back);
         ASSERT_EQ(input.size(), converted_back.size());
         ASSERT_TRUE(std::equal(input.begin(), input.end(), converted_back_span.begin()));
     };
@@ -471,7 +473,7 @@ INSTANTIATE_TEST_SUITE_P(
 using ThrowableTilizeUntilizeParams = std::tuple<PhysicalSize, TensorLayoutType, TensorLayoutType, size_t>;
 
 class ThrowableTilizeUntilizeFixture : public ::testing::TestWithParam<ThrowableTilizeUntilizeParams> {};
-TEST_P(ThrowableTilizeUntilizeFixture, TilizeUntilize) {
+TEST_P(ThrowableTilizeUntilizeFixture, CPU_TilizeUntilize) {
     auto params = GetParam();
     PhysicalSize shape = std::get<0>(params);
     auto from_layout = std::get<1>(params);
@@ -482,15 +484,11 @@ TEST_P(ThrowableTilizeUntilizeFixture, TilizeUntilize) {
         return;
     }
 
-    uint32_t n_rows = shape[0];
-    uint32_t n_cols = shape[1];
-    size_t n_elements = n_rows * n_cols;
-
     auto run_for_type = [&](auto type) {
         using Type = decltype(type);
         std::vector<Type> input(input_size);
 
-        EXPECT_ANY_THROW(convert_layout(tt::stl::make_const_span(input), shape, from_layout, to_layout));
+        EXPECT_ANY_THROW(convert_layout(ttsl::make_const_span(input), shape, from_layout, to_layout));
     };
 
     // Test all interesting types
@@ -521,12 +519,37 @@ INSTANTIATE_TEST_SUITE_P(
             TensorLayoutType::TILED_NFACES,
             1024)));
 
+// The rank check is TT_FATAL, so it also runs in release builds.
+TEST(ThrowableTilizeUntilize, CPU_ConvertLayoutRankBelowTwoThrows) {
+    std::vector<float> input(1024);
+    std::vector<uint32_t> shape{1024};
+    EXPECT_ANY_THROW(convert_layout(
+        ttsl::make_const_span(input),
+        ttsl::make_const_span(shape),
+        TensorLayoutType::LIN_ROW_MAJOR,
+        TensorLayoutType::TILED_NFACES));
+}
+
+// The TensAddr bounds checks are TT_FATAL, so they also run in release builds.
+TEST(ThrowableTilizeUntilize, CPU_TensAddrOutOfRangeThrows) {
+    TensAddr rank_three({2, 2, 2});
+    EXPECT_ANY_THROW(rank_three.offs(0, 0, 0, 0));
+
+    TensAddr addr({2, 2, 2, 2});
+    EXPECT_EQ(addr.offs(1, 1, 1, 1), 15);
+    EXPECT_ANY_THROW(addr.offs(-1, 0, 0, 0));
+    EXPECT_ANY_THROW(addr.offs(2, 0, 0, 0));
+    EXPECT_ANY_THROW(addr.offs(0, 2, 0, 0));
+    EXPECT_ANY_THROW(addr.offs(0, 0, 2, 0));
+    EXPECT_ANY_THROW(addr.offs(0, 0, 0, 2));
+}
+
 using NonSquareTilesParams =
     std::tuple<PhysicalSize, TensorLayoutType, TensorLayoutType, std::pair<PhysicalSize, PhysicalSize>, bool>;
 
 class NonSquareTilesTestFixture : public ::testing::TestWithParam<NonSquareTilesParams> {};
 
-TEST_P(NonSquareTilesTestFixture, ConvertLayout) {
+TEST_P(NonSquareTilesTestFixture, CPU_ConvertLayout) {
     auto params = GetParam();
     PhysicalSize shape = std::get<0>(params);
     auto from_layout = std::get<1>(params);
@@ -550,7 +573,7 @@ TEST_P(NonSquareTilesTestFixture, ConvertLayout) {
     auto run_for_type = [&](auto type) {
         using Type = decltype(type);
         const auto& data = get_test_data<Type>();
-        tt::stl::Span<const Type> input(data.data(), n_elements);
+        ttsl::Span<const Type> input(data.data(), n_elements);
 
         auto output =
             convert_layout(input, shape, from_layout, to_layout, tile_shape, face_shape, transpose, transpose);
@@ -576,7 +599,7 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(TensorLayoutType::LIN_ROW_MAJOR, TensorLayoutType::TILED_NFACES),
         ::testing::Values(TensorLayoutType::LIN_ROW_MAJOR, TensorLayoutType::TILED_NFACES),
 
-        // Shapes from tt_metal/api/tt-metalium/tile.hpp
+        // Shapes from tt_metal/api/tt-metalium/data_formats/tile.hpp
         ::testing::Values(
             std::make_pair(PhysicalSize{32, 16}, PhysicalSize{16, 16}),
             std::make_pair(PhysicalSize{16, 32}, PhysicalSize{16, 16}),
@@ -590,3 +613,144 @@ INSTANTIATE_TEST_SUITE_P(
             std::make_pair(PhysicalSize{1, 16}, PhysicalSize{1, 16})),  // tile_shape.
         ::testing::Bool()                                               // transpose
         ));
+
+// Issue #60244: transposed tiles with non-square faces (for example Tile({16, 32}, {8, 16}, true))
+// must round-trip and agree across swizzled and nfaces paths. Square-face transpose and
+// non-transposed non-square faces are included as controls.
+struct TransposedFaceCase {
+    const char* name;
+    PhysicalSize shape;
+    PhysicalSize tile_shape;
+    PhysicalSize face_shape;
+    bool transpose_within_face;
+    bool transpose_of_faces;
+};
+
+const TransposedFaceCase kTransposedFaceCases[] = {
+    {"16x32 tile, 8x16 face, transpose", {32, 64}, {16, 32}, {8, 16}, true, true},
+    {"16x32 tile, 8x16 face, within-face only", {32, 64}, {16, 32}, {8, 16}, true, false},
+    {"16x16 tile, 16x8 face, transpose", {32, 32}, {16, 16}, {16, 8}, true, true},
+    {"32x16 tile, 16x8 face, transpose", {32, 32}, {32, 16}, {16, 8}, true, true},
+    {"16x32 tile, 8x16 face, no transpose", {32, 64}, {16, 32}, {8, 16}, false, false},
+    {"32x32 tile, 16x16 face, transpose", {32, 32}, {32, 32}, {16, 16}, true, true},
+    {"16x32 tile, 16x16 face, transpose", {32, 64}, {16, 32}, {16, 16}, true, true},
+};
+
+std::vector<uint32_t> IotaTensor(const PhysicalSize& shape) {
+    std::vector<uint32_t> data(static_cast<size_t>(shape[0]) * shape[1]);
+    std::iota(data.begin(), data.end(), 0u);
+    return data;
+}
+
+TEST(TransposedNonSquareFaces, RowMajorNfacesRoundTrip) {
+    for (const auto& c : kTransposedFaceCases) {
+        SCOPED_TRACE(c.name);
+        const auto input = IotaTensor(c.shape);
+        const auto nfaces = convert_layout<uint32_t>(
+            ttsl::make_const_span(input),
+            c.shape,
+            TensorLayoutType::LIN_ROW_MAJOR,
+            TensorLayoutType::TILED_NFACES,
+            c.tile_shape,
+            c.face_shape,
+            c.transpose_within_face,
+            c.transpose_of_faces);
+        const auto round_trip = convert_layout<uint32_t>(
+            ttsl::make_const_span(nfaces),
+            c.shape,
+            TensorLayoutType::TILED_NFACES,
+            TensorLayoutType::LIN_ROW_MAJOR,
+            c.tile_shape,
+            c.face_shape,
+            c.transpose_within_face,
+            c.transpose_of_faces);
+        EXPECT_EQ(round_trip, input);
+    }
+}
+
+TEST(TransposedNonSquareFaces, SwizzledAgreesWithNfaces) {
+    for (const auto& c : kTransposedFaceCases) {
+        SCOPED_TRACE(c.name);
+        const auto input = IotaTensor(c.shape);
+        const auto nfaces = convert_layout<uint32_t>(
+            ttsl::make_const_span(input),
+            c.shape,
+            TensorLayoutType::LIN_ROW_MAJOR,
+            TensorLayoutType::TILED_NFACES,
+            c.tile_shape,
+            c.face_shape,
+            c.transpose_within_face,
+            c.transpose_of_faces);
+        const auto swizzled = convert_layout<uint32_t>(
+            ttsl::make_const_span(input),
+            c.shape,
+            TensorLayoutType::LIN_ROW_MAJOR,
+            TensorLayoutType::TILED_SWIZZLED,
+            c.tile_shape,
+            c.face_shape,
+            false,
+            false);
+        const auto nfaces_via_swizzled = convert_layout<uint32_t>(
+            ttsl::make_const_span(swizzled),
+            c.shape,
+            TensorLayoutType::TILED_SWIZZLED,
+            TensorLayoutType::TILED_NFACES,
+            c.tile_shape,
+            c.face_shape,
+            c.transpose_within_face,
+            c.transpose_of_faces);
+        EXPECT_EQ(nfaces_via_swizzled, nfaces);
+
+        const auto swizzled_from_nfaces = convert_layout<uint32_t>(
+            ttsl::make_const_span(nfaces),
+            c.shape,
+            TensorLayoutType::TILED_NFACES,
+            TensorLayoutType::TILED_SWIZZLED,
+            c.tile_shape,
+            c.face_shape,
+            c.transpose_within_face,
+            c.transpose_of_faces);
+        EXPECT_EQ(swizzled_from_nfaces, swizzled);
+    }
+}
+
+// Direct storage index, not only a round trip. Shape 32x64 with a 16x32 tile has two tile columns,
+// which is where the old transposed untilize origin used face_H instead of tile_W.
+TEST(TransposedNonSquareFaces, TransposedFaceStorageIndex) {
+    constexpr PhysicalSize shape{32, 64};
+    constexpr PhysicalSize tile_shape{16, 32};
+    constexpr PhysicalSize face_shape{8, 16};
+    constexpr bool transpose_within_face = true;
+    constexpr bool transpose_of_faces = true;
+    const auto input = IotaTensor(shape);
+    const auto nfaces = convert_layout<uint32_t>(
+        ttsl::make_const_span(input),
+        shape,
+        TensorLayoutType::LIN_ROW_MAJOR,
+        TensorLayoutType::TILED_NFACES,
+        tile_shape,
+        face_shape,
+        transpose_within_face,
+        transpose_of_faces);
+
+    const uint32_t face_h = face_shape[0];
+    const uint32_t face_w = face_shape[1];
+    const uint32_t tile_hw = tile_shape[0] * tile_shape[1];
+    const uint32_t tile_cols = shape[1] / tile_shape[1];
+    ASSERT_GT(tile_cols, 1u);
+
+    for (uint32_t tile_row = 0; tile_row < shape[0] / tile_shape[0]; ++tile_row) {
+        for (uint32_t tile_col = 0; tile_col < tile_cols; ++tile_col) {
+            const size_t face_base = (static_cast<size_t>(tile_row) * tile_cols + tile_col) * tile_hw;
+            const uint32_t origin_row = tile_row * tile_shape[0];
+            const uint32_t origin_col = tile_col * tile_shape[1];
+            for (uint32_t row = 0; row < face_h; ++row) {
+                for (uint32_t col = 0; col < face_w; ++col) {
+                    EXPECT_EQ(
+                        nfaces[face_base + col * face_h + row],
+                        input[(origin_row + row) * shape[1] + origin_col + col]);
+                }
+            }
+        }
+    }
+}

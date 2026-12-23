@@ -1,198 +1,101 @@
-# SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 import ttnn
 
-import pytest
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import (
+    assert_equal,
+)
+
+pytestmark = pytest.mark.use_module_device
+
+
+@pytest.mark.parametrize(
+    "base_bits,pad_bits",
+    [
+        (0x7F800000, 0x7FC00000),
+        (-0x800000, -0x400000),
+    ],
+    ids=["positive_nan_payloads", "negative_nan_payloads"],
+)
+def test_tanh_fp32_all_nan_payloads_propagate(device, base_bits, pad_bits):
+    mantissas = torch.arange(1, 0x800000, dtype=torch.int32)
+    input_bits = base_bits + mantissas
+    input_bits = torch.cat([input_bits, torch.tensor([pad_bits], dtype=torch.int32)])
+    torch_input_tensor = input_bits.view(torch.float32).reshape(8192, 1024)
+    assert torch.isnan(torch_input_tensor).all()
+
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        preserve_nan_values=True,
+    )
+
+    output_tensor = ttnn.to_torch(ttnn.tanh(input_tensor))
+
+    assert torch.isnan(output_tensor).all()
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+def test_sign_signed_zero(device, dtype):
+    # sign(-0.0) is 0, not -1. SFPSETCC is unspecified for -0.0 (VectorUnit.md), so the
+    # kernel's (v < 0.0f) captured it; the zero test has to mask the sign bit first.
+    x_torch = torch.tensor([[-0.0, 0.0, -1.0, 1.0, -5.5, 5.5, -1e-30, 1e-30]], dtype=torch.float32)
+    y_torch = torch.sign(x_torch)
+
+    x_tt = ttnn.from_torch(x_torch, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    assert_equal(y_torch, ttnn.to_torch(ttnn.sign(x_tt)))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+def test_heaviside_signed_zero(device, dtype):
+    # heaviside(-0.0, s) is s, not 0, because -0.0 == 0. Same SFPSETCC cause as sign above,
+    # and the two are asserted to move together in the tt-llk edge table.
+    value = 0.5
+    x_torch = torch.tensor([[-0.0, 0.0, -1.0, 1.0, -5.5, 5.5]], dtype=torch.float32)
+    y_torch = torch.heaviside(x_torch, torch.tensor(value, dtype=torch.float32))
+
+    x_tt = ttnn.from_torch(x_torch, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    assert_equal(y_torch, ttnn.to_torch(ttnn.heaviside(x_tt, value)))
 
 
 @pytest.mark.parametrize(
     "ttnn_function",
     [
-        ttnn.neg,
+        ttnn.log,
+        ttnn.log2,
+        ttnn.log10,
     ],
+    ids=["log", "log2", "log10"],
 )
-def test_neg_fp32(device, ttnn_function):
-    x_torch = torch.tensor([[0.00001]], dtype=torch.float32)
-    y_torch = -x_torch
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
+def test_log_signed_zero(device, ttnn_function, dtype, fast_and_approximate_mode):
+    # log(±0.0) is -inf (torch parity). The kernel normalises -0.0 to +0.0 before
+    # reading the exponent; issue #57538 was the exponent being read off the raw -0.0,
+    # which delivered +inf on the bf16 path. The fast path used to skip the
+    # normalisation altogether, so its sign test excluded the -0.0 lane and the
+    # lane kept the NaN the result is initialised with. The bfloat16 sweeps cannot
+    # catch either: generate_bfloat16_bits_in_range rewrites bf16 -0.0 (0x8000) to
+    # +0.0 before the tensor is sent to the device, so -0.0 is built directly here.
+    x_torch = torch.tensor([[-0.0, 0.0, 1.0]], dtype=torch.float32)
 
-    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    x_tt = ttnn.from_torch(x_torch, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn_function(x_tt, fast_and_approximate_mode=fast_and_approximate_mode))
 
-    y_tt = ttnn_function(x_tt)
-
-    tt_out = ttnn.to_torch(y_tt)
-    status = torch.allclose(y_torch, tt_out, atol=1e-10, rtol=1e-5, equal_nan=False)
-    assert status
-
-
-@pytest.mark.parametrize(
-    "ttnn_function",
-    [
-        ttnn.sin,
-    ],
-)
-def test_sin_fp32(device, ttnn_function):
-    x_torch = torch.rand((64, 128), dtype=torch.float32)
-    y_torch = torch.sin(x_torch)
-
-    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-
-    y_tt = ttnn_function(x_tt)
-
-    tt_out = ttnn.to_torch(y_tt)
-    status = torch.allclose(y_torch, tt_out, atol=1e-10, rtol=1e-5, equal_nan=False)
-    assert status
-
-
-@pytest.mark.parametrize(
-    "ttnn_function",
-    [
-        ttnn.cos,
-    ],
-)
-def test_cos_fp32(device, ttnn_function):
-    x_torch = torch.rand((64, 128), dtype=torch.float32)
-    y_torch = torch.cos(x_torch)
-
-    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-
-    y_tt = ttnn_function(x_tt)
-
-    tt_out = ttnn.to_torch(y_tt)
-    status = torch.allclose(y_torch, tt_out, atol=1e-10, rtol=1e-5, equal_nan=False)
-    assert status
-
-
-@pytest.mark.parametrize(
-    "ttnn_function",
-    [
-        ttnn.tan,
-    ],
-)
-def test_tan_fp32(device, ttnn_function):
-    x_torch = torch.rand((64, 128), dtype=torch.float32)
-    y_torch = torch.tan(x_torch)
-
-    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-
-    y_tt = ttnn_function(x_tt)
-
-    tt_out = ttnn.to_torch(y_tt)
-    status = torch.allclose(y_torch, tt_out, atol=1e-10, rtol=1e-5, equal_nan=False)
-    assert status
-
-
-@pytest.mark.parametrize(
-    "ttnn_function",
-    [
-        ttnn.relu,
-    ],
-)
-def test_relu_fp32(device, ttnn_function):
-    x_torch = torch.rand((64, 128), dtype=torch.float32)
-    y_torch = torch.relu(x_torch)
-
-    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-
-    y_tt = ttnn_function(x_tt)
-
-    tt_out = ttnn.to_torch(y_tt)
-    status = torch.allclose(y_torch, tt_out, atol=1e-10, rtol=1e-5, equal_nan=False)
-    assert status
-
-
-def run_unary_test(device, h, w, ttnn_function, pcc=0.9999):
-    torch.manual_seed(0)
-
-    torch_input_tensor = torch.rand((h, w), dtype=torch.float32)
-    golden_function = ttnn.get_golden_function(ttnn_function)
-    torch_output_tensor = golden_function(torch_input_tensor, device=device)
-
-    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    output_tensor = ttnn_function(input_tensor)
-
-    output_tensor = ttnn.to_torch(output_tensor)
-
-    assert_with_pcc(torch_output_tensor, output_tensor, pcc)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_exp(device, h, w):
-    run_unary_test(device, h, w, ttnn.exp, pcc=0.9998)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_tanh(device, h, w):
-    run_unary_test(device, h, w, ttnn.tanh, pcc=0.993)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_gelu(device, h, w):
-    run_unary_test(device, h, w, ttnn.gelu, pcc=0.9996)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_rsqrt(device, h, w):
-    run_unary_test(device, h, w, ttnn.rsqrt)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_silu(device, h, w):
-    run_unary_test(device, h, w, ttnn.silu)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_log(device, h, w):
-    run_unary_test(device, h, w, ttnn.log)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_asin(device, h, w):
-    run_unary_test(device, h, w, ttnn.asin, pcc=0.998)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_acos(device, h, w):
-    run_unary_test(device, h, w, ttnn.acos, pcc=0.998)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_atan(device, h, w):
-    run_unary_test(device, h, w, ttnn.atan)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_sinh(device, h, w):
-    run_unary_test(device, h, w, ttnn.sinh)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_cosh(device, h, w):
-    run_unary_test(device, h, w, ttnn.cosh, pcc=0.999)
-
-
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_acosh(device, h, w):
-    run_unary_test(device, h, w, ttnn.acosh)
-
-
-@pytest.mark.skip("The current version doesn’t work with float32, but this will be fixed in issue #231689.")
-@pytest.mark.parametrize("h", [64])
-@pytest.mark.parametrize("w", [128])
-def test_atanh(device, h, w):
-    run_unary_test(device, h, w, ttnn.atanh, pcc=0.997)
+    assert torch.isinf(result[0, 0]) and torch.signbit(result[0, 0]), (
+        f"{ttnn_function.__name__}(-0.0) returned {result[0, 0].item()!r}, expected -inf; the "
+        "signed-zero normalisation in calculate_log_body must run before the exponent read."
+    )
+    assert torch.isinf(result[0, 1]) and torch.signbit(
+        result[0, 1]
+    ), f"{ttnn_function.__name__}(+0.0) returned {result[0, 1].item()!r}, expected -inf."
+    assert result[0, 2].item() == 0.0, (
+        f"{ttnn_function.__name__}(1.0) returned {result[0, 2].item()!r}, expected 0.0; an "
+        "over-wide signed-zero arm is swallowing ordinary inputs."
+    )

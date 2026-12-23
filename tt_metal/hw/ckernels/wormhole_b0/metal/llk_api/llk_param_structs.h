@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -35,10 +35,6 @@ struct llk_unpack_reduce_params_t {
 struct llk_unpack_tilize_params_t {
     std::uint32_t unpA_operand;
     std::uint32_t unpA_block_c_dim;
-};
-
-struct llk_unpack_untilize_params_t {
-    std::uint32_t unpA_operand;
 };
 
 //***

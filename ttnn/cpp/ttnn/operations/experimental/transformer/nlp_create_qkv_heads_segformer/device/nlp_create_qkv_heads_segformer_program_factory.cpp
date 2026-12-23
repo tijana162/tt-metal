@@ -1,29 +1,34 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/util.hpp>
-#include "nlp_create_qkv_heads_segformer_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
+#include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads_segformer/device/nlp_create_qkv_heads_segformer_device_operation.hpp"
 
-namespace ttnn::operations::experimental::transformer {
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+
+namespace ttnn::experimental::prim {
 
 using namespace tt::constants;
 using namespace tt;
+using namespace tt::tt_metal;
 
-tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_create_qkv_heads_segformer(
-    const Tensor& a, std::vector<Tensor>& output, CoreCoord compute_with_storage_grid_size) {
+ttnn::device_operation::ProgramArtifacts
+NlpCreateHeadsSegformerDeviceOperation::NlpCreateQkvHeadsSegformerProgramFactory::create_program_artifacts(
+    const operation_attributes_t& /*operation_attributes*/,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output) {
+    const auto& a = tensor_args.input_tensor;
     const auto& ashape = a.padded_shape();
 
-    tt::DataFormat cb_data_format = tt_metal::datatype_to_dataformat_converter(a.dtype());
+    tt::DataFormat data_format = tt_metal::datatype_to_dataformat_converter(a.dtype());
 
-    uint32_t single_tile_size = tt_metal::detail::TileSize(cb_data_format);
-    tt_metal::Buffer* in0_buffer = a.buffer();
-    TT_ASSERT(in0_buffer->size() % single_tile_size == 0);
-    // Dummy
-    uint32_t in1_buffer_addr = 0;
+    uint32_t single_tile_size = tt::tile_size(data_format);
+    TT_ASSERT(a.mesh_buffer().device_local_size() % single_tile_size == 0);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      TM Parameters Setup
@@ -41,6 +46,8 @@ tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_create_qkv_heads_se
     uint32_t q_out_CHtWt = q_out_c * q_out_HtWt;
     uint32_t q_num_tiles = num_q_heads * q_out_w_tiles;
 
+    auto* device = a.device();
+    CoreCoord compute_with_storage_grid_size = device->compute_with_storage_grid_size();
     uint32_t num_cores_y = compute_with_storage_grid_size.y;
     // Block is a unit of work; ie. num of per_tensor_tiles per core
     uint32_t num_blocks = ashape[0] * ashape[1] * ashape[2] / TILE_HEIGHT;
@@ -48,70 +55,95 @@ tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_create_qkv_heads_se
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_blocks);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Grayskull Device Setup
+    //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
-    tt_metal::Tensor& q = output[0];
-    tt_metal::Tensor& k = output[1];
-    tt_metal::Tensor& v = output[2];
+    ttnn::Tensor& q = std::get<0>(output);
 
-    tt_metal::Buffer* q_buffer = q.buffer();
-    TT_ASSERT(q_buffer != nullptr, "Output q buffer should be allocated on device!");
-    tt_metal::Buffer* k_buffer = k.buffer();
-    TT_ASSERT(k_buffer != nullptr, "Output k buffer should be allocated on device!");
-    tt_metal::Buffer* v_buffer = v.buffer();
-    TT_ASSERT(v_buffer != nullptr, "Output v buffer should be allocated on device!");
+    TT_ASSERT(q.is_allocated(), "Output q buffer should be allocated on device!");
+
+    // The Metal 2.0 binding layer works with the Metalium tensor type; extract once.
+    const auto& input_mesh_tensor = a.mesh_tensor();
+    const auto& q_mesh_tensor = q.mesh_tensor();
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
-    tt_metal::Program program = tt_metal::CreateProgram();
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const DFBSpecName QV{"qv"};  // Q head tiles, reader -> writer
+    const TensorParamName INPUT{"input"};
+    const TensorParamName Q{"q"};
 
-    bool in0_is_dram = in0_buffer->buffer_type() == tt_metal::BufferType::DRAM;
-    bool out_is_dram = q_buffer->buffer_type() == tt_metal::BufferType::DRAM;
-    bool in1_is_dram = false;
-
-    std::vector<uint32_t> reader_compile_time_args = {
-        // interleaved accessor args
-        (std::uint32_t)in0_is_dram,
-        (std::uint32_t)in1_is_dram,
-        (std::uint32_t)q_num_tiles,
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_segformer/device/kernels/dataflow/"
+            "reader_tm_tile_layout_nlp_create_qkv_heads.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = QV,
+                    .accessor_name = "qv",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = INPUT,
+                    .accessor_name = "input",
+                },
+            },
+        .compile_time_args =
+            {
+                {"q_num_tiles", q_num_tiles},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_blocks", "in0_tensor_tile_id", "in1_tensor_tile_id"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    std::vector<uint32_t> writer_compile_time_args = {
-        // interleaved accessor args
-        (std::uint32_t)out_is_dram,
-        (std::uint32_t)q_out_h_tiles,
-        (std::uint32_t)q_out_w_tiles,
-        (std::uint32_t)q_out_HtWt,
-        (std::uint32_t)num_q_heads,  // q_out_c
+
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_segformer/device/kernels/dataflow/"
+            "writer_tm_tile_layout_nlp_create_qkv_heads.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = QV,
+                    .accessor_name = "qv",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = Q,
+                    .accessor_name = "q",
+                },
+            },
+        .compile_time_args =
+            {
+                {"q_out_h_tiles", q_out_h_tiles},
+                {"q_out_w_tiles", q_out_w_tiles},
+                {"q_out_HtWt", q_out_HtWt},
+                {"q_out_c", num_q_heads},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_blocks", "q_out_h_dim", "q_out_tensor_tile_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    ///////////// K transpose ////////////////////
-    std::map<std::string, std::string> reader_defines;
-    std::map<std::string, std::string> writer_defines;
+    // Create dataflow buffers
+    uint32_t qv_num_tiles = per_tensor_tiles * 2;  // double buffer
+    DataflowBufferSpec qv_dfb{
+        .unique_id = QV,
+        .entry_size = single_tile_size,
+        .num_entries = qv_num_tiles,
+        .data_format_metadata = data_format,
+    };
 
-    //////////////////////////////////////////////
-    auto reader_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_segformer/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_create_qkv_heads.cpp",
-        all_cores,
-        tt_metal::ReaderDataMovementConfig(reader_compile_time_args, reader_defines));
-
-    auto writer_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_segformer/device/kernels/dataflow/"
-        "writer_tm_tile_layout_nlp_create_qkv_heads.cpp",
-        all_cores,
-        tt_metal::WriterDataMovementConfig(writer_compile_time_args, writer_defines));
-
-    // Create circular buffers
-    uint32_t src1_cb_index = 1;
-    uint32_t cb0_num_tiles = per_tensor_tiles * 2;  // double buffer
-    tt_metal::CircularBufferConfig cb_src1_config =
-        tt_metal::CircularBufferConfig(cb0_num_tiles * single_tile_size, {{src1_cb_index, cb_data_format}})
-            .set_page_size(src1_cb_index, single_tile_size);
-    tt_metal::CreateCircularBuffer(program, all_cores, cb_src1_config);
-
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     for (uint32_t i = 0, num_blocks_written = 0; i < num_cores; i++) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
         uint32_t num_blocks_per_core = 0;
@@ -123,55 +155,60 @@ tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_create_qkv_heads_se
             TT_ASSERT(false, "Core not in specified core ranges");
         }
 
-        std::vector<uint32_t> reader_runtime_args = {
-            (std::uint32_t)in0_buffer->address(),
-            (std::uint32_t)in1_buffer_addr,
-            num_blocks_per_core,
-            num_blocks_written * per_tensor_tiles,
-            0,
-        };
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {
+                {"num_blocks", num_blocks_per_core},
+                {"in0_tensor_tile_id", num_blocks_written * per_tensor_tiles},
+                {"in1_tensor_tile_id", 0u},
+            });
 
         uint32_t q_out_h_dim = num_blocks_written % q_out_h_tiles;
-        uint32_t q_out_tensor_tile_id = num_blocks_written / q_out_h_tiles * q_out_CHtWt + q_out_h_dim * q_out_w_tiles;
+        uint32_t q_out_tensor_tile_id =
+            (num_blocks_written / q_out_h_tiles * q_out_CHtWt) + (q_out_h_dim * q_out_w_tiles);
 
-        std::vector<uint32_t> writer_runtime_args = {
-            (std::uint32_t)q_buffer->address(),  // q_tensor_addr
-            num_blocks_per_core,                 // num_blocks
-            q_out_h_dim,
-            q_out_tensor_tile_id,
-        };
-
-        tt_metal::SetRuntimeArgs(program, reader_kernel_id, core, reader_runtime_args);
-        tt_metal::SetRuntimeArgs(program, writer_kernel_id, core, writer_runtime_args);
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {
+                {"num_blocks", num_blocks_per_core},
+                {"q_out_h_dim", q_out_h_dim},
+                {"q_out_tensor_tile_id", q_out_tensor_tile_id},
+            });
         num_blocks_written += num_blocks_per_core;
     }
 
-    auto override_runtime_args_callback = [reader_kernel_id, writer_kernel_id, num_cores, num_cores_y](
-                                              const void* operation,
-                                              const Program& program,
-                                              const std::vector<Tensor>& input_tensors,
-                                              const std::vector<std::optional<const Tensor>>&,
-                                              const std::vector<Tensor>& output_tensors) {
-        auto src_dram_buffer = input_tensors.at(0).buffer();
-
-        auto dst_dram_buffer_query = output_tensors.at(0).buffer();
-
-        for (uint32_t i = 0; i < num_cores; i++) {
-            CoreCoord core = {i / num_cores_y, i % num_cores_y};
-
+    ProgramSpec spec{
+        .name = "nlp_create_qkv_heads_segformer",
+        .kernels = {std::move(reader), std::move(writer)},
+        .dataflow_buffers = {std::move(qv_dfb)},
+        .tensor_parameters =
             {
-                auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-                runtime_args[0] = src_dram_buffer->address();
-            }
-
+                TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = Q, .spec = q_mesh_tensor.tensor_spec()},
+            },
+        .work_units =
             {
-                auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
-                runtime_args[0] = dst_dram_buffer_query->address();
-            }
-        }
+                WorkUnitSpec{
+                    .name = "all_cores",
+                    .kernels = {READER, WRITER},
+                    .target_nodes = all_cores,
+                },
+            },
     };
 
-    return {std::move(program), override_runtime_args_callback};
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {INPUT, input_mesh_tensor},
+        {Q, q_mesh_tensor},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-}  // namespace ttnn::operations::experimental::transformer
+}  // namespace ttnn::experimental::prim

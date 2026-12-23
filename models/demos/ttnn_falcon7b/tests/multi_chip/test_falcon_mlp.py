@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -12,7 +12,7 @@ import ttnn
 from models.demos.ttnn_falcon7b.tt.common import create_custom_preprocessor, strip_state_dict_prefix
 from models.demos.ttnn_falcon7b.tt.falcon_mlp import TtFalconMLP
 from models.demos.ttnn_falcon7b.tt.model_config import get_model_config, get_tt_cache_path
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn import ConcatMeshToTensor, ReplicateTensorToMesh, ShardTensorToMesh
 
 PRETRAINED_MODEL_NAME = f"tiiuae/falcon-7b-instruct"
@@ -24,14 +24,16 @@ def get_model_prefix(layer_index: int = 0):
 
 @pytest.fixture(scope="module")
 def torch_model():
-    hugging_face_reference_model = transformers.FalconForCausalLM.from_pretrained(
-        PRETRAINED_MODEL_NAME, low_cpu_mem_usage=True
-    ).eval()
+    hugging_face_reference_model = (
+        transformers.FalconForCausalLM.from_pretrained(PRETRAINED_MODEL_NAME, low_cpu_mem_usage=True)
+        .eval()
+        .to(torch.float32)
+    )
     state_dict = hugging_face_reference_model.state_dict()
     mlp_state_dict = strip_state_dict_prefix(state_dict, get_model_prefix())
 
     configuration = transformers.FalconConfig.from_pretrained(PRETRAINED_MODEL_NAME)
-    torch_model = transformers.models.falcon.modeling_falcon.FalconMLP(configuration).eval()
+    torch_model = transformers.models.falcon.modeling_falcon.FalconMLP(configuration).eval().to(torch.float32)
     torch_model.load_state_dict(mlp_state_dict)
     return torch_model
 

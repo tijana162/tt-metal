@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -12,6 +12,34 @@ from loguru import logger
 from time import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+
+
+def _checkpoint_file_path(ckpt_dir, filename):
+    """Join a shard name read from the checkpoint index onto ckpt_dir, rejecting names that escape it.
+
+    The check is lexical (abspath, not realpath) on purpose: HF cache snapshots are symlinks into
+    ../../blobs, so resolving links would reject every checkpoint loaded from the HF cache.
+    """
+    root = os.path.abspath(ckpt_dir)
+    path = os.path.abspath(os.path.join(root, filename))
+    if path == root or os.path.commonpath([root, path]) != root:
+        raise ValueError(f"Checkpoint index entry {filename!r} resolves outside the checkpoint directory {ckpt_dir}")
+    return path
+
+
+def check_checkpoint_index(ckpt_dir):
+    """Raise ValueError if a local checkpoint's model.safetensors.index.json names a shard outside ckpt_dir.
+
+    transformers' from_pretrained joins weight_map entries onto a local directory without this check, so
+    call this before from_pretrained on a local checkpoint. Hub repo ids are checked by huggingface_hub.
+    """
+    index_path = os.path.join(ckpt_dir, "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return
+    with open(index_path, "r") as f:
+        weight_map = json.load(f).get("weight_map", {})
+    for filename in set(weight_map.values()):
+        _checkpoint_file_path(ckpt_dir, filename)
 
 
 # TODO Update function for large models: For 1 layer tests we only want to load 1 checkpoint file, instead of all.
@@ -30,7 +58,7 @@ def load_hf_state_dict(ckpt_dir):
         # Read each safetensors file mentioned in the index
         loaded_weights = {}
         for file in safetensor_files:
-            safetensor_path = os.path.join(ckpt_dir, file)
+            safetensor_path = _checkpoint_file_path(ckpt_dir, file)
             weights = safetensors_load_file(safetensor_path)
             loaded_weights.update(weights)  # Merge weights into a single dictionary
     else:
@@ -103,6 +131,9 @@ def map_hf_to_meta_keys(loaded_weights):
         "model.layers.{layer}.mlp.gate_proj.weight": "layers.{layer}.feed_forward.w1.weight",
         "model.layers.{layer}.mlp.up_proj.weight": "layers.{layer}.feed_forward.w3.weight",
         "model.layers.{layer}.mlp.down_proj.weight": "layers.{layer}.feed_forward.w2.weight",
+        # Mappings for models with qk_norm
+        "model.layers.{layer}.self_attn.q_norm.weight": "layers.{layer}.attention.q_norm.weight",
+        "model.layers.{layer}.self_attn.k_norm.weight": "layers.{layer}.attention.k_norm.weight",
     }
 
     meta_state_dict = {}
@@ -267,6 +298,8 @@ def convert_hf_qkv_to_meta_format(loaded_weights, head_dim):
             # For biases: n_heads = tensor.shape[0] // head_dim
             n_heads = tensor.shape[0] // head_dim
             converted_weights[key] = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
+        elif "q_norm.weight" in key or "k_norm.weight" in key:
+            converted_weights[key] = reverse_permute_1d(tensor)
         else:
             # Keep all other weights unchanged
             converted_weights[key] = tensor
@@ -375,3 +408,25 @@ def reverse_permute(tensor, n_heads, dim1, dim2):
 
 def permute(tensor, n_heads, dim1, dim2):
     return tensor.view(n_heads, dim1 // n_heads // 2, 2, dim2).transpose(1, 2).reshape(dim1, dim2)
+
+
+def reverse_permute_1d(tensor):
+    """Convert the last dim of a tensor from separate real and imaginary parts (r1, r2, i1, i2, ...) to interleaved rope format (r1, i1, r2, i2, ...)"""
+    shape = tensor.shape
+    dim = shape[-1]
+    assert dim % 2 == 0, "Last dimension must be even"
+    reals = tensor[..., : dim // 2]
+    imags = tensor[..., dim // 2 :]
+    interleaved = torch.stack((reals, imags), dim=-1).flatten(start_dim=len(shape) - 1)
+    return interleaved
+
+
+def permute_1d(tensor):
+    """Convert the last dim of a tensor from interleaved rope format (r1, i1, r2, i2, ...) to separate real and imaginary parts (r1, r2, i1, i2, ...)"""
+    shape = tensor.shape
+    dim = shape[-1]
+    assert dim % 2 == 0, "Last dimension must be even"
+    reshaped = tensor.reshape(*shape[:-1], dim // 2, 2)
+    reals = reshaped[..., 0]
+    imags = reshaped[..., 1]
+    return torch.cat((reals, imags), dim=-1)

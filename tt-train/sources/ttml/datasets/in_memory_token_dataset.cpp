@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -10,6 +10,10 @@ namespace ttml::datasets {
 
 InMemoryTokenDataset::InMemoryTokenDataset(const std::vector<uint32_t>& tokens, uint32_t seq_length) :
     m_tokens(tokens), m_seq_length(seq_length) {
+}
+
+[[nodiscard]] size_t InMemoryTokenDataset::get_num_tokens() const {
+    return m_tokens.size();
 }
 
 [[nodiscard]] size_t InMemoryTokenDataset::get_size_impl() const {

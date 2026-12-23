@@ -1,33 +1,15 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <tt-metalium/buffer.hpp>
-#include <hostdevcommon/tensor_accessor/arg_config.hpp>
+// DEPRECATED-FORWARDING-HEADER: <tt-metalium/tensor_accessor_args.hpp> moved to
+// <tt-metalium/workload/legacy/tensor_accessor_args.hpp>. This forwarding header will be removed after 2027-03-05.
+#ifndef TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+// NOLINTNEXTLINE(clang-diagnostic-#warnings,clang-diagnostic-#pragma-messages)
+#warning \
+    "<tt-metalium/tensor_accessor_args.hpp> is deprecated and will be removed after 2027-03-05; include <tt-metalium/workload/legacy/tensor_accessor_args.hpp> instead (define TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS to silence this message)"
+#endif
 
-#include <cstdint>
-#include <vector>
-
-namespace tt::tt_metal {
-
-class TensorAccessorArgs {
-public:
-    explicit TensorAccessorArgs(
-        const Buffer& buffer, tensor_accessor::ArgsConfig args_config = tensor_accessor::ArgConfig::None);
-
-    void append_to(std::vector<uint32_t>& compile_time_args) const;
-    void append_to(std::vector<uint32_t>& compile_time_args, std::vector<uint32_t>& common_runtime_args) const;
-
-    std::vector<uint32_t> get_compile_time_args() const;
-    std::vector<uint32_t> get_common_runtime_args() const;
-
-    static constexpr size_t MAX_NUM_DIMENSIONS = 8;
-
-private:
-    const Buffer* buffer_ = nullptr;
-    tensor_accessor::ArgsConfig args_config_ = tensor_accessor::ArgConfig::None;
-};
-
-}  // namespace tt::tt_metal
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>  // IWYU pragma: export

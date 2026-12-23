@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,11 +6,7 @@
 
 #include <tt-logger/tt-logger.hpp>
 
-namespace ttnn {
-
-namespace operations {
-
-namespace compute_throttle_utils {
+namespace ttnn::operations::compute_throttle_utils {
 
 void add_stagger_defines_if_needed(
     const tt::ARCH arch, const int num_cores, std::map<std::string, std::string>& mm_kernel_defines) {
@@ -58,13 +54,13 @@ void throttle_mm_perf(
     // Limit matmul compute throughput by inserting NOP instructions between MVMUL instructions of matmul kernel
     // This will slow down the OP if UNPACK/PACK threads are capable of feeding data sufficiently fast (MATH compute
     // bound)
-    const bool mm_throttle_env_enabled = std::getenv("TT_MM_THROTTLE_PERF");
+    const char* mm_throttle_env = std::getenv("TT_MM_THROTTLE_PERF");
 
     uint32_t uint_throttle_level = static_cast<uint32_t>(throttle_level);
 
     // If environment variable is set, this overrides the throttle level parameter
-    if (mm_throttle_env_enabled) {
-        uint_throttle_level = std::stoi(std::getenv("TT_MM_THROTTLE_PERF"));
+    if (mm_throttle_env) {
+        uint_throttle_level = std::stoi(mm_throttle_env);
     }
 
     // No throttling requested
@@ -75,15 +71,15 @@ void throttle_mm_perf(
     mm_kernel_defines["MM_THROTTLE"] = std::to_string(uint_throttle_level);
 
     if (uint_throttle_level == 5) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 33%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 33%");
     } else if (uint_throttle_level == 4) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 40%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 40%");
     } else if (uint_throttle_level == 3) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 50%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 50%");
     } else if (uint_throttle_level == 2) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 67%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 67%");
     } else if (uint_throttle_level == 1) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 73%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 73%");
     } else {
         mm_kernel_defines["MM_THROTTLE"] = std::to_string(0);
         log_error(
@@ -93,21 +89,4 @@ void throttle_mm_perf(
     }
 }
 
-void add_dram_skip_defines_if_needed(
-    const tt::ARCH arch, std::map<std::string, std::string>& mm_in1_sender_writer_defines) {
-    const bool skip_in1_dram = std::getenv("TT_MM_SKIP_IN1_DRAM");
-    if (skip_in1_dram && (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE)) {
-        mm_in1_sender_writer_defines["SKIP_IN1_DRAM"] = "1";
-    }
-}
-
-bool should_sync_after_in1_dram(const tt::ARCH arch) {
-    const bool sync_in1_dram = std::getenv("TT_MM_SYNC_AFTER_IN1_DRAM");
-    return sync_in1_dram && (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE);
-}
-
-}  // namespace compute_throttle_utils
-
-}  // namespace operations
-
-}  // namespace ttnn
+}  // namespace ttnn::operations::compute_throttle_utils

@@ -1,107 +1,175 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
 #include <cstring>
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
+#include "internal/local_mem/address_access.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "ttnn/operations/data_movement/common/kernels/common.hpp"
+#if !defined(ARCH_QUASAR)
+// ckernel::load_blocking (WH/BH store-drain). Unusable from a Quasar DM build: ckernel.h ->
+// ckernel_addrmod.h -> ckernel_trisc_id.h #errors unless COMPILE_FOR_TRISC, and Quasar's ckernel.h has
+// no load_blocking. Same guard rationale as common.hpp. The Quasar fence below uses flush_l2_cache_range.
+#include "ckernel.h"
+#endif
+#include "experimental/kernel_args.h"
 
-inline __attribute__((always_inline)) void fill_pad_cb_with_val(
-    const uint32_t cb_id, const uint32_t num_bytes, const uint32_t val) {
-    volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_id));
+inline __attribute__((always_inline)) void fill_pad_dfb_with_val(
+    Scratchpad<uint32_t>& pad, const uint32_t num_bytes, const uint32_t val) {
+    volatile tt_l1_ptr uint32_t* ptr = &pad[0];
 
-    for (uint32_t i = 0; i < num_bytes / 2; ++i) {
+    // Round up so a non-4-byte-aligned tail stick is fully filled (the loop-back read consumes all num_bytes).
+    const uint32_t num_words = (num_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+    for (uint32_t i = 0; i < num_words; ++i) {
         ptr[i] = val;
     }
 }
 
+template <typename StreamState>
+inline __attribute__((always_inline)) void read_input_stick_into_l1(
+    Noc& noc,
+    const StreamState& s,
+    uint32_t& i_page,
+    CoreLocalMem<uint32_t> dst,
+    const uint32_t num_input_pages_in_row,
+    const uint32_t stick_size_bytes) {
+    if (num_input_pages_in_row == 1) {
+        // Width fits in a single page: index the accessor with the flat page id directly.
+        // `noc_async_read_sharded` derives pages-per-row from the (rank-squeezed) dspec shape,
+        // which is wrong when an outer dim is sharded and the width is a single page (the
+        // width-page dim gets squeezed away and an inner dim is mistaken for the row width).
+        noc.async_read(s, dst, stick_size_bytes, {.page_id = i_page, .offset_bytes = 0}, {});
+    } else {
+        const uint32_t stick_id = i_page / num_input_pages_in_row;
+        tt::data_movement::common::noc_async_read_sharded(
+            noc, dst, s, stick_id, /*offset=*/0, /*size=*/stick_size_bytes);
+    }
+    i_page += num_input_pages_in_row;
+}
+
 void kernel_main() {
-    uint32_t src_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_sticks_per_core = get_arg_val<uint32_t>(1);
-    uint32_t num_sticks_per_barrier = get_arg_val<uint32_t>(2);
-    uint32_t start_id = get_arg_val<uint32_t>(3);
-    uint32_t front_pad_n = get_arg_val<uint32_t>(4);
-    uint32_t front_pad_c = get_arg_val<uint32_t>(5);
-    uint32_t front_pad_h = get_arg_val<uint32_t>(6);
-    tt_l1_ptr uint32_t* start_dim_offset = (tt_l1_ptr uint32_t*)(get_arg_addr(7));
+    auto num_sticks_per_core = get_arg(args::num_sticks_per_core);
+    auto num_sticks_per_barrier = get_arg(args::num_sticks_per_barrier);
+    auto start_page_id = get_arg(args::start_page_id);
+    auto front_pad_n = get_arg(args::front_pad_n);
+    auto front_pad_c = get_arg(args::front_pad_c);
+    auto front_pad_h = get_arg(args::front_pad_h);
 
-    constexpr uint32_t N = get_compile_time_arg_val(0);
-    constexpr uint32_t H = get_compile_time_arg_val(1);
-    constexpr uint32_t C = get_compile_time_arg_val(2);
-    constexpr uint32_t stick_size_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t N_padded = get_compile_time_arg_val(4);
-    constexpr uint32_t H_padded = get_compile_time_arg_val(5);
-    constexpr uint32_t C_padded = get_compile_time_arg_val(6);
-    constexpr uint32_t stick_size_padded = get_compile_time_arg_val(7);
-    constexpr uint32_t stick_size_padded_front = get_compile_time_arg_val(8);
-    constexpr uint32_t stick_size_padded_end = get_compile_time_arg_val(9);
-    constexpr uint32_t num_zero_pad_sticks_read = get_compile_time_arg_val(10);
-    constexpr uint32_t last_zero_stick_size = get_compile_time_arg_val(11);
-    constexpr uint32_t stick_size_padded_aligned = get_compile_time_arg_val(18);
+    constexpr auto N = get_arg(args::N);
+    constexpr auto H = get_arg(args::H);
+    constexpr auto C = get_arg(args::C);
+    constexpr auto stick_size_bytes = get_arg(args::stick_size_bytes);
+    constexpr auto N_padded = get_arg(args::N_padded);
+    constexpr auto H_padded = get_arg(args::H_padded);
+    constexpr auto C_padded = get_arg(args::C_padded);
+    constexpr auto stick_size_padded = get_arg(args::stick_size_padded);
+    constexpr auto stick_size_padded_front = get_arg(args::stick_size_padded_front);
+    constexpr auto stick_size_padded_aligned = get_arg(args::stick_size_padded_aligned);
 
-    constexpr bool not_pad_by_zero = get_compile_time_arg_val(12) == 1;
-    constexpr uint32_t front_padding = get_compile_time_arg_val(8);
-    constexpr bool unaligned = get_compile_time_arg_val(19) == 1;
-    constexpr auto src_args = TensorAccessorArgs<20>();
+    constexpr bool not_pad_by_zero = get_arg(args::not_pad_by_zero) == 1;
+    constexpr uint32_t front_padding = stick_size_padded_front;
+    constexpr bool unaligned = get_arg(args::unaligned) == 1;
+
+    constexpr auto num_input_pages_in_row = get_arg(args::num_input_pages_in_row);
 
     uint32_t packed_pad_value = 0;
-    uint32_t row_major_min_bytes = 0;
-    uint32_t num_front_pad_sticks_read = 0;
-    uint32_t num_end_pad_sticks_read = 0;
-    uint32_t num_sticks_padded_read = 0;
     if constexpr (not_pad_by_zero) {
-        packed_pad_value = kernel_compile_time_args[14];
-        row_major_min_bytes = kernel_compile_time_args[15];
-        num_front_pad_sticks_read = kernel_compile_time_args[16];
-        num_end_pad_sticks_read = kernel_compile_time_args[17];
-        num_sticks_padded_read = kernel_compile_time_args[18];
+        packed_pad_value = get_arg(args::packed_pad_value);
     }
 
-    constexpr uint32_t cb_in0 = tt::CBIndex::c_0;
-    constexpr uint32_t cb_pad = tt::CBIndex::c_1;
-    constexpr uint32_t cb_pad_align = tt::CBIndex::c_2;
+    DataflowBuffer dfb_in0_exp(dfb::in0);
+    Scratchpad<uint32_t> pad(scratch::pad);
+    // The realignment staging buffer is bound only when the host allocated it (front padding, or
+    // an unaligned padded stick). A kernel may not name a DFB it has not bound, and `if constexpr`
+    // does not suppress that name lookup, so every reference to it is gated at the preprocessor.
+#ifdef PAD_ALIGN_DFB
+    Scratchpad<uint32_t> pad_align(scratch::pad_align);
+#endif
 
-    const auto s = TensorAccessor(src_args, src_addr, stick_size_bytes);
+    const auto s = TensorAccessor(tensor::src);
+    Noc noc;
 
-    uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
+    fill_pad_dfb_with_val(pad, stick_size_padded, packed_pad_value);
+    // The fill above is baby-RISCV CPU stores; the per-stick loop below loop-back noc.async_read's the pad
+    // scratchpad as its source. The stores must be made visible to the NoC before that first read, but the
+    // mechanism differs by arch:
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    // Quasar DM: CPU stores land in the RISC's L1D/L2, and the NoC sources TL1 directly. A local load does
+    // NOT publish to TL1 here (and ckernel::load_blocking is unavailable on Quasar), so flush the filled
+    // range so the reads see the fill. No-op on WH/BH. Matches fill_rm_interleaved.cpp / common.hpp (#51763).
+    flush_l2_cache_range(
+        static_cast<uintptr_t>(local_mem::detail::AddressAccess::address(pad.local_mem())),
+        static_cast<size_t>(stick_size_padded));
+#else
+    // WH/BH: a baby-RISCV store can retire before its write-request lands in L1, and the RISCV core and NoC
+    // are different L1 clients with no program-order guarantee (WormholeB0/TensixTile/BabyRISCV/
+    // MemoryOrdering.md). load_blocking the last filled word (blocking load + memory clobber) forces the fill
+    // to be processed before the first loop-back read. Index must match fill_pad_dfb_with_val's ceil-rounded
+    // word count: floor(size/4)-1 would fence on the word before a non-4B tail (racing its store) and
+    // underflow for a sub-4B stick. stick_size_padded > 0, so the ceil count is >= 1 and never underflows.
+    constexpr uint32_t pad_last_word = (stick_size_padded + sizeof(uint32_t) - 1) / sizeof(uint32_t) - 1;
+    volatile tt_l1_ptr uint32_t* pad_last_word_ptr = &pad.local_mem()[pad_last_word];
+    (void)ckernel::load_blocking(pad_last_word_ptr);
+#endif
 
-    uint64_t pad_val_addr = get_read_ptr(cb_pad);
-    uint64_t pad_val_noc_addr = get_noc_addr(pad_val_addr);
-
-    uint64_t pad_align_addr = get_read_ptr(cb_pad_align);
-    uint64_t pad_align_write_addr = get_write_ptr(cb_pad_align);
-    uint64_t pad_align_noc_addr = get_noc_addr(pad_align_addr);
-
-    fill_pad_cb_with_val(cb_pad, stick_size_padded, packed_pad_value);
-
-    uint32_t i_stick = start_id;
-    uint32_t curr_c = start_dim_offset[2], curr_h = start_dim_offset[1], curr_n = start_dim_offset[3];
+    uint32_t i_page = start_page_id;
+    uint32_t curr_c = get_arg(args::start_dim_offset_c), curr_h = get_arg(args::start_dim_offset_h),
+             curr_n = get_arg(args::start_dim_offset_n);
     for (uint32_t iter = 0; iter < num_sticks_per_core;) {
-        cb_reserve_back(cb_in0, num_sticks_per_barrier);
-        uint32_t l1_write_addr = get_write_ptr(cb_in0);
+        dfb_in0_exp.reserve_back(num_sticks_per_barrier);
+        uint32_t l1_write_addr = dfb_in0_exp.get_write_ptr();
 
         for (uint32_t i = 0; i < num_sticks_per_barrier && iter < num_sticks_per_core; ++i, ++iter) {
             bool read_stick = (curr_h >= front_pad_h and curr_h < H) and (curr_c >= front_pad_c and curr_c < C) and
                               (curr_n >= front_pad_n and curr_n < N);
-            uint64_t read_noc_addr = get_noc_addr(i_stick, s);
-            noc_async_read(pad_val_noc_addr, l1_write_addr, stick_size_padded);
-            noc_async_read_barrier();
+            {
+                CoreLocalMem<uint32_t> dst(l1_write_addr);
+                // Loop-back read of this core's pad scratchpad.
+                noc.async_read(pad, dst, stick_size_padded, {.offset_bytes = 0}, {.offset_bytes = 0});
+                noc.async_read_barrier();
+            }
             if (read_stick) {
-                if constexpr (front_padding) {  // Read noc into cb_pad_align l1
-                    noc_async_read(read_noc_addr, get_write_ptr(cb_pad_align), stick_size_bytes);
-                    noc_async_read_barrier();
-                    memmove(
-                        (void*)(l1_write_addr + stick_size_padded_front),
-                        (void*)(get_read_ptr(cb_pad_align)),
-                        (size_t)(stick_size_bytes));
+#ifdef PAD_ALIGN_DFB
+                if constexpr (front_padding) {
+                    read_input_stick_into_l1(
+                        noc, s, i_page, pad_align.local_mem(), num_input_pages_in_row, stick_size_bytes);
+                    noc.async_read_barrier();
+                    // Relocate the staged stick with the shared CPU copy (common.hpp): on Quasar DM it reads
+                    // the source through the uncached L1 alias (the NoC just wrote it; a stale D$ line could
+                    // otherwise survive), writes the destination through the uncached alias and fences the
+                    // stores before the DFB credit is posted. A raw memmove into the uncached write pointer
+                    // would let the consumer observe the push_back before the bytes land. On WH/BH it is the
+                    // usual memmove + load_blocking drain, and it casts through uintptr_t (the bare
+                    // (void*)(uint32_t) cast is -Werror=int-to-pointer-cast on Quasar's rv64 DM RISCs).
+                    tt::data_movement::common::copy_via_memmove<false>(
+                        CoreLocalMem<uint32_t>(l1_write_addr + stick_size_padded_front),
+                        pad_align.local_mem(),
+                        stick_size_bytes);
                 } else if constexpr (unaligned) {
-                    noc_async_read(read_noc_addr, get_write_ptr(cb_pad_align), stick_size_bytes);
-                    noc_async_read_barrier();
-                    noc_async_read(pad_align_noc_addr, l1_write_addr, stick_size_bytes);
-                } else {
-                    noc_async_read(read_noc_addr, l1_write_addr, stick_size_bytes);
+                    read_input_stick_into_l1(
+                        noc, s, i_page, pad_align.local_mem(), num_input_pages_in_row, stick_size_bytes);
+                    noc.async_read_barrier();
+                    CoreLocalMem<uint32_t> dst(l1_write_addr);
+                    // Loop-back read of this core's realignment staging scratchpad.
+                    noc.async_read(pad_align, dst, stick_size_bytes, {.offset_bytes = 0}, {.offset_bytes = 0});
+                } else
+#endif
+                {
+                    read_input_stick_into_l1(
+                        noc,
+                        s,
+                        i_page,
+                        CoreLocalMem<uint32_t>(l1_write_addr),
+                        num_input_pages_in_row,
+                        stick_size_bytes);
                 }
-                i_stick++;
             }
             l1_write_addr += stick_size_padded_aligned;
             curr_h++;
@@ -114,7 +182,7 @@ void kernel_main() {
                 }
             }
         }
-        noc_async_read_barrier();
-        cb_push_back(cb_in0, num_sticks_per_barrier);
+        noc.async_read_barrier();
+        dfb_in0_exp.push_back(num_sticks_per_barrier);
     }
 }

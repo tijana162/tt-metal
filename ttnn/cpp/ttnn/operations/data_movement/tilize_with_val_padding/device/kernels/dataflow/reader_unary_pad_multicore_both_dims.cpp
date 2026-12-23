@@ -1,102 +1,164 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
 
-#include "dataflow_api.h"
-
-FORCE_INLINE void fill_with_val(uint32_t begin_addr, uint32_t n, uint32_t val) {
-    auto* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(begin_addr);
-    for (uint32_t i = 0; i < n; ++i) {
-        ptr[i] = val;
-    }
-}
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "api/tensor/noc_traits.h"
+#include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
+using tt::data_movement::common::tt_memmove;
 
 void kernel_main() {
-    constexpr uint32_t cb_id_in0 = 0;
+    constexpr auto total_num_rows = get_arg(args::total_num_rows);
+    constexpr auto third_dim = get_arg(args::third_dim);
+    constexpr auto tile_height = get_arg(args::tile_height);
+    constexpr auto element_size = get_arg(args::element_size);
+    constexpr auto unpadded_X_size = get_arg(args::unpadded_X_size);
+    constexpr auto dram_alignment = get_arg(args::dram_alignment);
+    constexpr uint64_t dram_align_mask = ~static_cast<uint64_t>(dram_alignment - 1);
+    constexpr uint64_t dram_align_offset = static_cast<uint64_t>(dram_alignment - 1);
 
-    const uint32_t total_num_rows = get_compile_time_arg_val(2);
-    const uint32_t third_dim = get_compile_time_arg_val(3);
-    const uint32_t tile_height = get_compile_time_arg_val(4);
-    const uint32_t element_size = get_compile_time_arg_val(5);
+    const uint32_t pad_value = get_arg(args::pad_value);
 
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t unpadded_X_size = get_arg_val<uint32_t>(1);
-    const uint32_t pad_value = get_arg_val<uint32_t>(2);
+    const auto s = TensorAccessor(tensor::src);
+    Noc noc;
+    // `in` is the row-major block this instance fills; `staging` is its per-row DRAM-alignment scratch.
+    // Each block width gets its own correctly-sized in/staging pair (bound per KernelSpec) rather than
+    // fixed indices, because a factory whose work split gives cores different block widths must give
+    // each width its own buffers: the raw block write below cannot wrap, so a buffer's size must stay
+    // an exact multiple of the block pushed into it.
+    DataflowBuffer dfb_in0(dfb::in);
+    Scratchpad<uint8_t> staging(scratch::staging);
 
-    constexpr bool src0_is_dram = get_compile_time_arg_val(0) == 1;
-
-#if (STICK_SIZE_IS_POW2 == 1)
-    constexpr uint32_t log_base_2_of_page_size = get_compile_time_arg_val(1);
-    const InterleavedPow2AddrGen<src0_is_dram> s = {
-        .bank_base_address = src_addr, .log_base_2_of_page_size = log_base_2_of_page_size};
-#else
-    const InterleavedAddrGen<src0_is_dram> s = {.bank_base_address = src_addr, .page_size = unpadded_X_size};
-#endif
+    // Raw L1 address needed: rounded up to dram_alignment below and fed to fill_l1_range / tt_memmove arithmetic.
+    uint32_t temp_addr_raw = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(staging.local_mem()));
+    uint32_t temp_addr = (temp_addr_raw + dram_alignment - 1) & ~(dram_alignment - 1);
 
     auto read_block = [&](uint32_t num_rows,
                           uint32_t start_row_id,
                           uint32_t start_column_id,
                           uint32_t width_size,
                           uint32_t size_2d,
-                          uint32_t element_size,
                           uint32_t single_block_size) {
-        uint32_t padding_rows = num_rows == 32 ? 0 : 32 - num_rows;
-        bool has_rows = (num_rows + padding_rows) > 0;
+        const uint32_t padding_rows = tile_height - num_rows;
 
-        cb_reserve_back(cb_id_in0, single_block_size * has_rows);
-        uint32_t l1_write_addr = get_write_ptr(cb_id_in0);
+        dfb_in0.reserve_back(single_block_size);
+        uint32_t l1_write_addr = dfb_in0.get_write_ptr();
 
-        uint32_t original_addr = get_write_ptr(cb_id_in0);
         for (uint32_t k = start_row_id; k < start_row_id + num_rows; k++) {
-            uint64_t src_noc_addr = get_noc_addr(size_2d + k, s);
-
-            // Read from DRAM to tmp buffer
-            noc_async_read(src_noc_addr + start_column_id, l1_write_addr, width_size);
-
-            uint32_t prev_size = start_column_id;
-            uint32_t this_block_size = unpadded_X_size - prev_size;
-            if (this_block_size < width_size) {
-                uint32_t to_pad = width_size - this_block_size;
-                fill_with_val(l1_write_addr + this_block_size + element_size, (to_pad) >> 2, pad_value);
+            // Bytes of this row the source still holds past start_column_id. A sub-block that starts in
+            // the padding region (wide column padding splits into several sub-blocks) reads nothing and
+            // is filled with pad_value; a partial one reads only what the row has, never past the page.
+            const uint32_t this_block_size =
+                (start_column_id < unpadded_X_size)
+                    ? ((unpadded_X_size - start_column_id < width_size) ? unpadded_X_size - start_column_id
+                                                                        : width_size)
+                    : 0;
+            const uint32_t to_pad = width_size - this_block_size;
+            if (this_block_size == 0) {
+                dataflow_kernel_lib::fill_l1_range<element_size>(l1_write_addr, width_size, pad_value);
+                l1_write_addr += width_size;
+                continue;
             }
 
-            // Block before copying data from tmp to cb buffer
-            noc_async_read_barrier();
+            uint64_t src_noc_addr = s.get_noc_addr(size_2d + k);
+            if (((src_noc_addr + (uint64_t)start_column_id) & dram_align_offset) ==
+                ((uint64_t)l1_write_addr & dram_align_offset)) {
+                // Read from DRAM to tmp buffer
+                CoreLocalMem<uint32_t> dst(l1_write_addr);
+                noc.async_read(
+                    s,
+                    dst,
+                    this_block_size,
+                    {.page_id = size_2d + k, .offset_bytes = start_column_id},
+                    {.offset_bytes = 0});
+
+                // Block before copying data from tmp to the input buffer
+                noc.async_read_barrier();
+
+                if (to_pad > 0) {
+                    dataflow_kernel_lib::fill_l1_range<element_size>(
+                        l1_write_addr + this_block_size, to_pad, pad_value);
+                }
+            } else {
+                // If there is a mis-alignment, we first load the data to a middle L1 buffer, then copy to the
+                // final buffer. The aligned-down source is a full NoC address, supplied opaquely via
+                // PrecomposedUnicastEndpoint.
+                const uint64_t aligned_src_noc_addr = (src_noc_addr + (uint64_t)start_column_id) & dram_align_mask;
+                CoreLocalMem<uint32_t> temp_dst(temp_addr);
+                noc.async_read(
+                    PrecomposedUnicastEndpoint{},
+                    temp_dst,
+                    this_block_size + dram_alignment,
+                    {.noc_addr = aligned_src_noc_addr},
+                    {.offset_bytes = 0});
+
+                // Block before copying data from tmp to the input buffer
+                noc.async_read_barrier();
+
+                if (to_pad > 0) {
+                    uint32_t fill_addr =
+                        temp_addr + ((src_noc_addr + (uint64_t)start_column_id) & dram_align_offset) + this_block_size;
+                    // fill_l1_range CPU-writes the pad tail into the `staging` Scratchpad; scoped_lock flushes
+                    // those writes out of L2 before tt_memmove NOC-reads the region below. No-op on WH/BH.
+                    CoreLocalMem<uint8_t> fill_mem(fill_addr);
+                    auto fill_lock = fill_mem.scoped_lock(to_pad);
+                    dataflow_kernel_lib::fill_l1_range<element_size>(fill_addr, to_pad, pad_value);
+                }
+
+                tt_memmove<false, false, true, 0>(
+                    noc,
+                    l1_write_addr,
+                    temp_addr + ((src_noc_addr + (uint64_t)start_column_id) & dram_align_offset),
+                    width_size);
+            }
+
             l1_write_addr += width_size;
         }
 
-        for (uint32_t pad_row = 0; pad_row < padding_rows; pad_row++) {
-            fill_with_val(l1_write_addr, (width_size >> 2), pad_value);
-            l1_write_addr += width_size;
-        }
+        const uint32_t row_pad_bytes = padding_rows * width_size;
+        dataflow_kernel_lib::fill_l1_range<element_size>(l1_write_addr, row_pad_bytes, pad_value);
+        l1_write_addr += row_pad_bytes;
 
-        cb_push_back(cb_id_in0, single_block_size * has_rows);
+        dfb_in0.push_back(single_block_size);
     };
 
-    const uint32_t width_size = get_arg_val<uint32_t>(3);
+    const uint32_t width_size = get_arg(args::width_size);
 
     uint32_t size_2d = 0;
     for (uint32_t dim3 = 0; dim3 < third_dim; dim3++) {
-        uint32_t start_row_id = get_arg_val<uint32_t>(4);
-        uint32_t start_column_id = get_arg_val<uint32_t>(5);
-        uint32_t single_block_size_row_arg = get_arg_val<uint32_t>(6);
-        uint32_t single_block_size_col_arg = get_arg_val<uint32_t>(7);
+        uint32_t start_row_id = get_arg(args::start_row_id);
+        uint32_t start_column_id = get_arg(args::start_column_id);
+        uint32_t single_block_size_row_arg = get_arg(args::single_block_size_row_arg);
+        uint32_t single_block_size_col_arg = get_arg(args::single_block_size_col_arg);
+        uint32_t sub_block_width_size = get_arg(args::sub_block_width_size);
+        uint32_t single_sub_block_size_row_arg = get_arg(args::single_sub_block_size_row_arg);
+
         for (uint32_t b = 0; b < single_block_size_col_arg; b++) {
-            uint32_t this_block_num_rows = tile_height;
-            if (start_row_id + tile_height > total_num_rows) {
-                this_block_num_rows = total_num_rows - start_row_id;
+            // Compute consumes a block for every output tile-row, including those past the source height.
+            uint32_t this_block_num_rows = 0;
+            if (start_row_id < total_num_rows) {
+                this_block_num_rows =
+                    (total_num_rows - start_row_id < tile_height) ? total_num_rows - start_row_id : tile_height;
             }
-            if (this_block_num_rows > 0) {
+            for (uint32_t m = 0; m < width_size; m += sub_block_width_size) {
+                uint32_t start_column_id_u = start_column_id + m;
                 read_block(
                     this_block_num_rows,
                     start_row_id,
-                    start_column_id,
-                    width_size,
+                    start_column_id_u,
+                    sub_block_width_size,
                     size_2d,
-                    element_size,
-                    single_block_size_row_arg);
+                    single_sub_block_size_row_arg);
             }
             start_row_id += tile_height;
         }

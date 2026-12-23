@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -6,16 +6,15 @@ import torch
 from models.experimental.swin_v2.reference.swin_transformer_block_v2 import SwinTransformerBlockV2
 from models.experimental.swin_v2.reference.shifted_window_attention_v2 import ShiftedWindowAttentionV2
 from models.experimental.swin_v2.tt.tt_swin_transformer_block_v2 import TtSwinTransformerBlockV2
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 import ttnn
-from models.utility_functions import skip_for_grayskull
 from ttnn.model_preprocessing import preprocess_model_parameters, preprocess_layernorm_parameter
 from ttnn.model_preprocessing import preprocess_model_parameters, preprocess_linear_weight, preprocess_linear_bias
 from models.experimental.swin_v2.tests.pcc.test_ttnn_mlp import (
     create_custom_preprocessor as create_custom_preprocessor_mlp,
 )
 import pytest
-from models.experimental.swin_v2.common import load_torch_model
+from models.experimental.swin_v2.common import load_torch_model, SWIN_V2_L1_SMALL_SIZE
 
 
 def create_custom_preprocessor_shifted_window_attention_v2(device):
@@ -108,8 +107,7 @@ def create_custom_preprocessor(device):
     return custom_preprocessor
 
 
-@skip_for_grayskull()
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize("device_params", [{"l1_small_size": SWIN_V2_L1_SMALL_SIZE}], indirect=True)
 @pytest.mark.parametrize(
     "dim,shift_size,num_heads,i,j, attn_mask, input_shape",
     [

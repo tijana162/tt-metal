@@ -1,40 +1,35 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <boost/container/vector.hpp>
-#include <stdint.h>
-#include <system_mesh.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/shape2d.hpp>
-#include <tt-metalium/distributed_context.hpp>
-#include <tt_stl/indestructible.hpp>
+#include <tt_stl/fmt.hpp>
+#include <cstdint>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/vocabulary/shape2d.hpp>
 #include <algorithm>
 #include <cstddef>
-#include <unordered_set>
 
-#include "assert.hpp"
+#include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "mesh_config.hpp"
-#include "mesh_coord.hpp"
-#include "shape_base.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
+#include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/span.hpp>
 #include "tt_metal/distributed/system_mesh_translation_map.hpp"
 #include "tt_metal/distributed/distributed_coordinate_translator.hpp"
 
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_metal::distributed {
-namespace {
-
 // Helper type to keep track of device ID and fabric node ID for a given mesh coordinate.
 struct MappedDevice {
     MaybeRemote<int> device_id;
     tt::tt_fabric::FabricNodeId fabric_node_id;
 };
 
+namespace {
 // Initializes a mesh container with MappedDevice objects, with configured fabric node IDs.
 MeshContainer<MappedDevice> initialize_mapped_devices(const tt::tt_fabric::MeshId mesh_id, const MeshShape& shape) {
     std::vector<MappedDevice> system_mesh_devices;
@@ -57,12 +52,12 @@ private:
     MappedDevice get_system_mapped_device(const MeshCoordinate& coord) const;
 
 public:
-    Impl();
+    explicit Impl(const tt::tt_fabric::ControlPlane& control_plane);
 
     const DistributedCoordinateTranslator& coordinate_translator() const;
 
     MappedDevices get_mapped_devices(
-        const MeshShape& shape, const std::optional<MeshCoordinate>& offset = std::nullopt) const;
+        const std::optional<MeshShape>& shape, const std::optional<MeshCoordinate>& offset = std::nullopt) const;
 };
 
 MappedDevice SystemMesh::Impl::get_system_mapped_device(const MeshCoordinate& coord) const {
@@ -86,16 +81,16 @@ MappedDevice SystemMesh::Impl::get_system_mapped_device(const MeshCoordinate& co
 }
 
 // Implementation of public methods
-SystemMesh::Impl::Impl() :
-    mesh_id_(MetalContext::instance().get_control_plane().get_local_mesh_id_bindings()[0]),
+SystemMesh::Impl::Impl(const tt::tt_fabric::ControlPlane& control_plane) :
+    mesh_id_(control_plane.get_local_mesh_id_bindings()[0]),
     coordinate_translator_(
-        MetalContext::instance().get_control_plane().get_physical_mesh_shape(
+        control_plane.get_physical_mesh_shape(
             mesh_id_,  //
             tt::tt_fabric::MeshScope::GLOBAL),
-        MetalContext::instance().get_control_plane().get_physical_mesh_shape(
+        control_plane.get_physical_mesh_shape(
             mesh_id_,  //
             tt::tt_fabric::MeshScope::LOCAL),
-        MetalContext::instance().get_control_plane().get_local_mesh_offset()),
+        control_plane.get_local_mesh_offset()),
     system_mapped_devices_(initialize_mapped_devices(mesh_id_, coordinate_translator_.global_shape())) {
     log_debug(
         LogDistributed,
@@ -105,7 +100,7 @@ SystemMesh::Impl::Impl() :
         coordinate_translator_.local_offset());
 
     // Get local physical coordinates
-    const auto& local_physical_translation_map = get_system_mesh_coordinate_translation_map();
+    const auto local_physical_translation_map = get_system_mesh_coordinate_translation_map(control_plane);
     TT_FATAL(
         local_physical_translation_map.shape() == coordinate_translator_.local_shape(),
         "Local coordinates shape mismatch: {} != {}",
@@ -138,15 +133,27 @@ const DistributedCoordinateTranslator& SystemMesh::Impl::coordinate_translator()
 }
 
 SystemMesh::MappedDevices SystemMesh::Impl::get_mapped_devices(
-    const MeshShape& shape, const std::optional<MeshCoordinate>& offset) const {
+    const std::optional<MeshShape>& shape, const std::optional<MeshCoordinate>& offset) const {
     MappedDevices mapped_devices;
 
     const MeshShape& system_shape = coordinate_translator_.global_shape();
+    const MeshShape requested_shape = shape.value_or(system_shape);
+    mapped_devices.mesh_shape = requested_shape;
+
+    // Validate requested mesh shape has valid size
+    const size_t requested_size = requested_shape.mesh_size();
+    const size_t system_size = system_shape.mesh_size();
     TT_FATAL(
-        shape.mesh_size() <= system_shape.mesh_size(),
-        "Requested mesh is too big: {}, SystemMesh {}",
-        shape.mesh_size(),
-        system_shape.mesh_size());
+        requested_size > 0,
+        "Requested mesh shape {} has zero devices (mesh_size=0). MeshShape must have at least one device.",
+        requested_shape);
+    TT_FATAL(
+        requested_size <= system_size,
+        "Requested mesh shape {} requires {} devices, but only {} devices are available in the system mesh {}.",
+        requested_shape,
+        requested_size,
+        system_size,
+        system_shape);
 
     const size_t system_dimensions = system_shape.dims();
 
@@ -158,23 +165,22 @@ SystemMesh::MappedDevices SystemMesh::Impl::get_mapped_devices(
                 offset,
                 system_dimensions);
             return *offset;
-        } else {
-            return MeshCoordinate::zero_coordinate(system_dimensions);
         }
+        return MeshCoordinate::zero_coordinate(system_dimensions);
     }();
 
-    if (shape.is_line_topology()) {
+    if (requested_shape.is_line_topology()) {
         // TODO: consider if we can do this in 3D.
         TT_FATAL(system_shape.dims() == 2, "Line topology is only supported for 2D meshes");
         TT_FATAL(
             system_shape[0] > system_offset[0] && system_shape[1] > system_offset[1],
-            "The specifed offset {} is out of bounds for the system mesh shape {}",
+            "The specified offset {} is out of bounds for the system mesh shape {}",
             system_offset,
             system_shape);
         Shape2D system_mesh_2d(system_shape[0], system_shape[1]);
         Shape2D system_offset_2d(system_offset[0], system_offset[1]);
 
-        auto line_length = shape.mesh_size();
+        auto line_length = requested_shape.mesh_size();
         for (const auto& logical_coordinate :
              MeshDeviceView::get_line_coordinates(line_length, system_mesh_2d, system_offset_2d)) {
             const auto mapped_device = get_system_mapped_device(logical_coordinate);
@@ -185,20 +191,22 @@ SystemMesh::MappedDevices SystemMesh::Impl::get_mapped_devices(
     }
 
     TT_FATAL(
-        shape.dims() == system_dimensions, "Requested mesh shape dimensions mismatch: {} != {}", shape, system_shape);
+        requested_shape.dims() == system_dimensions,
+        "Requested mesh shape dimensions mismatch: {} != {}",
+        requested_shape,
+        system_shape);
 
     // Attempt to fit the requested mesh into the system mesh, potentially rotating it.
-    auto requested_mesh_fits =
-        [this, &system_offset, &system_shape](const tt::stl::SmallVector<uint32_t>& rotated_shape) {
-            for (int i = 0; i < system_shape.dims(); ++i) {
-                if (system_offset[i] + rotated_shape[i] > system_shape[i]) {
-                    return false;
-                }
+    auto requested_mesh_fits = [&system_offset, &system_shape](const ttsl::SmallVector<uint32_t>& rotated_shape) {
+        for (int i = 0; i < system_shape.dims(); ++i) {
+            if (system_offset[i] + rotated_shape[i] > system_shape[i]) {
+                return false;
             }
-            return true;
-        };
+        }
+        return true;
+    };
 
-    tt::stl::SmallVector<uint32_t> rotated_shape(shape.cbegin(), shape.cend());
+    ttsl::SmallVector<uint32_t> rotated_shape(requested_shape.cbegin(), requested_shape.cend());
     size_t rotations = 0;
     while (!requested_mesh_fits(rotated_shape) && rotations < system_dimensions) {
         std::rotate(rotated_shape.begin(), rotated_shape.begin() + 1, rotated_shape.end());
@@ -208,12 +216,12 @@ SystemMesh::MappedDevices SystemMesh::Impl::get_mapped_devices(
     if (rotations == system_dimensions) {
         TT_THROW(
             "Requested mesh is too big and is not rotatable: {} and SystemMesh {}, offset {}",
-            shape,
+            requested_shape,
             system_shape,
             system_offset);
     }
 
-    tt::stl::SmallVector<uint32_t> end_coord;
+    ttsl::SmallVector<uint32_t> end_coord;
     for (int i = 0; i < system_dimensions; ++i) {
         end_coord.push_back(system_offset[i] + rotated_shape[i] - 1);
     }
@@ -226,8 +234,8 @@ SystemMesh::MappedDevices SystemMesh::Impl::get_mapped_devices(
         TT_FATAL(rotations == 1 and system_shape.dims() == 2, "Mesh rotation is only supported for 2D meshes");
 
         // Iterate through user-requested shape, transposing the rows and columns
-        for (int i = 0; i < shape[0]; i++) {
-            for (int j = 0; j < shape[1]; j++) {
+        for (int i = 0; i < requested_shape[0]; i++) {
+            for (int j = 0; j < requested_shape[1]; j++) {
                 const auto system_coord = MeshCoordinate(j, i);
                 const auto mapped_device = get_system_mapped_device(system_coord);
                 mapped_devices.device_ids.push_back(mapped_device.device_id);
@@ -245,18 +253,18 @@ SystemMesh::MappedDevices SystemMesh::Impl::get_mapped_devices(
     return mapped_devices;
 }
 
-SystemMesh::SystemMesh() : pimpl_(std::make_unique<Impl>()) {}
+SystemMesh::SystemMesh(const tt::tt_fabric::ControlPlane& control_plane) :
+    pimpl_(std::make_unique<Impl>(control_plane)) {}
 
-SystemMesh& SystemMesh::instance() {
-    static tt::stl::Indestructible<SystemMesh> instance;
-    return instance.get();
-}
+SystemMesh::~SystemMesh() = default;
+
+SystemMesh& SystemMesh::instance() { return MetalContext::instance().get_system_mesh(); }
 
 const MeshShape& SystemMesh::shape() const { return pimpl_->coordinate_translator().global_shape(); }
 const MeshShape& SystemMesh::local_shape() const { return pimpl_->coordinate_translator().local_shape(); }
 
 SystemMesh::MappedDevices SystemMesh::get_mapped_devices(
-    const MeshShape& shape, const std::optional<MeshCoordinate>& offset) const {
+    const std::optional<MeshShape>& shape, const std::optional<MeshCoordinate>& offset) const {
     return pimpl_->get_mapped_devices(shape, offset);
 }
 

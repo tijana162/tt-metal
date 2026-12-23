@@ -1,13 +1,17 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "profiler_no_op_program_factory.hpp"
 
-#include <core/ttnn_all_includes.hpp>
+#include <enchantum/enchantum.hpp>
+#include <optional>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
-#include "metal/ops/common/program_utils.hpp"
+#include "metal/common/program_utils.hpp"
+#include "profiler_no_op_device_operation.hpp"
 #include "profiler_no_op_device_operation_types.hpp"
+#include "ttnn/types.hpp"
 
 namespace {
 
@@ -19,10 +23,14 @@ constexpr auto kWriterKernelPath =
     "tt-train/sources/ttml/metal/ops/profiler_no_op/device/kernels/dataflow/"
     "writer_profiler_no_op_interleaved_id.cpp";
 
+// Kernel push order in the ProgramDescriptor: reader, then writer (there is no compute kernel).
+constexpr uint32_t kReaderKernelIdx = 0U;
+constexpr uint32_t kWriterKernelIdx = 1U;
+
 // reader runtime args
-constexpr uint32_t kInputBufferIdx = 0;
+constexpr uint32_t kInputAddrIdx = 0U;
 // writer runtime args
-constexpr uint32_t kOutputBufferIdx = 0;
+constexpr uint32_t kOutputAddrIdx = 0U;
 
 constexpr auto kInputCbIndex = tt::CBIndex::c_0;
 
@@ -30,54 +38,20 @@ constexpr auto kInputCbIndex = tt::CBIndex::c_0;
 
 namespace ttml::metal::ops::profiler_no_op::device {
 
-/**
- *   Helper struct to hold references to all kernels we create,
- *        used during runtime argument setup.
- */
-struct CrossEntropyBackwardKernels {
-    tt::tt_metal::KernelHandle reader;
-    tt::tt_metal::KernelHandle writer;
-};
+namespace {
 
-/**
- * Set up the runtime arguments for the 4 relevant kernels (reader, writer, compute G1, compute G2)
- *        for each core in the grid.
- */
-void assign_per_core_runtime_args(
-    tt::tt_metal::Program& program,
-    const CrossEntropyBackwardKernels& kernels,
-    const tt::tt_metal::Buffer* input_buffer,
-    const tt::tt_metal::Buffer* output_buffer,
-    uint32_t num_cores,
-    uint32_t num_cores_y,
-    uint32_t num_rows_per_core_group_1,
-    uint32_t num_rows_per_core_group_2,
-    const tt::tt_metal::CoreRangeSet& core_group_1,
-    const tt::tt_metal::CoreRangeSet& core_group_2) {
-    for (uint32_t i = 0, num_rows_written = 0; i < num_cores; i++) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
-
-        // Determine how many rows this core will process
-        uint32_t num_rows_per_core = 0;
-        if (core_group_1.contains(core)) {
-            num_rows_per_core = num_rows_per_core_group_1;
-        } else if (core_group_2.contains(core)) {
-            num_rows_per_core = num_rows_per_core_group_2;
-        } else {
-            TT_FATAL(false, "Core not in specified core ranges");
-        }
-
-        // Reader kernel: (input_addr, number_of_rows, offset_in_rows)
-        SetRuntimeArgs(program, kernels.reader, core, {input_buffer->address(), num_rows_per_core, num_rows_written});
-
-        // Writer kernel: (dst_addr, number_of_rows, offset_in_rows)
-        SetRuntimeArgs(program, kernels.writer, core, {output_buffer->address(), num_rows_per_core, num_rows_written});
-
-        num_rows_written += num_rows_per_core;
-    }
+// The input's tile rows over the device's compute grid. create_descriptor() and override_runtime_arguments() walk the
+// same cores from it.
+WorkSplit make_work_split(const ttnn::Tensor& input) {
+    const auto& shape = input.logical_shape();
+    return compute_work_split(
+        input.device()->compute_with_storage_grid_size(),
+        shape[0] * shape[1] * ((shape[-2] + tt::constants::TILE_HEIGHT - 1U) / tt::constants::TILE_HEIGHT));
 }
 
-ProfilerNoopProgramFactory::cached_program_t ProfilerNoopProgramFactory::create(
+}  // namespace
+
+tt::tt_metal::ProgramDescriptor ProfilerNoopProgramFactory::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output) {
@@ -88,12 +62,12 @@ ProfilerNoopProgramFactory::cached_program_t ProfilerNoopProgramFactory::create(
 
     auto* device = input.device();
 
-    tt::tt_metal::Program program{};
+    tt::tt_metal::ProgramDescriptor program;
 
     tt::DataFormat input_data_format = datatype_to_dataformat_converter(input.dtype());
     TT_FATAL(input_data_format == tt::DataFormat::Float16_b, "Input data format must be Float16_b");
 
-    uint32_t bfloat16_single_tile_size_bytes = tt::tt_metal::detail::TileSize(tt::DataFormat::Float16_b);
+    uint32_t bfloat16_single_tile_size_bytes = tt::tile_size(tt::DataFormat::Float16_b);
 
     auto tensor_shape = input.logical_shape();
     TT_FATAL(tensor_shape.rank() == 4U, "Input tensor must be 4D");
@@ -106,14 +80,13 @@ ProfilerNoopProgramFactory::cached_program_t ProfilerNoopProgramFactory::create(
 
     // get number of free cores
     auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    uint32_t num_cores_y = compute_with_storage_grid_size.y;
 
     // compile arguments
     uint32_t block_size = get_block_size(Wt, 4U);
 
     auto [num_cores, all_cores, core_group_1, core_group_2, num_rows_per_core_group_1, num_rows_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_rows_to_process);
+    const WorkSplit split = make_work_split(input);
 
     // -------------------------------------------------------------------------
     // 2) Create and configure circular buffers
@@ -122,8 +95,8 @@ ProfilerNoopProgramFactory::cached_program_t ProfilerNoopProgramFactory::create(
     const uint32_t twice_block_size = 2U * block_size;
     auto data_format = input_data_format;  // tt::DataFormat::Float16_b
 
-    auto cb_dataflow = create_circular_buffer(
-        program, all_cores, kInputCbIndex, data_format, bfloat16_single_tile_size_bytes, twice_block_size);
+    program.cbs.push_back(
+        make_cb_descriptor(all_cores, kInputCbIndex, data_format, bfloat16_single_tile_size_bytes, twice_block_size));
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -133,28 +106,30 @@ ProfilerNoopProgramFactory::cached_program_t ProfilerNoopProgramFactory::create(
     TT_FATAL(
         input_buffer->buffer_type() == ttnn::BufferType::DRAM,
         "Input buffer must be in DRAM. Input buffer of type {}",
-        magic_enum::enum_name(input_buffer->buffer_type()));
+        enchantum::to_string(input_buffer->buffer_type()));
 
     auto* output_buffer = output.buffer();
     TT_FATAL(
         output_buffer->buffer_type() == ttnn::BufferType::DRAM,
         "Output buffer must be in DRAM. Output buffer of type {}",
-        magic_enum::enum_name(output_buffer->buffer_type()));
+        enchantum::to_string(output_buffer->buffer_type()));
 
     // configure defines
     std::map<std::string, std::string> defines;
 
-    CrossEntropyBackwardKernels kernels;
-    kernels.reader = create_reader_kernel(
-        program,
-        all_cores,
-        /* reader_compile_args */
-        {block_size, Wt},
-        defines,
-        kReaderKernelPath);
+    {
+        std::vector<uint32_t> reader_compile_time_args{block_size, Wt};
+        tt::tt_metal::TensorAccessorArgs(input_buffer).append_to(reader_compile_time_args);
+        program.kernels.push_back(  // kReaderKernelIdx
+            make_reader_kernel_descriptor(all_cores, reader_compile_time_args, defines, kReaderKernelPath));
+    }
 
-    kernels.writer = create_writer_kernel(
-        program, all_cores, /* writer_compile_args */ {block_size, Wt}, defines, kWriterKernelPath);
+    {
+        std::vector<uint32_t> writer_compile_time_args{block_size, Wt};
+        tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_time_args);
+        program.kernels.push_back(  // kWriterKernelIdx
+            make_writer_kernel_descriptor(all_cores, writer_compile_time_args, defines, kWriterKernelPath));
+    }
 
     // -------------------------------------------------------------------------
     // 4) Create compute kernels for profiler_no_op
@@ -165,70 +140,41 @@ ProfilerNoopProgramFactory::cached_program_t ProfilerNoopProgramFactory::create(
     // -------------------------------------------------------------------------
     // 5) Assign runtime args for each core
     // -------------------------------------------------------------------------
+    // Slots as named at the top of the file; override_runtime_arguments() rewrites the addresses on every cache hit.
+    // num_rows/start_row follow from the hashed input shape.
+    auto& reader = program.kernels[kReaderKernelIdx];
+    auto& writer = program.kernels[kWriterKernelIdx];
+    for_each_core_with_work(split, [&](const CoreWork& work) {
+        const auto& [core, core_index, num_rows, start_row, in_group_1] = work;
+        // Reader kernel: (input_addr, number_of_rows, offset_in_rows)
+        reader.emplace_runtime_args(core, {input_buffer, num_rows, start_row});
+        // Writer kernel: (dst_addr, number_of_rows, offset_in_rows)
+        writer.emplace_runtime_args(core, {output_buffer, num_rows, start_row});
+    });
 
-    assign_per_core_runtime_args(
-        program,
-        kernels,
-        input_buffer,
-        output_buffer,
-        num_cores,
-        num_cores_y,
-        num_rows_per_core_group_1,
-        num_rows_per_core_group_2,
-        core_group_1,
-        core_group_2);
-
-    // -------------------------------------------------------------------------
-    // 6) Return the fully configured program & relevant shared variables
-    // -------------------------------------------------------------------------
-
-    return cached_program_t{
-        std::move(program),
-        {/* profiler_no_opreader_kernel_id  = */ kernels.reader,
-         /* profiler_no_op_writer_kernel_id  = */ kernels.writer,
-         /* core_group_1              = */ core_group_1,
-         /* core_group_2              = */ core_group_2,
-         /* num_cores                 = */ num_cores,
-         /* num_cores_y               = */ num_cores_y}};
+    return program;
 }
 
 void ProfilerNoopProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& operation_attributes,
+    tt::tt_metal::Program& program,
+    const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto& program = cached_program.program;
-    auto& shared_variables = cached_program.shared_variables;
-    auto& profiler_no_op_reader_kernel_id = shared_variables.reader_kernel_id;
-    auto& profiler_no_op_writer_kernel_id = shared_variables.writer_kernel_id;
-    auto& core_group_1 = shared_variables.core_group_1;
-    auto& core_group_2 = shared_variables.core_group_2;
+    tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    const WorkSplit split = make_work_split(tensor_args.input);
 
-    uint32_t num_cores = shared_variables.num_cores;
-    uint32_t num_cores_y = shared_variables.num_cores_y;
+    const uint32_t input_addr = tensor_args.input.buffer()->address();
+    const uint32_t output_addr = output.buffer()->address();
 
-    auto* input_buffer = tensor_args.input.buffer();
-    auto* output_buffer = tensor_return_value.buffer();
-
-    // Only address arguments need updating here; tile counts remain the same as in create().
-    auto& reader_runtime_args = GetRuntimeArgs(program, profiler_no_op_reader_kernel_id);
-    auto& writer_runtime_args = GetRuntimeArgs(program, profiler_no_op_writer_kernel_id);
-
-    for (uint32_t i = 0; i < num_cores; i++) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
-
-        // Update input buffers for the reader kernel
-        {
-            auto& runtime_args = reader_runtime_args[core.x][core.y];
-            runtime_args[kInputBufferIdx] = input_buffer->address();
-        }
-
-        // Update output buffers for the writer kernel
-        {
-            auto& runtime_args = writer_runtime_args[core.x][core.y];
-            runtime_args[kOutputBufferIdx] = output_buffer->address();
-        }
-    }
+    auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernelIdx);
+    auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx);
+    for_each_core_with_work(split, [&](const CoreWork& work) {
+        const auto& core = work.core;
+        reader_runtime_args[core.x][core.y][kInputAddrIdx] = input_addr;
+        writer_runtime_args[core.x][core.y][kOutputAddrIdx] = output_addr;
+    });
 }
+
+TTML_ASSERT_DESCRIPTOR_OVERRIDE(ProfilerNoopOperation, ProfilerNoopProgramFactory);
 
 }  // namespace ttml::metal::ops::profiler_no_op::device

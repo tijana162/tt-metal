@@ -1,226 +1,103 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "compute_kernel_api/eltwise_binary_sfpu.h"
-#include "ttnn/deprecated/tt_dnn/kernels/compute/moreh_common.hpp"
-#include "compute_kernel_api/eltwise_unary/sfpu_split_includes.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-
 #include <cstdint>
 
-namespace NAMESPACE {
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"  // Rsqrt
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/misc.hpp"  // Typecast
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"  // Optional
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-ALWI void batchnorm_bcast_tiles(
-    uint32_t cb_bcast,
-    uint32_t cb_other,
-    uint32_t freq,
-    uint32_t tile_start,
-    uint32_t cb_batch_var,
-    uint32_t cb_eps,
-    uint32_t cb_den,
-    uint32_t cb_weight,
-    uint32_t cb_bias,
-    uint32_t cb_tmp_1,
-    uint32_t cb_output_0,
-    uint32_t weight_has,
-    uint32_t bias_has) {
-    constexpr uint32_t onetile = 1;
-    constexpr int dst0 = 0;
-    uint32_t weight_has_value = weight_has;
-    uint32_t bias_has_value = bias_has;
-    auto cb_affine_or_out = (weight_has_value || bias_has_value) ? cb_tmp_1 : cb_output_0;
-    auto cb_scaled_output = (bias_has_value) ? cb_tmp_1 : cb_output_0;
-
-    // 1/(sqrt(batch_var + eps)) = cb_den
-    cb_reserve_back(cb_den, onetile);
-    cb_wait_front(cb_batch_var, onetile);
-
-    tile_regs_acquire();
-    tile_regs_wait();
-    copy_tile_to_dst_init_short_with_dt(cb_eps, cb_batch_var);
-    for (uint32_t i = 0; i < onetile; ++i) {
-        copy_tile(cb_batch_var, i, i * 2);
-    }
-    add_binary_tile_init();
-    copy_tile_to_dst_init_short_with_dt(cb_batch_var, cb_eps);
-    for (uint32_t i = 0; i < onetile; ++i) {
-        copy_tile(cb_eps, i, i * 2 + 1);
-
-        add_binary_tile(i * 2, i * 2 + 1);
-    }
-    rsqrt_tile_init();
-    for (uint32_t i = 0; i < onetile; ++i) {
-        rsqrt_tile(i * 2);
-
-        pack_tile(i * 2, cb_den);
-    }
-    tile_regs_commit();
-    tile_regs_release();
-    cb_push_back(cb_den, onetile);
-    cb_pop_front(cb_batch_var, onetile);
-
-    cb_wait_front(cb_bcast, onetile);  // input - batch_mean
-    cb_wait_front(cb_den, onetile);    // (input - batch_mean)/(sqrt(batch_var + eps)) = result
-    if (weight_has_value) {            // result = result * weight
-        cb_wait_front(cb_weight, onetile);
-    }
-    if (bias_has_value) {  // result = result + bias
-        cb_wait_front(cb_bias, onetile);
-    }
-    for (uint32_t j = tile_start; j < freq; ++j) {
-        // input - batch_mean
-        cb_wait_front(cb_other, onetile);
-        tile_regs_acquire();
-        tile_regs_wait();
-        copy_tile_to_dst_init_short_with_dt(cb_bcast, cb_other);
-        for (uint32_t i = 0; i < onetile; ++i) {
-            copy_tile(cb_other, i, i * 2);
-        }
-        sub_binary_tile_init();
-        copy_tile_to_dst_init_short_with_dt(cb_other, cb_bcast);
-        for (uint32_t i = 0; i < onetile; ++i) {
-            copy_tile(cb_bcast, i, i * 2 + 1);
-            sub_binary_tile(i * 2, i * 2 + 1);
-        }
-        cb_pop_front(cb_other, onetile);
-
-        //(input - batch_mean)/(sqrt(batch_var + eps))
-        cb_reserve_back(cb_affine_or_out, onetile);
-        mul_binary_tile_init();
-        copy_tile_to_dst_init_short_with_dt(cb_bcast, cb_den);
-        for (uint32_t i = 0; i < onetile; ++i) {
-            copy_tile(cb_den, i, i * 2 + 1);
-            mul_binary_tile(i * 2, i * 2 + 1);
-
-            pack_tile(i * 2, cb_affine_or_out);
-        }
-        tile_regs_commit();
-        tile_regs_release();
-        cb_push_back(cb_affine_or_out, onetile);
-
-        if (weight_has_value) {  // result = result * weight
-            cb_wait_front(cb_affine_or_out, onetile);
-            cb_reserve_back(cb_scaled_output, onetile);
-            tile_regs_acquire();
-            tile_regs_wait();
-            copy_tile_to_dst_init_short_with_dt(cb_weight, cb_affine_or_out);
-            for (uint32_t i = 0; i < onetile; ++i) {
-                copy_tile(cb_affine_or_out, i, i * 2);
-            }
-            mul_binary_tile_init();
-            copy_tile_to_dst_init_short_with_dt(cb_affine_or_out, cb_weight);
-            for (uint32_t i = 0; i < onetile; ++i) {
-                copy_tile(cb_weight, i, i * 2 + 1);
-                mul_binary_tile(i * 2, i * 2 + 1);
-
-                pack_tile(i * 2, cb_scaled_output);
-            }
-            tile_regs_commit();
-            tile_regs_release();
-            cb_push_back(cb_scaled_output, onetile);
-            cb_pop_front(cb_affine_or_out, onetile);
-        }
-
-        if (bias_has_value) {  // result = result + bias
-            cb_wait_front(cb_tmp_1, onetile);
-            cb_reserve_back(cb_output_0, onetile);
-            tile_regs_acquire();
-            tile_regs_wait();
-            copy_tile_to_dst_init_short_with_dt(cb_bias, cb_tmp_1);
-            for (uint32_t i = 0; i < onetile; ++i) {
-                copy_tile(cb_tmp_1, i, i * 2);
-            }
-            add_binary_tile_init();
-            copy_tile_to_dst_init_short_with_dt(cb_tmp_1, cb_bias);
-            for (uint32_t i = 0; i < onetile; ++i) {
-                copy_tile(cb_bias, i, i * 2 + 1);
-                add_binary_tile(i * 2, i * 2 + 1);
-
-                pack_tile(i * 2, cb_output_0);
-            }
-            tile_regs_commit();
-            tile_regs_release();
-            cb_push_back(cb_output_0, onetile);
-            cb_pop_front(cb_tmp_1, onetile);
-        }
-    }
-    cb_pop_front(cb_bcast, onetile);
-    cb_pop_front(cb_den, onetile);
-    if (weight_has_value) {
-        cb_pop_front(cb_weight, onetile);
-    }
-    if (bias_has_value) {
-        cb_pop_front(cb_bias, onetile);
-    }
-}
-
-void MAIN {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    uint32_t tile_freq = get_arg_val<uint32_t>(1);
-    uint32_t tile_start = get_arg_val<uint32_t>(2);
-    constexpr uint32_t weight_has_value = get_compile_time_arg_val(0) == 1;
-    constexpr uint32_t bias_has_value = get_compile_time_arg_val(1) == 1;
+void kernel_main() {
+    const uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t tile_freq = get_arg(args::tile_freq);
+    uint32_t tile_start = get_arg(args::tile_start);
+    constexpr bool weight_has_value = get_arg(args::weight_has_value) == 1;
+    constexpr bool bias_has_value = get_arg(args::bias_has_value) == 1;
+#ifdef NEEDS_OUTPUT_TYPECAST
+    constexpr bool needs_output_typecast = true;
+#else
+    constexpr bool needs_output_typecast = false;
+#endif
 
     if (num_tiles == 0) {
         return;
     }
 
-    constexpr auto cb_input = get_compile_time_arg_val(2);       // input
-    constexpr auto cb_batch_mean = get_compile_time_arg_val(3);  // batch_mean
-    constexpr auto cb_output_0 =
-        get_compile_time_arg_val(4);  // output -- > [(input - batch_mean)/(sqrt(batch_var + eps))] * weight
-    constexpr auto cb_batch_var = get_compile_time_arg_val(5);  // batch_var
-    constexpr auto cb_eps = get_compile_time_arg_val(6);        // eps
-    constexpr auto cb_den = get_compile_time_arg_val(7);        // 1/(sqrt(batch_var + eps))
-    constexpr auto cb_weight = get_compile_time_arg_val(8);     // weight tensor
-    constexpr auto cb_tmp_1 = get_compile_time_arg_val(9);      // (input - batch_mean)/(sqrt(batch_var + eps))
-    constexpr auto cb_bias = get_compile_time_arg_val(10);      // bias tensor
+    constexpr uint32_t tc_in_fmt = get_arg(args::tc_in_fmt);
+    constexpr uint32_t tc_out_fmt = get_arg(args::tc_out_fmt);
+    // The batch mean is the broadcast operand of the subtraction; the input tiles are the other one.
+    compute_kernel_hw_startup(dfb::input, dfb::batch_mean, dfb::out);
 
-    auto cb_bcast = cb_batch_mean;
-    auto cb_other = cb_input;
+    DataflowBuffer dfb_eps_obj(dfb::eps);  // one tile of eps, filled by the reader
+    dfb_eps_obj.wait_front(1);
+    DataflowBuffer dfb_batch_var_obj(dfb::batch_var);
+    DataflowBuffer dfb_den_obj(dfb::den);
+    DataflowBuffer dfb_input_obj(dfb::input);
+    DataflowBuffer dfb_batch_mean_obj(dfb::batch_mean);
+    DataflowBuffer dfb_weight_obj(dfb::weight);
+    DataflowBuffer dfb_bias_obj(dfb::bias);
+#ifdef NEEDS_OUTPUT_TYPECAST
+    DataflowBuffer dfb_output_final_obj(dfb::writer_out);
+#else
+    DataflowBuffer dfb_output_final_obj(dfb::out);
+#endif
 
-    unary_op_init_common(cb_other, cb_output_0);
+    const uint32_t complete_iterations = (num_tiles + tile_start) / tile_freq;
+    const uint32_t remaining_iterations = (num_tiles + tile_start) % tile_freq;
 
-    uint32_t complete_iterations = (num_tiles + tile_start) / tile_freq;
-    uint32_t remaining_iterations = (num_tiles + tile_start) % tile_freq;
+    // out = ((input - batch_mean) / sqrt(batch_var + eps)) * optional(weight) + optional(bias).
+    const auto batchnorm_bcast_tiles = [&](uint32_t freq, uint32_t start) __attribute__((always_inline)) {
+        using namespace compute_kernel_lib;
 
-    constexpr uint32_t onetile = 1;
-    cb_wait_front(cb_eps, onetile);
+        eltwise_chain(
+            IterationShape::one_tile(),
+            CopyTile<input(dfb::batch_var, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D0>{dfb_batch_var_obj},
+            CopyTile<input(dfb::eps, WaitPolicy::None, PopPolicy::None), Dst::D1>{dfb_eps_obj},
+            AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
+            Rsqrt<>{},
+            PackTile<output(dfb::den)>{dfb_den_obj});
+
+        const uint32_t inner_count = freq - start;
+
+// The writer-facing output DFB is only bound when the accumulation format is wider than the output
+// dtype; on the other path the writer drains the compute output directly, so the same kernel-side
+// handle has to name a different DFB. The alias is gated at the preprocessor stage because
+// dfb::writer_out simply does not exist on the untypecast build.
+#ifdef NEEDS_OUTPUT_TYPECAST
+        constexpr auto output_final = output(dfb::writer_out);
+#else
+        constexpr auto output_final = output(dfb::out);
+#endif
+
+        eltwise_chain(
+            IterationShape::tiles(inner_count),
+            CopyTile<input(dfb::input)>{dfb_input_obj},
+            CopyTile<input(dfb::batch_mean, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D1>{dfb_batch_mean_obj},
+            SubBinary<Dst::D0, Dst::D1, Dst::D0>{},
+            CopyTile<input(dfb::den, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D1>{dfb_den_obj},
+            MulBinary<Dst::D0, Dst::D1, Dst::D0>{},
+            Optional<weight_has_value, CopyTile<input(dfb::weight, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D1>>{
+                dfb_weight_obj},
+            Optional<weight_has_value, MulBinary<Dst::D0, Dst::D1, Dst::D0>>{},
+            Optional<bias_has_value, CopyTile<input(dfb::bias, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D1>>{
+                dfb_bias_obj},
+            Optional<bias_has_value, AddBinary<Dst::D0, Dst::D1, Dst::D0>>{},
+            Optional<needs_output_typecast, Typecast<tc_in_fmt, tc_out_fmt, Dst::D0>>{},
+            PackTile<output_final>{dfb_output_final_obj});
+    };
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
-        batchnorm_bcast_tiles(
-            cb_bcast,
-            cb_other,
-            tile_freq,
-            tile_start,
-            cb_batch_var,
-            cb_eps,
-            cb_den,
-            cb_weight,
-            cb_bias,
-            cb_tmp_1,
-            cb_output_0,
-            weight_has_value,
-            bias_has_value);
+        batchnorm_bcast_tiles(tile_freq, tile_start);
     }
     if (remaining_iterations > 0) {
-        batchnorm_bcast_tiles(
-            cb_bcast,
-            cb_other,
-            remaining_iterations,
-            tile_start,
-            cb_batch_var,
-            cb_eps,
-            cb_den,
-            cb_weight,
-            cb_bias,
-            cb_tmp_1,
-            cb_output_0,
-            weight_has_value,
-            bias_has_value);
+        batchnorm_bcast_tiles(remaining_iterations, tile_start);
     }
 
-    cb_pop_front(cb_eps, onetile);
+    dfb_eps_obj.pop_front(1);
 }
-}  // namespace NAMESPACE

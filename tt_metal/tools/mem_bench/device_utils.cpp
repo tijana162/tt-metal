@@ -1,35 +1,33 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <map>
 #include <string>
 #include <string_view>
 #include <variant>
 
 #include "context.hpp"
-#include "core_coord.hpp"
-#include "data_types.hpp"
-#include "device.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "device_utils.hpp"
-#include "kernel_types.hpp"
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
-namespace tt {
-namespace tt_metal {
+namespace tt::tt_metal {
 class Program;
-}  // namespace tt_metal
-}  // namespace tt
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::tools::mem_bench {
 
-std::vector<uint32_t> read_cores(tt::tt_metal::IDevice* device, const CoreRange& cores, uint32_t addr) {
+std::vector<uint32_t> read_cores(distributed::MeshDevice* device, const CoreRange& cores, uint32_t addr) {
     std::vector<uint32_t> data;
-    for (int xi = cores.start_coord.x; xi <= cores.end_coord.x; ++xi) {
-        for (int yi = cores.start_coord.y; yi <= cores.end_coord.y; ++yi) {
+    data.reserve(cores.size());
+    for (size_t xi = cores.start_coord.x; xi <= cores.end_coord.x; ++xi) {
+        for (size_t yi = cores.start_coord.y; yi <= cores.end_coord.y; ++yi) {
             std::vector<uint32_t> single_data;
-            tt::tt_metal::detail::ReadFromDeviceL1(device, CoreCoord{xi, yi}, addr, sizeof(uint32_t), single_data);
+            slow_dispatch::ReadFromL1(*device, CoreCoord{xi, yi}, addr, sizeof(uint32_t), single_data);
             data.push_back(single_data[0]);
         }
     }
@@ -37,7 +35,7 @@ std::vector<uint32_t> read_cores(tt::tt_metal::IDevice* device, const CoreRange&
 }
 
 std::optional<CoreRange> configure_kernels(
-    tt::tt_metal::IDevice* device,
+    distributed::MeshDevice* device,
     tt::tt_metal::Program& program,
     const Context& context,
     uint32_t start_y,

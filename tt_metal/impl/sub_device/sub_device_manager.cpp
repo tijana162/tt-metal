@@ -1,41 +1,41 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <allocator.hpp>
-#include <assert.hpp>
-#include <device.hpp>
-#include <host_api.hpp>
-#include <sub_device.hpp>
-#include <sub_device_types.hpp>
-#include <tt_align.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/span.hpp>
-#include <functional>
+#include <algorithm>
 #include <limits>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "allocator_types.hpp"
-#include "buffer_types.hpp"
-#include "core_coord.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include "llrt/hal.hpp"
+#include "dispatch/dispatch_query_manager.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include "hal.hpp"
 #include <tt_stl/strong_type.hpp>
+#include <tt_stl/fmt.hpp>
 #include "sub_device_manager.hpp"
 #include "impl/context/metal_context.hpp"
-#include "trace/trace.hpp"
+#include "impl/allocator/allocator_types.hpp"
+#include "impl/sub_device/sub_device_impl.hpp"
 #include "tt_metal/impl/allocator/l1_banking_allocator.hpp"
-#include <tt-metalium/control_plane.hpp>
-#include <umd/device/tt_core_coordinates.h>
-#include <umd/device/types/xy_pair.h>
-#include "vector_aligned.hpp"
+#include "tt_metal/impl/allocator/allocator.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
+#include "distributed/mesh_trace.hpp"
 
-namespace tt {
-namespace tt_metal {
+using MeshTraceId = tt::tt_metal::distributed::MeshTraceId;
+using MeshTraceBuffer = tt::tt_metal::distributed::MeshTraceBuffer;
+
+namespace tt::tt_metal {
 enum NOC : uint8_t;
-}  // namespace tt_metal
-}  // namespace tt
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal {
 
@@ -45,13 +45,12 @@ static_assert(
 
 std::atomic<uint64_t> SubDeviceManager::next_sub_device_manager_id_ = 0;
 
-SubDeviceManager::SubDeviceManager(
-    tt::stl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size, IDevice* device) :
-    id_(next_sub_device_manager_id_++),
-    sub_devices_(sub_devices.begin(), sub_devices.end()),
-    local_l1_size_(tt::align(local_l1_size, MetalContext::instance().hal().get_alignment(HalMemType::L1))),
-    device_(device) {
+SubDeviceManager::SubDeviceManager(ttsl::Span<const SubDevice> sub_devices, DeviceAddr local_l1_size, IDevice* device) :
+    id_(next_sub_device_manager_id_++), sub_devices_(sub_devices.begin(), sub_devices.end()), device_(device) {
     TT_ASSERT(device != nullptr, "Device must not be null");
+    context_id_ = extract_context_id(device);
+    this->local_l1_size_ =
+        tt::align(local_l1_size, MetalContext::instance(context_id_).hal().get_alignment(HalMemType::L1));
     this->validate_sub_devices();
     this->populate_sub_device_ids();
     this->populate_num_cores();
@@ -60,13 +59,14 @@ SubDeviceManager::SubDeviceManager(
 }
 
 SubDeviceManager::SubDeviceManager(
-    IDevice* device, std::unique_ptr<Allocator>&& global_allocator, tt::stl::Span<const SubDevice> sub_devices) :
+    IDevice* device, std::unique_ptr<AllocatorImpl>&& global_allocator, ttsl::Span<const SubDevice> sub_devices) :
     id_(next_sub_device_manager_id_++),
-    device_(device),
     sub_devices_(sub_devices.begin(), sub_devices.end()),
+    device_(device),
     local_l1_size_(0) {
     TT_ASSERT(device != nullptr, "Device must not be null");
 
+    context_id_ = extract_context_id(device);
     this->populate_sub_device_ids();
     // No need to validate sub-devices since this constructs a sub-device of the entire grid
     this->populate_num_cores();
@@ -77,14 +77,13 @@ SubDeviceManager::SubDeviceManager(
 SubDeviceManager::~SubDeviceManager() {
     for (const auto& allocator : sub_device_allocators_) {
         if (allocator) {
-            // Clear the bank managers, this makes subsequent buffer deallocations fast
+            // Deallocate all buffers at the bank level first
+            // This frees the memory without accessing individual Buffer objects
+            allocator->deallocate_buffers();
+
+            // Now clear the allocator's tracking structures and bank managers
+            // This ensures allocated_buffers_ set is cleared to prevent dangling pointers
             allocator->clear();
-            // Deallocate all buffers
-            // This is done to set buffer object status to Deallocated
-            const auto allocated_buffers = allocator->get_allocated_buffers();
-            for (auto buf = allocated_buffers.begin(); buf != allocated_buffers.end();) {
-                tt::tt_metal::DeallocateBuffer(*(*(buf++)));
-            }
         }
     }
 }
@@ -100,53 +99,50 @@ const SubDevice& SubDeviceManager::sub_device(SubDeviceId sub_device_id) const {
     return sub_devices_[sub_device_index];
 }
 
-const vector_aligned<uint32_t>& SubDeviceManager::noc_mcast_unicast_data() const { return noc_mcast_unicast_data_; }
-
-uint8_t SubDeviceManager::num_noc_mcast_txns(SubDeviceId sub_device_id) const {
+bool SubDeviceManager::has_noc_mcast_txns(SubDeviceId sub_device_id) const {
     auto sub_device_index = this->get_sub_device_index(sub_device_id);
-    return num_noc_mcast_txns_[sub_device_index];
+    return has_noc_mcast_txns_[sub_device_index];
 }
 
-uint8_t SubDeviceManager::num_noc_unicast_txns(SubDeviceId sub_device_id) const {
-    auto sub_device_index = this->get_sub_device_index(sub_device_id);
-    return num_noc_unicast_txns_[sub_device_index];
+const std::vector<std::pair<CoreRangeSet, uint32_t>>& SubDeviceManager::get_core_go_message_mapping() const {
+    return core_go_message_mapping_;
 }
 
-uint8_t SubDeviceManager::noc_mcast_data_start_index(SubDeviceId sub_device_id) const {
-    auto sub_device_index = this->get_sub_device_index(sub_device_id);
-    return noc_mcast_data_start_index_[sub_device_index];
-}
-
-uint8_t SubDeviceManager::noc_unicast_data_start_index(SubDeviceId sub_device_id) const {
-    auto sub_device_index = this->get_sub_device_index(sub_device_id);
-    return noc_unicast_data_start_index_[sub_device_index];
-}
-
-const std::unique_ptr<Allocator>& SubDeviceManager::allocator(SubDeviceId sub_device_id) const {
+const std::unique_ptr<AllocatorImpl>& SubDeviceManager::allocator(SubDeviceId sub_device_id) const {
     auto sub_device_index = this->get_sub_device_index(sub_device_id);
     TT_FATAL(sub_device_allocators_[sub_device_index], "SubDevice allocator not initialized");
     return sub_device_allocators_[sub_device_index];
 }
 
-std::unique_ptr<Allocator>& SubDeviceManager::sub_device_allocator(SubDeviceId sub_device_id) {
+std::unique_ptr<AllocatorImpl>& SubDeviceManager::sub_device_allocator(SubDeviceId sub_device_id) {
     auto sub_device_index = this->get_sub_device_index(sub_device_id);
     return sub_device_allocators_[sub_device_index];
 }
 
-std::shared_ptr<TraceBuffer>& SubDeviceManager::create_trace(uint32_t tid) {
-    auto [trace, emplaced] = trace_buffer_pool_.emplace(tid, Trace::create_empty_trace_buffer());
-    TT_ASSERT(emplaced, "Trace buffer with tid {} already exists", tid);
+std::shared_ptr<MeshTraceBuffer>& SubDeviceManager::create_trace(const MeshTraceId& trace_id) {
+    auto [trace, emplaced] =
+        trace_buffer_pool_.emplace(trace_id, distributed::MeshTrace::create_empty_mesh_trace_buffer());
+    TT_ASSERT(emplaced, "Trace buffer with trace id {} already exists", trace_id);
     return trace->second;
 }
 
-void SubDeviceManager::release_trace(uint32_t tid) { trace_buffer_pool_.erase(tid); }
+void SubDeviceManager::release_trace(const MeshTraceId& trace_id) { trace_buffer_pool_.erase(trace_id); }
 
-std::shared_ptr<TraceBuffer> SubDeviceManager::get_trace(uint32_t tid) {
-    auto trace = trace_buffer_pool_.find(tid);
+std::shared_ptr<MeshTraceBuffer> SubDeviceManager::get_trace(const MeshTraceId& trace_id) {
+    auto trace = trace_buffer_pool_.find(trace_id);
     if (trace != trace_buffer_pool_.end()) {
         return trace->second;
     }
     return nullptr;
+}
+
+DeviceAddr SubDeviceManager::get_max_trace_high_water_mark() const {
+    DeviceAddr max_high_water_mark = 0;
+    for (const auto& trace_entry : trace_buffer_pool_) {
+        const auto& trace_buffer = trace_entry.second;
+        max_high_water_mark = std::max(max_high_water_mark, trace_buffer->dram_high_water_mark);
+    }
+    return max_high_water_mark;
 }
 
 bool SubDeviceManager::has_allocations() const {
@@ -160,9 +156,11 @@ bool SubDeviceManager::has_allocations() const {
 
 DeviceAddr SubDeviceManager::local_l1_size() const { return local_l1_size_; }
 
+DeviceAddr SubDeviceManager::global_l1_bottom_reservation_size() const { return global_l1_bottom_reservation_size_; }
+
 const std::vector<SubDeviceId>& SubDeviceManager::get_sub_device_stall_group() const { return sub_device_stall_group_; }
 
-void SubDeviceManager::set_sub_device_stall_group(tt::stl::Span<const SubDeviceId> sub_device_ids) {
+void SubDeviceManager::set_sub_device_stall_group(ttsl::Span<const SubDeviceId> sub_device_ids) {
     TT_FATAL(!sub_device_ids.empty(), "sub_device_ids to stall must not be empty");
     for (const auto& sub_device_id : sub_device_ids) {
         TT_FATAL(
@@ -175,6 +173,20 @@ void SubDeviceManager::set_sub_device_stall_group(tt::stl::Span<const SubDeviceI
 }
 
 void SubDeviceManager::reset_sub_device_stall_group() { this->set_sub_device_stall_group(sub_device_ids_); }
+
+void SubDeviceManager::reset_full_grid_sub_devices(ttsl::Span<const SubDevice> sub_devices) {
+    TT_FATAL(
+        local_l1_size_ == 0 && sub_device_allocators_.size() == 1,
+        "Only the default sub-device manager can be resized to the full grid");
+    sub_devices_.assign(sub_devices.begin(), sub_devices.end());
+    sub_device_ids_.clear();
+    num_cores_ = {};
+    has_noc_mcast_txns_.clear();
+    core_go_message_mapping_.clear();
+    this->populate_sub_device_ids();
+    this->populate_num_cores();
+    this->populate_noc_data();
+}
 
 uint8_t SubDeviceManager::get_sub_device_index(SubDeviceId sub_device_id) const {
     auto sub_device_index = *sub_device_id;
@@ -195,21 +207,32 @@ void SubDeviceManager::validate_sub_devices() const {
     // Validate sub device cores fit inside the device grid
     const auto& compute_grid_size = device_->compute_with_storage_grid_size();
     CoreRange device_worker_cores = CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1});
+    const Hal& hal = MetalContext::instance(context_id_).hal();
 
     for (uint8_t sub_device_id = 0; sub_device_id < this->num_sub_devices(); ++sub_device_id) {
         const auto& sub_device = this->sub_device(SubDeviceId(sub_device_id));
-        const auto& worker_cores = sub_device.cores(HalProgrammableCoreType::TENSIX);
+        // The HAL's core type slots can be sparse (e.g. Quasar has DISPATCH but a placeholder DRAM slot), so check
+        // each type rather than comparing against the slot count.
+        for (uint32_t i = 0; i < NumHalProgrammableCoreTypes; ++i) {
+            const auto core_type = static_cast<HalProgrammableCoreType>(i);
+            TT_FATAL(
+                sub_device.impl()->cores()[i].empty() || hal.has_programmable_core_type(core_type),
+                "CoreType {} is not allowed in SubDevice",
+                core_type);
+        }
+        const auto& worker_cores = sub_device.impl()->cores(HalProgrammableCoreType::TENSIX);
         TT_FATAL(
             device_worker_cores.contains(worker_cores),
             "Tensix cores {} specified in sub device must be within device grid {}",
             worker_cores,
             device_worker_cores);
 
-        if (sub_device.has_core_type(HalProgrammableCoreType::ACTIVE_ETH)) {
-            const auto& eth_cores = sub_device.cores(HalProgrammableCoreType::ACTIVE_ETH);
+        if (sub_device.impl()->has_core_type(HalProgrammableCoreType::ACTIVE_ETH)) {
+            const auto& eth_cores = sub_device.impl()->cores(HalProgrammableCoreType::ACTIVE_ETH);
             uint32_t num_eth_cores = 0;
-            const auto& device_eth_cores =
-                tt::tt_metal::MetalContext::instance().get_control_plane().get_active_ethernet_cores(device_->id());
+            const auto& device_eth_cores = tt::tt_metal::MetalContext::instance(context_id_)
+                                               .get_control_plane()
+                                               .get_active_ethernet_cores(device_->id());
             for (const auto& dev_eth_core : device_eth_cores) {
                 if (eth_cores.contains(dev_eth_core)) {
                     num_eth_cores++;
@@ -229,7 +252,7 @@ void SubDeviceManager::validate_sub_devices() const {
         for (uint32_t j = i + 1; j < sub_devices_.size(); ++j) {
             for (uint32_t k = 0; k < NumHalProgrammableCoreTypes; ++k) {
                 TT_FATAL(
-                    !(sub_devices_[i].cores()[k].intersects(sub_devices_[j].cores()[k])),
+                    !(sub_devices_[i].impl()->cores()[k].intersects(sub_devices_[j].impl()->cores()[k])),
                     "SubDevices specified for SubDeviceManager intersect");
             }
         }
@@ -247,7 +270,7 @@ void SubDeviceManager::populate_sub_device_ids() {
 void SubDeviceManager::populate_num_cores() {
     for (const auto& sub_device : sub_devices_) {
         for (uint32_t i = 0; i < NumHalProgrammableCoreTypes; ++i) {
-            num_cores_[i] += sub_device.num_cores(static_cast<HalProgrammableCoreType>(i));
+            num_cores_[i] += sub_device.impl()->num_cores(static_cast<HalProgrammableCoreType>(i));
         }
     }
 }
@@ -257,14 +280,15 @@ void SubDeviceManager::populate_sub_allocators() {
     if (local_l1_size_ == 0) {
         return;
     }
-    const auto& global_allocator_config = device_->allocator()->get_config();
+    const auto& global_allocator_config = device_->allocator_impl()->get_config();
+    auto& persistent_l1 = device_->allocator_impl()->persistent_l1();
     // Construct allocator config from soc_desc
     // Take max alignment to satisfy NoC rd/wr constraints
     // Tensix/Eth -> PCIe/DRAM src and dst addrs must be L1_ALIGNMENT aligned
     // PCIe/DRAM -> Tensix/Eth src and dst addrs must be DRAM_ALIGNMENT aligned
     // Tensix/Eth <-> Tensix/Eth src and dst addrs must be L1_ALIGNMENT aligned
     for (uint32_t i = 0; i < this->num_sub_devices(); ++i) {
-        const auto& compute_cores = sub_devices_[i].cores(HalProgrammableCoreType::TENSIX);
+        const auto& compute_cores = sub_devices_[i].impl()->cores(HalProgrammableCoreType::TENSIX);
         if (compute_cores.empty()) {
             continue;
         }
@@ -276,16 +300,31 @@ void SubDeviceManager::populate_sub_allocators() {
             // These are compute cores, so they should have a single bank
             l1_bank_remap.push_back(device_->allocator()->get_bank_ids_from_logical_core(BufferType::L1, core)[0]);
         }
+        const DeviceAddr local_l1_base = tt::align(
+            persistent_l1.high_water_mark(compute_cores),
+            std::max(global_allocator_config.l1_alignment, global_allocator_config.dram_alignment));
+        global_l1_bottom_reservation_size_ = std::max(
+            global_l1_bottom_reservation_size_,
+            local_l1_base - global_allocator_config.l1_unreserved_base + local_l1_size_);
+        TT_FATAL(
+            local_l1_base + local_l1_size_ <=
+                global_allocator_config.worker_l1_size - global_allocator_config.l1_small_size,
+            "Sub-device {} local L1 region [{}, {}) exceeds allocatable worker L1 limit {} after persistent "
+            "allocations",
+            i,
+            local_l1_base,
+            local_l1_base + local_l1_size_,
+            global_allocator_config.worker_l1_size - global_allocator_config.l1_small_size);
+        persistent_l1_seals_.push_back(persistent_l1.seal(compute_cores));
         AllocatorConfig config(
             {.num_dram_channels = global_allocator_config.num_dram_channels,
              .dram_bank_size = 0,
              .dram_bank_offsets = global_allocator_config.dram_bank_offsets,
              .dram_unreserved_base = global_allocator_config.dram_unreserved_base,
              .dram_alignment = global_allocator_config.dram_alignment,
-             .l1_unreserved_base = global_allocator_config.l1_unreserved_base,
+             .l1_unreserved_base = static_cast<uint32_t>(local_l1_base),
              .worker_grid = compute_cores,
-             .worker_l1_size = global_allocator_config.l1_unreserved_base + local_l1_size_,
-             .storage_core_bank_size = std::nullopt,
+             .worker_l1_size = static_cast<size_t>(local_l1_base + local_l1_size_),
              .l1_small_size = 0,
              .trace_region_size = 0,
              .core_type_from_noc_coord_table = {},  // Populated later
@@ -296,9 +335,7 @@ void SubDeviceManager::populate_sub_allocators() {
              .l1_alignment = global_allocator_config.l1_alignment,
              .disable_interleaved = true});
         TT_FATAL(
-            config.l1_small_size < (config.storage_core_bank_size.has_value()
-                                        ? config.storage_core_bank_size.value()
-                                        : config.worker_l1_size - config.l1_unreserved_base),
+            config.l1_small_size < config.worker_l1_size - config.l1_unreserved_base,
             "Reserved size must be less than bank size");
         TT_FATAL(
             config.l1_small_size % config.l1_alignment == 0,
@@ -311,53 +348,43 @@ void SubDeviceManager::populate_sub_allocators() {
             config.core_type_from_noc_coord_table.insert({noc_coord, AllocCoreType::ComputeAndStore});
         }
 
-        // L1_BANKING scheme creates 1 bank per DRAM core and splits up L1 such that there are power 2 num L1 banks
+        // L1BankingAllocator creates 1 bank per DRAM core and splits up L1 such that there are power 2 num L1 banks
         // This is the only allocator scheme supported because kernel APIs assume num L1 banks are power of 2
-        TT_ASSERT(device_->allocator_scheme_ == MemoryAllocator::L1_BANKING);
         sub_device_allocators_[i] = std::make_unique<L1BankingAllocator>(config);
     }
 }
 
 void SubDeviceManager::populate_noc_data() {
     uint32_t num_sub_devices = this->num_sub_devices();
-    num_noc_mcast_txns_.resize(num_sub_devices);
-    num_noc_unicast_txns_.resize(num_sub_devices);
-    noc_mcast_data_start_index_.resize(num_sub_devices);
-    noc_unicast_data_start_index_.resize(num_sub_devices);
+    has_noc_mcast_txns_.resize(num_sub_devices);
 
-    NOC noc_index = MetalContext::instance().get_dispatch_query_manager().go_signal_noc();
-    uint32_t idx = 0;
     for (uint32_t i = 0; i < num_sub_devices; ++i) {
-        const auto& tensix_cores = sub_devices_[i].cores(HalProgrammableCoreType::TENSIX).merge_ranges();
-        const auto& eth_cores = sub_devices_[i].cores(HalProgrammableCoreType::ACTIVE_ETH);
+        has_noc_mcast_txns_[i] = sub_devices_[i].impl()->has_core_type(HalProgrammableCoreType::TENSIX);
+    }
 
-        noc_mcast_data_start_index_[i] = idx;
-        num_noc_mcast_txns_[i] = tensix_cores.size();
-        noc_mcast_unicast_data_.resize(idx + num_noc_mcast_txns_[i] * 2);
-        for (const auto& core_range : tensix_cores.ranges()) {
-            auto virtual_start = device_->virtual_core_from_logical_core(core_range.start_coord, CoreType::WORKER);
-            auto virtual_end = device_->virtual_core_from_logical_core(core_range.end_coord, CoreType::WORKER);
-            auto virtual_core_range = CoreRange(virtual_start, virtual_end);
-            noc_mcast_unicast_data_[idx++] = device_->get_noc_multicast_encoding(noc_index, virtual_core_range);
-            noc_mcast_unicast_data_[idx++] = core_range.size();
-        }
-        noc_unicast_data_start_index_[i] = idx;
+    // Under FDS every Tensix runs worker firmware and takes every go on the FDS wire, not only the compute grid's
+    // cores. A worker-grid override (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE) leaves cores outside the compute grid;
+    // unless they map to the unused go message they answer sub-device 0's go, and its done count runs ahead of the
+    // workers that are still running.
+    const bool fds_signalling =
+        MetalContext::instance(context_id_).get_dispatch_query_manager().fds_signalling_enabled();
+    const CoreCoord worker_grid_size =
+        fds_signalling ? device_->logical_grid_size() : device_->compute_with_storage_grid_size();
+    CoreRange device_worker_cores = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
 
-        // TODO: Precompute number of eth cores and resize once
-        for (const auto& core_range : eth_cores.ranges()) {
-            noc_mcast_unicast_data_.resize(idx + core_range.size());
-            for (const auto& core : core_range) {
-                auto virtual_core = device_->virtual_core_from_logical_core(core, CoreType::ETH);
-                noc_mcast_unicast_data_[idx++] = device_->get_noc_unicast_encoding(noc_index, virtual_core);
-            }
-        }
-        num_noc_unicast_txns_[i] = idx - noc_unicast_data_start_index_[i];
-
-        TT_FATAL(
-            idx <= DispatchSettings::DISPATCH_GO_SIGNAL_NOC_DATA_ENTRIES,
-            "NOC data entries {} exceeds maximum supported size {}",
-            idx,
-            DispatchSettings::DISPATCH_GO_SIGNAL_NOC_DATA_ENTRIES);
+    std::vector<std::pair<CoreRangeSet, uint32_t>> core_go_message_mapping;
+    CoreRangeSet used_cores;
+    for (size_t i = 0; i < num_sub_devices; ++i) {
+        const auto& sub_device = sub_devices_[i];
+        const auto& tensix_cores = sub_device.impl()->cores(HalProgrammableCoreType::TENSIX);
+        used_cores = used_cores.merge(tensix_cores);
+        core_go_message_mapping_.emplace_back(tensix_cores, i);
+    }
+    CoreRangeSet all_core_set{device_worker_cores};
+    CoreRangeSet unused_cores = all_core_set.subtract(used_cores);
+    if (!unused_cores.empty()) {
+        constexpr uint32_t unused_go_message_index = dev_msgs::go_message_num_entries - 1;
+        core_go_message_mapping_.emplace_back(unused_cores, unused_go_message_index);
     }
 }
 

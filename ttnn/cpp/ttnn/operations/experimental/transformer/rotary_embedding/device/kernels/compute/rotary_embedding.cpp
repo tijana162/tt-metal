@@ -1,160 +1,167 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
 
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/eltwise_binary.h"
-#include "compute_kernel_api/bcast.h"
-#include "compute_kernel_api/tilize.h"
-#include "compute_kernel_api/untilize.h"
+#include "api/compute/common.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
+#include "api/compute/tilize.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#include "ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
-ALWI void ACQ() { acquire_dst(); }
-ALWI void REL() { release_dst(); }
-
-ALWI void MUL_TILES(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t num_tiles, uint32_t in1_idx) {
-    // Multiply input by cos
-    cb_wait_front(in0_cb, num_tiles);
-    cb_wait_front(in1_cb, in1_idx + 1);
-    cb_reserve_back(out_cb, num_tiles);
-
-#ifdef DECODE_MODE
-    ACQ();
-    mul_bcast_rows_init_short(in0_cb, in1_cb);
-    mul_tiles_bcast_rows(in0_cb, in1_cb, 0, in1_idx, 0);
-    pack_tile(0, out_cb);
-    REL();
-    cb_push_back(out_cb, num_tiles);
-    cb_pop_front(in0_cb, num_tiles);
-// We don't pop in1 in decode which is sin/cos since we don't stream
-#else
-    ACQ();
-    mul_tiles_init(in0_cb, in1_cb);
-    mul_tiles(in0_cb, in1_cb, 0, 0, 0);
-    pack_tile(0, out_cb);
-    REL();
-    cb_push_back(out_cb, num_tiles);
-    cb_pop_front(in0_cb, num_tiles);
-    cb_pop_front(in1_cb, num_tiles);
-#endif
+template <
+    bool kDecodeMode,
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t out_cb,
+    typename DFB0,
+    typename DFB1,
+    typename DFB2>
+ALWI void mul_tiles_chain(DFB0& cb_in0, DFB1& cb_in1, DFB2& cb_out, uint32_t in1_idx) {
+    using namespace compute_kernel_lib;
+    if constexpr (kDecodeMode) {
+        eltwise_chain(
+            IterationShape::one_tile(),
+            BinaryFpu<
+                BinaryFpuOp::Mul,
+                input(in0_cb, WaitPolicy::PerTile, PopPolicy::PerTile, DataFormatReconfig::Disabled),
+                // We don't pop in1 in decode which is sin/cos since we don't stream
+                input(
+                    in1_cb,
+                    BroadcastDim::Row,
+                    WaitPolicy::Upfront,
+                    PopPolicy::None,
+                    InputTileMapping::Scalar,
+                    DataFormatReconfig::Disabled,
+                    compute_kernel_lib::TileAddressing::Offset)>{cb_in0, cb_in1, 0u, in1_idx},
+            PackTile<output(out_cb, ReservePolicy::PerTile, PushPolicy::PerTile, DataFormatReconfig::Disabled)>{
+                cb_out});
+    } else {
+        (void)in1_idx;
+        mul<input(in0_cb, WaitPolicy::PerTile, PopPolicy::PerTile, DataFormatReconfig::Disabled),
+            input(in1_cb, WaitPolicy::PerTile, PopPolicy::PerTile, DataFormatReconfig::Disabled),
+            output(out_cb, ReservePolicy::PerTile, PushPolicy::PerTile, DataFormatReconfig::Disabled)>(
+            IterationShape::one_tile(), cb_in0, cb_in1, cb_out);
+    }
 }
 
-ALWI void UNTILIZE_TILES(uint32_t in0_cb, uint32_t out_cb, uint32_t num_tiles) {
-    untilize_init(in0_cb);
-    cb_wait_front(in0_cb, num_tiles);
-    cb_reserve_back(out_cb, num_tiles);
-    untilize_block(in0_cb, num_tiles, out_cb);
-    cb_push_back(out_cb, num_tiles);
-    cb_pop_front(in0_cb, num_tiles);
-    untilize_uninit(in0_cb);
+template <uint32_t num_tiles, uint32_t in0_cb, uint32_t out_cb>
+ALWI void UNTILIZE_TILES() {
+    compute_kernel_lib::untilize<
+        num_tiles,
+        in0_cb,
+        out_cb,
+        compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
+        compute_kernel_lib::untilize_config::WaitMode::WaitUpfront,
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
 }
 
-ALWI void TILIZE_ROWS(uint32_t in0_cb, uint32_t sync_cb, uint32_t out_cb, uint32_t num_tiles) {
-    tilize_init(in0_cb, num_tiles, out_cb);
-    cb_wait_front(in0_cb, num_tiles);
-    cb_wait_front(sync_cb, num_tiles);
-    cb_reserve_back(out_cb, num_tiles);
-    tilize_block(in0_cb, num_tiles, out_cb);
-    cb_push_back(out_cb, num_tiles);
-
-    // Pop shared cbs after tilize
-    cb_pop_front(in0_cb, num_tiles);
-    cb_pop_front(sync_cb, num_tiles);
-    tilize_uninit(in0_cb, out_cb);
+template <uint32_t num_tiles, uint32_t in0_cb, uint32_t out_cb>
+ALWI void TILIZE_ROWS(uint32_t sync_cb) {
+    DataflowBuffer cb_sync(sync_cb);
+    cb_sync.wait_front(num_tiles);
+    compute_kernel_lib::tilize<
+        num_tiles,
+        in0_cb,
+        out_cb,
+        compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+        compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+    cb_sync.pop_front(num_tiles);
 }
 
-namespace NAMESPACE {
-void MAIN {
+void kernel_main() {
     constexpr uint32_t onetile = 1;
 
-    constexpr uint32_t in_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t rotated_in_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t cos_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t sin_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t scalar_cb = get_compile_time_arg_val(4);
-    constexpr uint32_t rotated_in_interm_cb = get_compile_time_arg_val(5);
-    constexpr uint32_t cos_interm_cb = get_compile_time_arg_val(6);
-    constexpr uint32_t sin_interm_cb = get_compile_time_arg_val(7);
-    constexpr uint32_t out_cb = get_compile_time_arg_val(8);
-    constexpr uint32_t num_rows = get_compile_time_arg_val(9);
-    constexpr uint32_t Wt = get_compile_time_arg_val(10);
-    constexpr uint32_t half_Wt = get_compile_time_arg_val(11);
+    constexpr uint32_t in_cb = dfb::input;
+    constexpr uint32_t rotated_in_cb = dfb::rotated_input;
+    constexpr uint32_t cos_cb = dfb::cos;
+    constexpr uint32_t sin_cb = dfb::sin;
+    constexpr uint32_t scalar_cb = dfb::scalar;
+    constexpr uint32_t rotated_in_interm_cb = dfb::rotated_input_interm;
+    constexpr uint32_t cos_interm_cb = dfb::cos_interm;
+    constexpr uint32_t sin_interm_cb = dfb::sin_interm;
+    constexpr uint32_t out_cb = dfb::output;
+    constexpr uint32_t num_rows = get_arg(args::num_rows);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t half_Wt = get_arg(args::half_Wt);
+    constexpr bool kDecodeMode = get_arg(args::decode_mode) != 0;
 
-    cb_wait_front(scalar_cb, onetile);
-
-    uint32_t updated_cos_cb = cos_cb;
-    uint32_t updated_sin_cb = sin_cb;
+    DataflowBuffer cb_scalar(scalar_cb);  // FIFO and chain-side handle for the same buffer
+    DataflowBuffer cb_in(in_cb);
+    DataflowBuffer cb_rotated_in(rotated_in_cb);
+    DataflowBuffer cb_rotated_in_interm(rotated_in_interm_cb);
+    DataflowBuffer cb_cos_interm(cos_interm_cb);
+    DataflowBuffer cb_sin_interm(sin_interm_cb);
+    DataflowBuffer cb_out(out_cb);
+    cb_scalar.wait_front(onetile);
 
 #ifdef DECODE_MODE
-    constexpr uint32_t untilized_cos_cb = get_compile_time_arg_val(12);
-    constexpr uint32_t untilized_cos_sync_cb = get_compile_time_arg_val(13);
-    constexpr uint32_t untilized_sin_cb = get_compile_time_arg_val(14);
-    constexpr uint32_t untilized_sin_sync_cb = get_compile_time_arg_val(15);
-    constexpr uint32_t retilized_cos_cb = get_compile_time_arg_val(16);
-    constexpr uint32_t retilized_sin_cb = get_compile_time_arg_val(17);
-    binary_op_init_common(sin_cb, scalar_cb, untilized_sin_cb);
-    UNTILIZE_TILES(sin_cb, untilized_sin_cb, Wt);
-    UNTILIZE_TILES(cos_cb, untilized_cos_cb, Wt);
+    constexpr uint32_t untilized_cos_cb = dfb::untilized_cos;
+    constexpr uint32_t untilized_cos_sync_cb = dfb::untilized_cos_sync;
+    constexpr uint32_t untilized_sin_cb = dfb::untilized_sin;
+    constexpr uint32_t untilized_sin_sync_cb = dfb::untilized_sin_sync;
+    constexpr uint32_t retilized_cos_cb = dfb::retilized_cos;
+    constexpr uint32_t retilized_sin_cb = dfb::retilized_sin;
+    compute_kernel_hw_startup(sin_cb, scalar_cb, untilized_sin_cb);
+    UNTILIZE_TILES<Wt, sin_cb, untilized_sin_cb>();
+    UNTILIZE_TILES<Wt, cos_cb, untilized_cos_cb>();
     reconfig_data_format_srca(cos_cb, untilized_sin_cb);
     pack_reconfig_data_format(untilized_cos_cb, retilized_sin_cb);
-    TILIZE_ROWS(untilized_sin_cb, untilized_sin_sync_cb, retilized_sin_cb, Wt);
-    TILIZE_ROWS(untilized_cos_cb, untilized_cos_sync_cb, retilized_cos_cb, Wt);
-    updated_cos_cb = retilized_cos_cb;
-    updated_sin_cb = retilized_sin_cb;
+    TILIZE_ROWS<Wt, untilized_sin_cb, retilized_sin_cb>(untilized_sin_sync_cb);
+    TILIZE_ROWS<Wt, untilized_cos_cb, retilized_cos_cb>(untilized_cos_sync_cb);
+    constexpr uint32_t updated_cos_cb = retilized_cos_cb;
+    constexpr uint32_t updated_sin_cb = retilized_sin_cb;
 #else
-    binary_op_init_common(rotated_in_cb, scalar_cb, rotated_in_interm_cb);
+    compute_kernel_hw_startup(rotated_in_cb, scalar_cb, rotated_in_interm_cb);
+    constexpr uint32_t updated_cos_cb = cos_cb;
+    constexpr uint32_t updated_sin_cb = sin_cb;
 #endif
-    uint32_t in1_idx = 0;
+    DataflowBuffer cb_updated_cos(updated_cos_cb);
+    DataflowBuffer cb_updated_sin(updated_sin_cb);
     for (uint32_t i = 0; i < num_rows; ++i) {
         for (uint32_t j = 0; j < Wt; ++j) {
-#ifdef DECODE_MODE
-            in1_idx = j;
-#endif
+            const uint32_t in1_idx = kDecodeMode ? j : 0;
             if (j < half_Wt) {
                 // Multiply half of the rotated input by scalar (-1)
-                reconfig_data_format(rotated_in_cb, scalar_cb);
-                pack_reconfig_data_format(rotated_in_interm_cb);
-                cb_wait_front(rotated_in_cb, onetile);
-                cb_reserve_back(rotated_in_interm_cb, onetile);
-                ACQ();
-                mul_tiles_bcast_scalar_init_short(rotated_in_cb, scalar_cb);
-                mul_tiles_bcast_scalar(rotated_in_cb, scalar_cb, 0, 0, 0);
-                pack_tile(0, rotated_in_interm_cb);
-                REL();
-                cb_push_back(rotated_in_interm_cb, onetile);
-                cb_pop_front(rotated_in_cb, onetile);
+                compute_kernel_lib::mul<
+                    compute_kernel_lib::input(rotated_in_cb),
+                    compute_kernel_lib::input(
+                        scalar_cb,
+                        compute_kernel_lib::BroadcastDim::Scalar,
+                        compute_kernel_lib::WaitPolicy::None,
+                        compute_kernel_lib::PopPolicy::None),
+                    compute_kernel_lib::output(rotated_in_interm_cb)>(
+                    compute_kernel_lib::IterationShape::tiles(onetile), cb_rotated_in, cb_scalar, cb_rotated_in_interm);
                 reconfig_data_format_srcb(scalar_cb, updated_sin_cb);
                 pack_reconfig_data_format(rotated_in_interm_cb, sin_interm_cb);
                 // Multiply rotated input by sin
-                MUL_TILES(rotated_in_interm_cb, updated_sin_cb, sin_interm_cb, onetile, in1_idx);
+                mul_tiles_chain<kDecodeMode, rotated_in_interm_cb, updated_sin_cb, sin_interm_cb>(
+                    cb_rotated_in_interm, cb_updated_sin, cb_sin_interm, in1_idx);
             } else {
                 reconfig_data_format(rotated_in_cb, updated_sin_cb);
                 pack_reconfig_data_format(out_cb, sin_interm_cb);
                 // Multiply rotated input by sin
-                MUL_TILES(rotated_in_cb, updated_sin_cb, sin_interm_cb, onetile, in1_idx);
+                mul_tiles_chain<kDecodeMode, rotated_in_cb, updated_sin_cb, sin_interm_cb>(
+                    cb_rotated_in, cb_updated_sin, cb_sin_interm, in1_idx);
             }
 
             // Multiply input by cos
-            MUL_TILES(in_cb, updated_cos_cb, cos_interm_cb, onetile, in1_idx);
+            mul_tiles_chain<kDecodeMode, in_cb, updated_cos_cb, cos_interm_cb>(
+                cb_in, cb_updated_cos, cb_cos_interm, in1_idx);
 
             // Add applied sin/cos tensors
-            cb_wait_front(cos_interm_cb, onetile);
-            cb_wait_front(sin_interm_cb, onetile);
-            cb_reserve_back(out_cb, onetile);
-
-            reconfig_data_format_srca(rotated_in_cb, cos_interm_cb);
-            pack_reconfig_data_format(cos_interm_cb, out_cb);
-            ACQ();
-            add_tiles_init(cos_interm_cb, sin_interm_cb);
-            add_tiles(cos_interm_cb, sin_interm_cb, 0, 0, 0);
-            pack_tile(0, out_cb);
-            REL();
-
-            cb_push_back(out_cb, onetile);
-            cb_pop_front(cos_interm_cb, onetile);
-            cb_pop_front(sin_interm_cb, onetile);
+            compute_kernel_lib::add<
+                compute_kernel_lib::input(cos_interm_cb),
+                compute_kernel_lib::input(sin_interm_cb),
+                compute_kernel_lib::output(out_cb)>(
+                compute_kernel_lib::IterationShape::tiles(onetile), cb_cos_interm, cb_sin_interm, cb_out);
         }
     }
 }
-}  // namespace NAMESPACE

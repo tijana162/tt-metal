@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,10 +6,10 @@
 
 #include "ttnn/operations/eltwise/complex_binary/device/complex_binary_op.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
-#include "ttnn/operations/eltwise/ternary/ternary_composite.hpp"
-#include "ttnn/operations/eltwise/ternary/where/where.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary_composite_op.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/eltwise/complex_unary/complex_unary.hpp"
-#include "ttnn/operations/creation.hpp"
+#include "ttnn/operations/creation/creation.hpp"
 
 namespace ttnn::operations::complex_unary_backward {
 
@@ -38,16 +38,16 @@ std::vector<ComplexTensor> _polar_bw(
     sgn_result_r.deallocate();
     sgn_result_i.deallocate();
     Tensor grad_abs = ttnn::real(
-        ttnn::operations::complex_binary::_mul(ttnn::conj(grad, output_mem_config), sgn_result, output_mem_config),
+        ttnn::operations::complex_binary::multiply(ttnn::conj(grad, output_mem_config), sgn_result, output_mem_config),
         output_mem_config);
     sgn_result.deallocate();
     ComplexTensor flip_tensor = ComplexTensor(
         {ttnn::zeros_like(input.real(), input.real().dtype(), input.real().layout(), std::nullopt, output_mem_config),
-         ttnn::ones_like(input.imag())});
+         ttnn::ones_like(input.imag(), input.imag().dtype(), input.imag().layout(), std::nullopt, output_mem_config)});
     Tensor grad_angle = ttnn::real(
-        ttnn::operations::complex_binary::_mul(
+        ttnn::operations::complex_binary::multiply(
             ttnn::conj(grad, output_mem_config),
-            ttnn::operations::complex_binary::_mul(result, flip_tensor, output_mem_config),
+            ttnn::operations::complex_binary::multiply(result, flip_tensor, output_mem_config),
             output_mem_config),
         output_mem_config);
     result.deallocate();
@@ -64,7 +64,9 @@ std::vector<ComplexTensor> _polar_bw(
 std::vector<ComplexTensor> _imag_bw(
     const Tensor& grad, const ComplexTensor& input, const MemoryConfig& output_mem_config) {
     std::vector<ComplexTensor> grad_tensor;
-    Tensor real_input = ttnn::real(input, output_mem_config);
+    // Only a template for the zeros below, so take the component directly: ttnn::real would copy it
+    // when the caller's config differs from the component's own.
+    const Tensor& real_input = input.real();
     Tensor r = ttnn::zeros_like(real_input, real_input.dtype(), real_input.layout(), std::nullopt, output_mem_config);
     ComplexTensor grad_result = ComplexTensor({r, grad});
     r.deallocate();
@@ -77,7 +79,8 @@ std::vector<ComplexTensor> _imag_bw(
 std::vector<ComplexTensor> _real_bw(
     const Tensor& grad, const ComplexTensor& input, const MemoryConfig& output_mem_config) {
     std::vector<ComplexTensor> grad_tensor;
-    Tensor real_input = ttnn::real(input, output_mem_config);
+    // As in _imag_bw: a zeros template only, so no need to place a copy of the component.
+    const Tensor& real_input = input.real();
     Tensor i = ttnn::zeros_like(real_input, real_input.dtype(), real_input.layout(), std::nullopt, output_mem_config);
     ComplexTensor grad_result = ComplexTensor({grad, i});
     i.deallocate();
@@ -130,7 +133,7 @@ std::vector<ComplexTensor> _angle_bw(
 // complex conj
 // self: grad.conj()
 std::vector<ComplexTensor> _conj_bw(
-    const ComplexTensor& grad, const ComplexTensor& input, const MemoryConfig& output_mem_config) {
+    const ComplexTensor& grad, const ComplexTensor& /*input*/, const MemoryConfig& output_mem_config) {
     std::vector<ComplexTensor> grad_tensor;
     ComplexTensor grad_result = ttnn::conj(grad, output_mem_config);
     grad_tensor.emplace_back(grad_result);

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -7,6 +7,8 @@ import os
 import torch
 from efficientnet_pytorch import EfficientNet
 from models.experimental.efficientnetb0.reference import efficientnetb0
+
+EFFICIENTNETB0_L1_SMALL_SIZE = 79104
 
 
 def load_torch_model(model_location_generator=None):

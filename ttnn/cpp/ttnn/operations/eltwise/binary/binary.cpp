@@ -1,19 +1,525 @@
 
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <enchantum/enchantum.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-logger/tt-logger.hpp>
 
-#include "device/binary_device_operation.hpp"
+#include "ttnn/tensor/tensor.hpp"
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
+#include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.hpp"
+#include "ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 
-namespace ttnn::operations::binary {
-namespace detail {
+// Implementation macros for binary operations (must match declarations in binary.hpp)
+#define TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(NAME, OP_TYPE)                             \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        const Tensor& rhs,                                                           \
+        const std::optional<const DataType>& output_dtype,                           \
+        const std::optional<MemoryConfig>& memory_config,                            \
+        const std::optional<Tensor>& output,                                         \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            output_dtype,                                                            \
+            memory_config,                                                           \
+            output,                                                                  \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(NAME, OP_TYPE)                                                \
+    Tensor NAME(                                                                                              \
+        const Tensor& lhs,                                                                                    \
+        const Tensor& rhs,                                                                                    \
+        const std::optional<const DataType>& output_dtype,                                                    \
+        const std::optional<MemoryConfig>& memory_config,                                                     \
+        const std::optional<Tensor>& output,                                                                  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,                          \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,                           \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,                           \
+        const std::optional<CoreRangeSet>& sub_core_grids,                                                    \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                                      \
+        const std::optional<Tensor> lhs_cast =                                                                \
+            lhs.dtype() == DataType::UINT8 ? ttnn::typecast(lhs, DataType::UINT16) : std::optional<Tensor>{}; \
+        const Tensor& a = lhs_cast.has_value() ? *lhs_cast : lhs;                                             \
+        const std::optional<Tensor> rhs_cast =                                                                \
+            rhs.dtype() == DataType::UINT8 ? ttnn::typecast(rhs, DataType::UINT16) : std::optional<Tensor>{}; \
+        const Tensor& b = rhs_cast.has_value() ? *rhs_cast : rhs;                                             \
+        return ttnn::detail::invoke_binary_ng(                                                                \
+            a,                                                                                                \
+            b,                                                                                                \
+            operations::binary::BinaryOpType::OP_TYPE,                                                        \
+            output_dtype,                                                                                     \
+            memory_config,                                                                                    \
+            output,                                                                                           \
+            post_activations,                                                                                 \
+            lhs_activations,                                                                                  \
+            rhs_activations,                                                                                  \
+            /*fast_and_approximate_mode*/ false,                                                              \
+            sub_core_grids,                                                                                   \
+            sub_device_id);                                                                                   \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(NAME, OP_TYPE)                                                \
+    Tensor NAME(                                                                                              \
+        const Tensor& lhs,                                                                                    \
+        operations::unary::ScalarVariant rhs,                                                                 \
+        const std::optional<const DataType>& output_dtype,                                                    \
+        const std::optional<MemoryConfig>& memory_config,                                                     \
+        const std::optional<Tensor>& output,                                                                  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,                          \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,                           \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,                           \
+        const std::optional<CoreRangeSet>& sub_core_grids,                                                    \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                                      \
+        const std::optional<Tensor> lhs_cast =                                                                \
+            lhs.dtype() == DataType::UINT8 ? ttnn::typecast(lhs, DataType::UINT16) : std::optional<Tensor>{}; \
+        const Tensor& a = lhs_cast.has_value() ? *lhs_cast : lhs;                                             \
+        return ttnn::detail::invoke_binary_ng(                                                                \
+            a,                                                                                                \
+            rhs,                                                                                              \
+            operations::binary::BinaryOpType::OP_TYPE,                                                        \
+            output_dtype,                                                                                     \
+            memory_config,                                                                                    \
+            output,                                                                                           \
+            post_activations,                                                                                 \
+            lhs_activations,                                                                                  \
+            rhs_activations,                                                                                  \
+            /*fast_and_approximate_mode*/ false,                                                              \
+            sub_core_grids,                                                                                   \
+            sub_device_id);                                                                                   \
+    }
+
+#define TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(NAME, OP_TYPE)                                                 \
+    Tensor NAME(                                                                                              \
+        float lhs,                                                                                            \
+        const Tensor& rhs,                                                                                    \
+        const std::optional<const DataType>& dtype,                                                           \
+        const std::optional<MemoryConfig>& memory_config,                                                     \
+        const std::optional<Tensor>& output) {                                                                \
+        const std::optional<Tensor> rhs_cast =                                                                \
+            rhs.dtype() == DataType::UINT8 ? ttnn::typecast(rhs, DataType::UINT16) : std::optional<Tensor>{}; \
+        const Tensor& b = rhs_cast.has_value() ? *rhs_cast : rhs;                                             \
+        return operations::binary::relational_binary<operations::binary::BinaryOpType::OP_TYPE>(              \
+            lhs, b, dtype, memory_config, output);                                                            \
+    }
+
+// scalar OP tensor. Operands are passed to the primitive swapped, because slot a must hold a
+// tensor, and scalar_is_lhs tells the kernel to read them in the caller's order. MODE is the op's own
+// fast_and_approximate_mode policy, spelled at each instantiation rather than baked into two
+// near-identical macros: it is the one thing that differs per op, and the one thing that has
+// drifted from the tensor-first overloads before.
+#define TTNN_BINARY_OP_SCALAR_TENSOR_IMPL(NAME, OP_TYPE, MODE)                       \
+    Tensor NAME(                                                                     \
+        operations::unary::ScalarVariant lhs,                                        \
+        const Tensor& rhs,                                                           \
+        const std::optional<const DataType>& output_dtype,                           \
+        const std::optional<MemoryConfig>& memory_config,                            \
+        const std::optional<Tensor>& output,                                         \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<bool>& fast_and_approximate_mode,                        \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            rhs,                                                                     \
+            lhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            output_dtype,                                                            \
+            memory_config,                                                           \
+            output,                                                                  \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            MODE,                                                                    \
+            sub_core_grids,                                                          \
+            sub_device_id,                                                           \
+            /*scalar_is_lhs=*/true);                                                 \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(NAME, OP_TYPE)                             \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        operations::unary::ScalarVariant rhs,                                        \
+        const std::optional<const DataType>& output_dtype,                           \
+        const std::optional<MemoryConfig>& memory_config,                            \
+        const std::optional<Tensor>& output,                                         \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            output_dtype,                                                            \
+            memory_config,                                                           \
+            output,                                                                  \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_TENSOR_FAST_APPROX_IMPL(NAME, OP_TYPE)                    \
+    Tensor NAME(                                                                        \
+        const Tensor& lhs,                                                              \
+        const Tensor& rhs,                                                              \
+        const std::optional<const DataType>& output_dtype,                              \
+        const std::optional<MemoryConfig>& memory_config,                               \
+        const std::optional<Tensor>& output,                                            \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,    \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,     \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,     \
+        const std::optional<bool>& fast_and_approximate_mode,                           \
+        const std::optional<CoreRangeSet>& sub_core_grids,                              \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                \
+        return ttnn::detail::invoke_binary_ng(                                          \
+            lhs,                                                                        \
+            rhs,                                                                        \
+            operations::binary::BinaryOpType::OP_TYPE,                                  \
+            output_dtype,                                                               \
+            memory_config,                                                              \
+            output,                                                                     \
+            post_activations,                                                           \
+            lhs_activations,                                                            \
+            rhs_activations,                                                            \
+            ttnn::detail::resolve_fast_and_approximate_mode(fast_and_approximate_mode), \
+            sub_core_grids,                                                             \
+            sub_device_id);                                                             \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_SCALAR_FAST_APPROX_IMPL(NAME, OP_TYPE)                    \
+    Tensor NAME(                                                                        \
+        const Tensor& lhs,                                                              \
+        operations::unary::ScalarVariant rhs,                                           \
+        const std::optional<const DataType>& output_dtype,                              \
+        const std::optional<MemoryConfig>& memory_config,                               \
+        const std::optional<Tensor>& output,                                            \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,    \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,     \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,     \
+        const std::optional<bool>& fast_and_approximate_mode,                           \
+        const std::optional<CoreRangeSet>& sub_core_grids,                              \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                \
+        return ttnn::detail::invoke_binary_ng(                                          \
+            lhs,                                                                        \
+            rhs,                                                                        \
+            operations::binary::BinaryOpType::OP_TYPE,                                  \
+            output_dtype,                                                               \
+            memory_config,                                                              \
+            output,                                                                     \
+            post_activations,                                                           \
+            lhs_activations,                                                            \
+            rhs_activations,                                                            \
+            ttnn::detail::resolve_fast_and_approximate_mode(fast_and_approximate_mode), \
+            sub_core_grids,                                                             \
+            sub_device_id);                                                             \
+    }
+
+#define TTNN_BINARY_OP_INPLACE_FAST_APPROX_IMPL(NAME, OP_TYPE)                          \
+    Tensor NAME(                                                                        \
+        const Tensor& lhs,                                                              \
+        const Tensor& rhs,                                                              \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,    \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,     \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,     \
+        std::optional<bool> fast_and_approximate_mode,                                  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                              \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                \
+        return ttnn::detail::invoke_binary_ng(                                          \
+            lhs,                                                                        \
+            rhs,                                                                        \
+            operations::binary::BinaryOpType::OP_TYPE,                                  \
+            std::nullopt,                                                               \
+            std::nullopt,                                                               \
+            lhs,                                                                        \
+            post_activations,                                                           \
+            lhs_activations,                                                            \
+            rhs_activations,                                                            \
+            ttnn::detail::resolve_fast_and_approximate_mode(fast_and_approximate_mode), \
+            sub_core_grids,                                                             \
+            sub_device_id);                                                             \
+    }                                                                                   \
+    Tensor NAME(                                                                        \
+        const Tensor& lhs,                                                              \
+        operations::unary::ScalarVariant rhs,                                           \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,    \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,     \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,     \
+        std::optional<bool> fast_and_approximate_mode,                                  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                              \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                \
+        return ttnn::detail::invoke_binary_ng(                                          \
+            lhs,                                                                        \
+            rhs,                                                                        \
+            operations::binary::BinaryOpType::OP_TYPE,                                  \
+            std::nullopt,                                                               \
+            std::nullopt,                                                               \
+            lhs,                                                                        \
+            post_activations,                                                           \
+            lhs_activations,                                                            \
+            rhs_activations,                                                            \
+            ttnn::detail::resolve_fast_and_approximate_mode(fast_and_approximate_mode), \
+            sub_core_grids,                                                             \
+            sub_device_id);                                                             \
+    }
+
+#define TTNN_BINARY_OP_INPLACE_IMPL(NAME, OP_TYPE)                                   \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        const Tensor& rhs,                                                           \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            std::nullopt,                                                            \
+            std::nullopt,                                                            \
+            lhs,                                                                     \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }                                                                                \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        operations::unary::ScalarVariant rhs,                                        \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            std::nullopt,                                                            \
+            std::nullopt,                                                            \
+            lhs,                                                                     \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }
+
+#define TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(NAME, OP_TYPE)                                             \
+    Tensor NAME(                                                                                          \
+        const Tensor& lhs,                                                                                \
+        const Tensor& rhs,                                                                                \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,                      \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,                       \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,                       \
+        const std::optional<CoreRangeSet>& sub_core_grids,                                                \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                                  \
+        return operations::binary::inplace_relational_binary<operations::binary::BinaryOpType::OP_TYPE>(  \
+            lhs, rhs, post_activations, lhs_activations, rhs_activations, sub_core_grids, sub_device_id); \
+    }                                                                                                     \
+    Tensor NAME(                                                                                          \
+        const Tensor& lhs,                                                                                \
+        operations::unary::ScalarVariant rhs,                                                             \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,                      \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,                       \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,                       \
+        const std::optional<CoreRangeSet>& sub_core_grids,                                                \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                                  \
+        return operations::binary::inplace_relational_binary<operations::binary::BinaryOpType::OP_TYPE>(  \
+            lhs, rhs, post_activations, lhs_activations, rhs_activations, sub_core_grids, sub_device_id); \
+    }
+
+#define TTNN_BINARY_OP_INPLACE_INVOKE_IMPL(NAME, OP_TYPE)                            \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        const Tensor& rhs,                                                           \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            std::nullopt,                                                            \
+            std::nullopt,                                                            \
+            lhs,                                                                     \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }                                                                                \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        operations::unary::ScalarVariant rhs,                                        \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            std::nullopt,                                                            \
+            std::nullopt,                                                            \
+            lhs,                                                                     \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(NAME, OP_TYPE)                     \
+    Tensor NAME(                                                                     \
+        const Tensor& lhs,                                                           \
+        const Tensor& rhs,                                                           \
+        const std::optional<MemoryConfig>& memory_config,                            \
+        const std::optional<Tensor>& output,                                         \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations, \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,  \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,  \
+        const std::optional<CoreRangeSet>& sub_core_grids,                           \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {             \
+        return ttnn::detail::invoke_binary_ng(                                       \
+            lhs,                                                                     \
+            rhs,                                                                     \
+            operations::binary::BinaryOpType::OP_TYPE,                               \
+            std::nullopt,                                                            \
+            memory_config,                                                           \
+            output,                                                                  \
+            post_activations,                                                        \
+            lhs_activations,                                                         \
+            rhs_activations,                                                         \
+            /*fast_and_approximate_mode*/ false,                                     \
+            sub_core_grids,                                                          \
+            sub_device_id);                                                          \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(NAME, OP_TYPE)                                            \
+    Tensor NAME(                                                                                           \
+        const Tensor& lhs,                                                                                 \
+        int32_t rhs,                                                                                       \
+        const std::optional<MemoryConfig>& memory_config,                                                  \
+        const std::optional<Tensor>& output,                                                               \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,                       \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,                        \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,                        \
+        const std::optional<CoreRangeSet>& sub_core_grids,                                                 \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                                   \
+        ttnn::detail::validate_bitwise_scalar(operations::unary::UnaryOpType::OP_TYPE, lhs, rhs);          \
+        /* Fast path: unary SFPU handles scalar bitwise/shift directly with no activations. */             \
+        if (!sub_device_id.has_value() && post_activations.empty() && lhs_activations.empty() &&           \
+            rhs_activations.empty()) {                                                                     \
+            return ttnn::unary_with_int32_param(                                                           \
+                operations::unary::UnaryOpType::OP_TYPE, lhs, rhs, memory_config, output, sub_core_grids); \
+        }                                                                                                  \
+        /* Fallback: binary_ng tensor-scalar variant supports activations and sub_device_id. */            \
+        return ttnn::detail::invoke_binary_ng(                                                             \
+            lhs,                                                                                           \
+            rhs,                                                                                           \
+            operations::binary::BinaryOpType::OP_TYPE,                                                     \
+            std::nullopt,                                                                                  \
+            memory_config,                                                                                 \
+            output,                                                                                        \
+            post_activations,                                                                              \
+            lhs_activations,                                                                               \
+            rhs_activations,                                                                               \
+            /*fast_and_approximate_mode*/ false,                                                           \
+            sub_core_grids,                                                                                \
+            sub_device_id);                                                                                \
+    }
+
+#define TTNN_BINARY_OP_TENSOR_UINT32_BITWISE_IMPL(NAME, OP_TYPE)                                  \
+    Tensor detail::NAME##_uint32_scalar(                                                          \
+        const Tensor& lhs,                                                                        \
+        uint32_t rhs,                                                                             \
+        const std::optional<MemoryConfig>& memory_config,                                         \
+        const std::optional<Tensor>& output,                                                      \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,              \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,               \
+        ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,               \
+        const std::optional<CoreRangeSet>& sub_core_grids,                                        \
+        const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {                          \
+        if (rhs <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {                  \
+            return ttnn::NAME(                                                                    \
+                lhs,                                                                              \
+                static_cast<int32_t>(rhs),                                                        \
+                memory_config,                                                                    \
+                output,                                                                           \
+                post_activations,                                                                 \
+                lhs_activations,                                                                  \
+                rhs_activations,                                                                  \
+                sub_core_grids,                                                                   \
+                sub_device_id);                                                                   \
+        }                                                                                         \
+        ttnn::detail::validate_bitwise_scalar(operations::unary::UnaryOpType::OP_TYPE, lhs, rhs); \
+        if (!sub_device_id.has_value() && post_activations.empty() && lhs_activations.empty() &&  \
+            rhs_activations.empty()) {                                                            \
+            return ttnn::unary_with_int32_param(                                                  \
+                operations::unary::UnaryOpType::OP_TYPE,                                          \
+                lhs,                                                                              \
+                std::bit_cast<int32_t>(rhs),                                                      \
+                memory_config,                                                                    \
+                output,                                                                           \
+                sub_core_grids);                                                                  \
+        }                                                                                         \
+        return ttnn::detail::invoke_binary_ng(                                                    \
+            lhs,                                                                                  \
+            rhs,                                                                                  \
+            operations::binary::BinaryOpType::OP_TYPE,                                            \
+            std::nullopt,                                                                         \
+            memory_config,                                                                        \
+            output,                                                                               \
+            post_activations,                                                                     \
+            lhs_activations,                                                                      \
+            rhs_activations,                                                                      \
+            /*fast_and_approximate_mode*/ false,                                                  \
+            sub_core_grids,                                                                       \
+            sub_device_id);                                                                       \
+    }
+
+namespace ttnn::operations::binary::detail {
 
 inline Tensor to_dtype(const Tensor& input, DataType dtype) {
     if (input.dtype() == dtype) {
@@ -24,6 +530,7 @@ inline Tensor to_dtype(const Tensor& input, DataType dtype) {
 }
 
 inline float to_dtype(float input, [[maybe_unused]] DataType dtype) { return input; }
+inline unary::ScalarVariant to_dtype(unary::ScalarVariant input, [[maybe_unused]] DataType dtype) { return input; }
 
 inline bool is_block_format(DataType dtype) {
     using enum DataType;
@@ -34,54 +541,35 @@ inline bool is_block_format(DataType dtype) {
     }
 }
 
-inline bool is_layout(const Tensor& input, Layout layout) { return input.layout() == layout; }
+inline bool is_layout_or_scalar(const Tensor& input, Layout layout) { return input.layout() == layout; }
 
-inline bool is_layout([[maybe_unused]] float input, [[maybe_unused]] Layout layout) { return true; }
+inline bool is_layout_or_scalar([[maybe_unused]] float input, [[maybe_unused]] Layout layout) { return true; }
+inline bool is_layout_or_scalar([[maybe_unused]] unary::ScalarVariant input, [[maybe_unused]] Layout layout) {
+    return true;
+}
 
-inline Tensor to_layout(const Tensor& input, Layout layout) {
-    if (detail::is_layout(input, layout)) {
+inline Tensor to_layout(
+    const Tensor& input, Layout layout, const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
+    if (detail::is_layout_or_scalar(input, layout)) {
         return input;
     }
 
-    return ttnn::to_layout(input, layout);
+    // A sharded tensor is converted where its shards live; the tilize/untilize factories reject a grid for it.
+    return ttnn::to_layout(
+        input, layout, std::nullopt, std::nullopt, input.is_sharded() ? std::nullopt : sub_core_grids);
 }
 
-inline float to_layout(float input, [[maybe_unused]] Layout layout) { return input; }
-
-inline bool needs_typecast_to_bfloat16(BinaryOpType op, const Tensor& input) {
-    if (not detail::is_block_format(input.dtype())) {
-        return false;
-    }
-
-    using enum BinaryOpType;
-
-    return op != ADD and op != SUB and op != MUL;
+inline float to_layout(
+    float input,
+    [[maybe_unused]] Layout layout,
+    [[maybe_unused]] const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
+    return input;
 }
-
-inline bool needs_typecast_to_bfloat16(BinaryOpType op, const Tensor& input, [[maybe_unused]] float other) {
-    return detail::needs_typecast_to_bfloat16(op, input);
-}
-
-inline bool needs_typecast_to_bfloat16(BinaryOpType op, const Tensor& input, const Tensor& other) {
-    if (not detail::is_block_format(input.dtype())) {
-        return false;
-    }
-
-    using enum BinaryOpType;
-
-    if (op != ADD and op != SUB and op != MUL) {
-        return true;
-    }
-
-    const auto& input_shape = input.logical_shape();
-    const auto& other_shape = other.logical_shape();
-
-    return (input_shape[-2] == 1 and other_shape[-2] > 1) or (input_shape[-1] == 1 and other_shape[-1] > 1);
-}
-
-inline bool needs_typecast_to_bfloat16(
-    [[maybe_unused]] BinaryOpType op, [[maybe_unused]] float input, [[maybe_unused]] const Tensor& other) {
-    return false;
+inline unary::ScalarVariant to_layout(
+    unary::ScalarVariant input,
+    [[maybe_unused]] Layout layout,
+    [[maybe_unused]] const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
+    return input;
 }
 
 constexpr bool is_associative(BinaryOpType op) {
@@ -93,8 +581,7 @@ constexpr bool is_associative(BinaryOpType op) {
 
 // Tensor - Scalar
 inline Tensor binary_impl(
-    QueueId queue_id,
-    BinaryOpType binary_op_type,
+    operations::binary::BinaryOpType binary_op_type,
     const ttnn::Tensor& lhs,
     const float rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
@@ -102,42 +589,51 @@ inline Tensor binary_impl(
     const std::optional<Tensor>& output = std::nullopt) {
     auto output_tensor = lhs;
     if (binary_op_type == BinaryOpType::GT) {
-        output_tensor = ttnn::gt_unary(queue_id, lhs, rhs, memory_config, output);
+        output_tensor = ttnn::gt_unary(lhs, rhs, memory_config, output);
     } else if (binary_op_type == BinaryOpType::LT) {
-        output_tensor = ttnn::lt_unary(queue_id, lhs, rhs, memory_config, output);
+        output_tensor = ttnn::lt_unary(lhs, rhs, memory_config, output);
     } else if (binary_op_type == BinaryOpType::NE) {
-        output_tensor = ttnn::ne_unary(queue_id, lhs, rhs, memory_config, output);
+        output_tensor = ttnn::ne_unary(lhs, rhs, memory_config, output);
     } else if (binary_op_type == BinaryOpType::GE) {
-        output_tensor = ttnn::ge_unary(queue_id, lhs, rhs, memory_config, output);
+        output_tensor = ttnn::ge_unary(lhs, rhs, memory_config, output);
     } else if (binary_op_type == BinaryOpType::LE) {
-        output_tensor = ttnn::le_unary(queue_id, lhs, rhs, memory_config, output);
+        output_tensor = ttnn::le_unary(lhs, rhs, memory_config, output);
     } else if (binary_op_type == BinaryOpType::EQ) {
-        output_tensor = ttnn::eq_unary(queue_id, lhs, rhs, memory_config, output);
+        output_tensor = ttnn::eq_unary(lhs, rhs, memory_config, output);
     } else {
         TT_THROW("Unsupported operation");
     }
     if (dtype.has_value()) {
-        output_tensor = ttnn::typecast(queue_id, output_tensor, *dtype, std::nullopt, output);
+        output_tensor = ttnn::typecast(output_tensor, *dtype, std::nullopt, output);
     }
     return output_tensor;
 }
 
 // Scalar - Tensor
 inline Tensor binary_impl(
-    QueueId queue_id,
-    BinaryOpType binary_op_type,
+    operations::binary::BinaryOpType binary_op_type,
     const float lhs,
     const ttnn::Tensor& rhs,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output = std::nullopt) {
     if (binary_op_type == BinaryOpType::GE) {
-        return ttnn::gez(queue_id, ttnn::sub_sfpu(queue_id, lhs, rhs, memory_config), memory_config, output);
+        return ttnn::gez(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
     }
     if (binary_op_type == BinaryOpType::LE) {
-        return ttnn::lez(queue_id, ttnn::sub_sfpu(queue_id, lhs, rhs, memory_config), memory_config, output);
+        return ttnn::lez(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
     }
     if (binary_op_type == BinaryOpType::EQ) {
-        return ttnn::eqz(queue_id, ttnn::sub_sfpu(queue_id, lhs, rhs, memory_config), memory_config, output);
+        return ttnn::eqz(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
+    }
+    // s > t is t < s: reuse the tensor-scalar compare instead of subtracting.
+    if (binary_op_type == BinaryOpType::GT) {
+        return ttnn::lt_unary(rhs, lhs, memory_config, output);
+    }
+    if (binary_op_type == BinaryOpType::LT) {
+        return ttnn::gt_unary(rhs, lhs, memory_config, output);
+    }
+    if (binary_op_type == BinaryOpType::NE) {
+        return ttnn::ne_unary(rhs, lhs, memory_config, output);
     }
 
     TT_THROW("Unsupported operation");
@@ -176,16 +672,6 @@ inline auto preprocess_inputs(BinaryOpType binary_op_type, Tensor a, Tensor b) {
     return std::make_tuple(a, b);
 }
 
-inline auto any_row_broadcasted(const Tensor& a, const auto& b) {
-    if constexpr (requires { b.logical_shape(); }) {
-        const auto& a_shape = a.logical_shape();
-        const auto& b_shape = b.logical_shape();
-
-        return (a_shape[-2] == 1 and b_shape[-2] > 1) or (b_shape[-2] == 1 and a_shape[-2] > 1);
-    }
-
-    return false;
-}
 inline auto any_sharded_block_format(const Tensor& a, const auto& b) {
     if (a.is_sharded() and is_block_format(a.dtype())) {
         return true;
@@ -205,13 +691,13 @@ inline auto any_subtile_broadcasted_block_format(const Tensor& a, const auto& b)
         const auto& a_shape = a.logical_shape();
         const auto& b_shape = b.logical_shape();
 
-        if (is_block_format(a.dtype()) and
-            (a_shape[-2] == 1 and b_shape[-2] > 1 or a_shape[-1] == 1 and b_shape[-1] > 1)) {
+        if (is_block_format(a.dtype()) &&
+            ((a_shape[-2] == 1 && b_shape[-2] > 1) || (a_shape[-1] == 1 && b_shape[-1] > 1))) {
             return true;
         }
 
-        if (is_block_format(b.dtype()) and
-            (b_shape[-2] == 1 and a_shape[-2] > 1 or b_shape[-1] == 1 and a_shape[-1] > 1)) {
+        if (is_block_format(b.dtype()) &&
+            ((b_shape[-2] == 1 && a_shape[-2] > 1) || (b_shape[-1] == 1 && a_shape[-1] > 1))) {
             return true;
         }
     }
@@ -219,359 +705,602 @@ inline auto any_subtile_broadcasted_block_format(const Tensor& a, const auto& b)
     return false;
 }
 
-inline auto is_w_bcast(const Tensor& a, const auto& b) {
-    if constexpr (requires { b.padded_shape(); }) {
-        const auto& shape_a = a.padded_shape();
-        const auto& shape_b = b.padded_shape();
-        return (shape_a[-1] == 1 and shape_b[-1] > 1) or (shape_b[-1] == 1 and shape_a[-1] > 1);
-    }
-    return false;
-}
+}  // namespace ttnn::operations::binary::detail
 
-inline auto any_non_height_sharded_w_bcast(const Tensor& a, const auto& b, const MemoryConfig& c) {
-    // NOTE: currently with sharded tensor, broadcast is on w dimension only,
-    // so only check for w dimension, not all dimensions
-    if (a.is_sharded()) {
-        return a.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED and is_w_bcast(a, b);
-    }
+namespace ttnn::detail {
 
-    if constexpr (requires { b.is_sharded(); }) {
-        if (b.is_sharded()) {
-            return b.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED and is_w_bcast(a, b);
-        }
-    }
-
-    if (c.is_sharded()) {
-        return c.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED and is_w_bcast(a, b);
-    }
-
-    return false;
-}
-
-inline auto is_uneven(const Tensor& t) {
-    if (not t.is_sharded()) {
-        return false;
-    }
-
-    const auto& shape = t.padded_shape();
-    const auto& shard = t.shard_spec()->shape;
-
-    return (shape[-4] * shape[-3] * shape[-2] % shard[0]) != 0 or (shape[-1] % shard[1]) != 0;
-}
-
-inline auto any_uneven(const Tensor& a, const auto& b, const std::optional<Tensor>& c) {
-    if (is_uneven(a)) {
-        return true;
-    }
-
-    if constexpr (requires { is_uneven(b); }) {
-        if (is_uneven(b)) {
-            return true;
-        }
-    }
-
-    if (c.has_value() and is_uneven(*c)) {
-        return true;
-    }
-
-    return false;
-}
-
-inline auto is_binary_ng_only(const Tensor& a, const auto& b, BinaryOpType binary_op_type) {
-    if constexpr (requires {
-                      b.dtype();
-                      b.is_sharded();
-                      b.logical_shape();
-                  }) {
-        if (a.dtype() == DataType::INT32 or b.dtype() == DataType::INT32 or a.dtype() == DataType::UINT32 or
-            b.dtype() == DataType::UINT32 or a.dtype() == DataType::UINT16 or b.dtype() == DataType::UINT16 or
-            a.dtype() == DataType::UINT8 or b.dtype() == DataType::UINT8) {
-            return true;
-        }
-
-        if (any_row_broadcasted(a, b) and
-            (binary_op_type != BinaryOpType::ADD and binary_op_type != BinaryOpType::SUB and
-             binary_op_type != BinaryOpType::MUL)) {
-            return true;
-        }
-
-        if (a.logical_shape().rank() > 4 or b.logical_shape().rank() > 4) {
-            return true;
-        }
-
-        if (a.logical_shape()[-2] == 1 && b.logical_shape()[-2] > 1 && a.logical_shape()[-1] > 1 &&
-            b.logical_shape()[-1] == 1) {
-            return true;
-        }
-        if (b.logical_shape()[-2] == 1 && a.logical_shape()[-2] > 1 && b.logical_shape()[-1] > 1 &&
-            a.logical_shape()[-1] == 1) {
-            return true;
-        }
-
-        if (any_row_broadcasted(a, b) and (is_block_format(a.dtype()) or is_block_format(b.dtype()))) {
-            // TODO
-            // return true;
-        }
-    }
-    return false;
-}
-
-}  // namespace detail
-
-bool is_legacy_only(
+inline auto invoke_binary_ng_impl(
     const Tensor& lhs,
     const auto& rhs,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations) {
-    const auto& output_mem_cfg = memory_config.value_or(output ? output->memory_config() : MemoryConfig{});
-
-    if (detail::any_row_broadcasted(lhs, rhs) or detail::any_sharded_block_format(lhs, rhs) or
-        detail::any_subtile_broadcasted_block_format(lhs, rhs) or
-        detail::any_non_height_sharded_w_bcast(lhs, rhs, output_mem_cfg) or detail::any_uneven(lhs, rhs, output)) {
-        TT_FATAL(
-            lhs_activations.size() <= 1,
-            "lhs_activations support maximum of 1 for legacy-only configuration; Override with use_legacy=False "
-            "but note there may be issues");
-        TT_FATAL(
-            rhs_activations.empty(),
-            "rhs_activations not supported for legacy-only configuration; Override with use_legacy=False but note "
-            "there may be issues");
-        return true;
-    }
-
-    return false;
-}
-
-template bool is_legacy_only<Tensor>(
-    const Tensor& lhs,
-    const Tensor& rhs,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations);
-
-template bool is_legacy_only<float>(
-    const Tensor& lhs,
-    const float& rhs,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations);
-
-template bool is_legacy_only<int32_t>(
-    const Tensor& lhs,
-    const int32_t& rhs,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations);
-
-namespace detail {
-
-inline auto invoke_binary_ng(
-    QueueId queue_id,
-    const Tensor& lhs,
-    const auto& rhs,
-    BinaryOpType binary_op_type,
+    operations::binary::BinaryOpType binary_op_type,
     const std::optional<const DataType>& dtype,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    const std::optional<bool>& use_legacy) {
-    if (use_legacy ? *use_legacy
-                   : binary::is_legacy_only(lhs, rhs, memory_config, output, lhs_activations, rhs_activations) and
-                         (not detail::is_binary_ng_only(lhs, rhs, binary_op_type))) {
-        const std::vector activations(post_activations.begin(), post_activations.end());
-        const std::optional lhs_activation =
-            lhs_activations.empty() ? std::nullopt : std::optional{lhs_activations.front()};
-
-        if constexpr (requires { detail::preprocess_inputs(binary_op_type, lhs, rhs); }) {
-            auto [a, b] = detail::preprocess_inputs(binary_op_type, lhs, rhs);
-
-            return ttnn::prim::binary(
-                queue_id, a, b, binary_op_type, dtype, memory_config, output, activations, lhs_activation);
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
+    bool scalar_is_lhs = false) {
+    const auto a_dtype = lhs.dtype();
+    const DataType b_dtype = [&] {
+        if constexpr (requires { rhs.dtype(); }) {
+            return rhs.dtype();
         } else {
-            return ttnn::prim::binary(
-                queue_id, lhs, rhs, binary_op_type, dtype, memory_config, output, activations, lhs_activation);
+            return a_dtype;
+        }
+    }();
+    const auto output_preallocated = output.has_value();
+    const auto is_32bit_int = [](DataType dt) { return dt == DataType::INT32 || dt == DataType::UINT32; };
+    const bool is_float_arith = (binary_op_type == operations::binary::BinaryOpType::DIV) ||
+                                (binary_op_type == operations::binary::BinaryOpType::MUL);
+    // pack_scalar_runtime_arg encodes the scalar with a static_cast to int32_t/uint32_t, which is
+    // faithful only for a finite integer inside the destination's range. Fractional values are
+    // truncated, and out-of-range or non-finite ones are undefined: measured before this check,
+    // inf reached an int32 kernel as INT32_MIN and 2^32 reached a uint32 one as 0, both silently.
+
+    // A float scalar cannot survive pack_scalar_runtime_arg against a 32-bit integer tensor: it is
+    // cast to int32/uint32 there, so 2.5 arrives as 2 and 0.5 as 0, silently. The tensor-tensor path
+    // below already handles the equivalent mismatch by promoting for DIV/MUL and rejecting for the
+    // rest; do the same for a scalar rather than truncating it.
+    //
+    // Promotion keys off the scalar's type, not its value, which is what torch does and what
+    // ttnn::div already does for its rounding modes (promote_int32_scalar_input). Deciding by value
+    // would keep 2.0 on the integer path and so keep int32 results exact past 2^24, where float32's
+    // 24-bit mantissa cannot represent them -- but it would also make the output dtype depend on a
+    // runtime value, and it costs nothing to give up: an integer scalar stays on the integer path
+    // in either scheme, so multiply(int32_tensor, 2) is still exact above 2^24. 2.0 says float, and
+    // returning float is the honest answer to it.
+    const bool scalar_needs_promotion = [&] {
+        if constexpr (requires { rhs.dtype(); }) {
+            return false;
+        } else {
+            return is_float_arith && is_32bit_int(a_dtype) && std::holds_alternative<float>(rhs);
+        }
+    }();
+
+    const auto is_integer_division = (binary_op_type == operations::binary::BinaryOpType::DIV) &&
+                                     (a_dtype == DataType::INT32) && (b_dtype == DataType::INT32) &&
+                                     !scalar_needs_promotion;
+    if (is_integer_division) {
+        // For integer division, output dtype should be float32
+        if (dtype.has_value() || output_preallocated) {
+            auto temp_dtype = output_preallocated ? output->dtype() : *dtype;
+            TT_FATAL(temp_dtype == DataType::FLOAT32, "For integer division, supported output dtype is FLOAT32");
         }
     }
 
-    const auto a_dtype = lhs.dtype();
-    const auto output_preallocated = output.has_value();
-    const auto out_dtype = output_preallocated ? output->dtype() : dtype.value_or(a_dtype);
+    // The promoted result is floating point. Writing it into an integer output (an in-place op such as
+    // multiply_(int32_tensor, 1.5), or an explicit integer dtype / output_tensor) would truncate it
+    // silently; torch refuses the same call ("result type Float can't be cast to the desired output type").
+    if (scalar_needs_promotion) {
+        const auto is_integer_dtype = [](DataType dt) { return !tt::tt_metal::is_floating_point(dt); };
+        std::optional<DataType> requested_output_dtype;
+        if (output_preallocated) {
+            requested_output_dtype = output->dtype();
+        } else if (dtype.has_value()) {
+            requested_output_dtype = *dtype;
+        }
+        TT_FATAL(
+            !requested_output_dtype.has_value() || !is_integer_dtype(*requested_output_dtype),
+            "Binary: an integer {} tensor with a floating scalar gives a floating result, which cannot be written to "
+            "an integer {} output; pass an integer scalar or a floating output",
+            a_dtype,
+            *requested_output_dtype);
+    }
 
-    const auto mem_config = output_preallocated ? output->memory_config() : memory_config.value_or(lhs.memory_config());
+    // Mixed float x 32-bit-integer arithmetic: binary_ng has no value conversion for a mismatched
+    // integer operand, so its raw bits are reinterpreted as float when the integer CB is unpacked in
+    // fp32 mode, producing inf / garbage (e.g. div(bf16, uint32) -> inf). Promote the integer operand
+    // to the floating compute dtype, matching PyTorch type promotion and the existing UINT8->UINT16 and
+    // integer-division handling. Scoped to DIV/MUL, the arithmetic ops where this corruption occurs.
+    const auto float_promote_target = [](DataType float_dtype) {
+        return float_dtype == DataType::FLOAT32 ? DataType::FLOAT32 : DataType::BFLOAT16;
+    };
+    std::optional<Tensor> lhs_promoted;
+    std::optional<Tensor> rhs_promoted;
+    if constexpr (!requires { rhs.dtype(); }) {
+        if (scalar_needs_promotion) {
+            log_debug(
+                tt::LogOp,
+                "Binary: typecasting lhs from integer dtype {} to {} to match the floating scalar operand",
+                a_dtype,
+                DataType::FLOAT32);
+            lhs_promoted = ttnn::typecast(lhs, DataType::FLOAT32);
+        } else if (is_32bit_int(a_dtype) && std::holds_alternative<float>(rhs)) {
+            // ADD/SUB and friends reject a mixed int/float tensor pair rather than promoting, so a
+            // scalar they cannot represent has to be rejected too instead of being truncated.
+            const float scalar_value = std::get<float>(rhs);
+            TT_FATAL(
+                operations::binary::utils::scalar_fits_integer_dtype(scalar_value, a_dtype),
+                "Binary operation {} with a {} tensor cannot represent the scalar {}: only a finite integer within "
+                "the range of {} survives being packed as one, and this value would be changed silently. Typecast "
+                "the input to a floating-point dtype first.",
+                binary_op_type,
+                a_dtype,
+                scalar_value,
+                a_dtype);
+        } else if (operations::binary::utils::is_8bit_wrapping_op(binary_op_type, a_dtype)) {
+            const float scalar_value = std::visit([](auto v) { return static_cast<float>(v); }, rhs);
+            TT_FATAL(
+                operations::binary::utils::scalar_fits_integer_dtype(scalar_value, a_dtype),
+                "Binary operation {} with a {} tensor cannot represent the scalar {}: only an integer within the "
+                "range of {} is accepted. Typecast the input to a wider or floating-point dtype first.",
+                binary_op_type,
+                a_dtype,
+                scalar_value,
+                a_dtype);
+        }
+    }
+    if constexpr (requires { rhs.dtype(); }) {
+        if (is_float_arith) {
+            if (is_32bit_int(a_dtype) && tt::tt_metal::is_floating_point(b_dtype)) {
+                const auto target = float_promote_target(b_dtype);
+                log_debug(
+                    tt::LogOp,
+                    "Binary: typecasting lhs from integer dtype {} to {} to match floating rhs dtype {}",
+                    a_dtype,
+                    target,
+                    b_dtype);
+                lhs_promoted = ttnn::typecast(lhs, target);
+            } else if (is_32bit_int(b_dtype) && tt::tt_metal::is_floating_point(a_dtype)) {
+                const auto target = float_promote_target(a_dtype);
+                log_debug(
+                    tt::LogOp,
+                    "Binary: typecasting rhs from integer dtype {} to {} to match floating lhs dtype {}",
+                    b_dtype,
+                    target,
+                    a_dtype);
+                rhs_promoted = ttnn::typecast(rhs, target);
+            }
+        }
+    }
+    const std::optional<DataType> requested_dtype =
+        output_preallocated ? std::optional<DataType>{output->dtype()} : std::optional<DataType>{dtype};
+    const bool widen_uint16 = [&] {
+        using enum operations::binary::BinaryOpType;
+        switch (binary_op_type) {
+            case ADD:
+            case SUB:
+            case MUL:
+            case EQ:
+            case NE:
+            case GT:
+            case GE:
+            case LT:
+            case LE:
+            case LOGICAL_AND:
+            case LOGICAL_OR:
+            case LOGICAL_XOR:
+            case MAXIMUM:
+            case MINIMUM: return true;
+            default: return false;
+        }
+    }();
+    if (widen_uint16 && a_dtype == DataType::UINT16 && b_dtype == DataType::UINT16 && requested_dtype.has_value() &&
+        (is_32bit_int(*requested_dtype) || *requested_dtype == DataType::FLOAT32)) {
+        const bool unsigned_result =
+            *requested_dtype == DataType::UINT32 ||
+            (*requested_dtype == DataType::FLOAT32 && (binary_op_type == operations::binary::BinaryOpType::MUL ||
+                                                       binary_op_type == operations::binary::BinaryOpType::ADD));
+        const auto wide = unsigned_result ? DataType::UINT32 : DataType::INT32;
+        lhs_promoted = ttnn::typecast(lhs, wide);
+        if constexpr (requires { rhs.dtype(); }) {
+            rhs_promoted = ttnn::typecast(rhs, wide);
+        }
+    }
+    const Tensor& lhs_eff = lhs_promoted.has_value() ? *lhs_promoted : lhs;
+    decltype(auto) rhs_eff = [&]() -> decltype(auto) {
+        if constexpr (requires { rhs.dtype(); }) {
+            return (rhs_promoted.has_value() ? *rhs_promoted : rhs);
+        } else {
+            return (rhs);
+        }
+    }();
+
+    // When an integer operand is promoted and no explicit output dtype is requested, the result should
+    // follow the promoted (floating) type rather than the original integer dtype of lhs.
+    const auto out_dtype = output_preallocated ? output->dtype() : dtype.value_or(lhs_eff.dtype());
 
     if (dtype.has_value() && output_preallocated) {
         TT_FATAL(*dtype == out_dtype, "If both output dtype and output tensor are provided, their dtypes should match");
     }
 
-    const auto typecast_a = detail::needs_typecast_to_bfloat16(binary_op_type, lhs, rhs);
-    const auto typecast_b = detail::needs_typecast_to_bfloat16(binary_op_type, rhs, lhs);
-    const auto typecast_out = detail::is_block_format(out_dtype);
-
     // RM is never BFLOAT8 or BFLOAT4 so we can assume it goes in here.
-    if (not typecast_a and not typecast_b) {
-        const auto input_a_rm = detail::is_layout(lhs, Layout::ROW_MAJOR);
-        const auto input_b_rm = detail::is_layout(rhs, Layout::ROW_MAJOR);
-        const auto input_a = detail::to_layout(lhs, Layout::TILE);
-        const auto input_b = detail::to_layout(rhs, Layout::TILE);
 
-        if (input_a_rm and input_b_rm) {
-            // we don't support to_layout with optional output tensor
-            TT_FATAL(
-                !output_preallocated,
-                "Optional output tensor with Row Major input is not supported right now for Elementwise operations");
+    const auto input_a_rm = operations::binary::detail::is_layout_or_scalar(lhs_eff, Layout::ROW_MAJOR);
+    const auto input_b_rm = operations::binary::detail::is_layout_or_scalar(rhs_eff, Layout::ROW_MAJOR);
+    const auto input_a_sharded = lhs_eff.memory_config().is_sharded();
+    const auto input_b_sharded = [&]() {
+        if constexpr (requires { rhs_eff.memory_config(); }) {
+            return rhs_eff.memory_config().is_sharded();
+        } else {
+            return false;
         }
+    }();
+    // we don't support to_layout with optional output tensor
+    TT_FATAL(
+        !(output_preallocated && input_a_rm && input_b_rm),
+        "Optional output tensor with Row Major input is not supported right now for Elementwise operations");
+    // The two prim::binary_ng overloads take different trailing parameters: the tensor-tensor one
+    // ends with isclose's rtol/atol/equal_nan, the scalar one with scalar_is_lhs. No single call
+    // can satisfy both, and while these were two separate call sites the flag was passed on one and
+    // forgotten on the other. This lambda is the only place either overload is invoked.
+    auto dispatch = [&](const auto& a,
+                        const auto& b,
+                        DataType dispatch_dtype,
+                        const std::optional<Tensor>& out,
+                        const std::optional<MemoryConfig>& dispatch_memory_config) {
+        if constexpr (requires { b.dtype(); }) {
+            return ttnn::prim::binary_ng(
+                a,
+                b,
+                binary_op_type,
+                dispatch_dtype,
+                dispatch_memory_config,
+                out,
+                fast_and_approximate_mode,
+                lhs_activations,
+                rhs_activations,
+                post_activations,
+                std::nullopt,
+                sub_core_grids,
+                sub_device_id);
+        } else {
+            return ttnn::prim::binary_ng(
+                a,
+                b,
+                binary_op_type,
+                dispatch_dtype,
+                dispatch_memory_config,
+                out,
+                fast_and_approximate_mode,
+                lhs_activations,
+                rhs_activations,
+                post_activations,
+                std::nullopt,
+                sub_core_grids,
+                sub_device_id,
+                scalar_is_lhs);
+        }
+    };
 
-        auto result = ttnn::prim::binary_ng(
-            queue_id,
-            input_a,
-            input_b,
-            binary_op_type,
-            out_dtype,
-            mem_config,
+    // A 32-bit output turns on the 32-bit Dest, and on the way there a bfloat16 NaN becomes the infinity of its
+    // sign, so the comparison sees +-inf. Compare at bfloat16 and cast the 0/1 result instead.
+    const bool bf16_compare_to_32bit = [&] {
+        using enum operations::binary::BinaryOpType;
+        const bool is_compare = binary_op_type == EQ || binary_op_type == NE || binary_op_type == GT ||
+                                binary_op_type == GE || binary_op_type == LT || binary_op_type == LE;
+        // A scalar is packed in lhs's dtype, so it is bfloat16 here too.
+        const bool rhs_bf16 = [&] {
+            if constexpr (requires { rhs_eff.dtype(); }) {
+                return rhs_eff.dtype() == DataType::BFLOAT16;
+            } else {
+                return true;
+            }
+        }();
+        // Without explicit grids, binary_ng runs on the first sub-device and typecast on the whole grid, so the
+        // cast must not run when those differ.
+        const auto default_grids_match = [&] {
+            if (sub_core_grids.has_value() || sub_device_id.has_value()) {
+                return true;
+            }
+            auto* device = lhs_eff.device();
+            const auto grid = device->compute_with_storage_grid_size();
+            const auto workers = device->worker_cores(
+                tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
+            return workers.num_cores() == grid.x * grid.y;
+        };
+        // typecast writes a preallocated output page by page, so it must have the intermediate's exact logical
+        // shape, default tile and default padding. binary_ng also accepts extra leading 1s, other tiles and
+        // custom padding; those keep the direct path.
+        const auto output_fits_cast = [&] {
+            if (!output_preallocated) {
+                return true;
+            }
+            const auto rhs_shape = [&] {
+                if constexpr (requires { rhs_eff.logical_shape(); }) {
+                    return rhs_eff.logical_shape();
+                } else {
+                    return ttnn::Shape{};
+                }
+            }();
+            const tt::tt_metal::TensorSpec default_spec(
+                output->logical_shape(),
+                tt::tt_metal::TensorLayout(out_dtype, tt::tt_metal::PageConfig(Layout::TILE), output->memory_config()));
+            return output->layout() == Layout::TILE && output->tensor_spec().tile() == tt::tt_metal::Tile() &&
+                   output->padded_shape() == default_spec.padded_shape() &&
+                   output->logical_shape() ==
+                       operations::binary_ng::compute_broadcasted_output(lhs_eff.logical_shape(), rhs_shape);
+        };
+        return is_compare && lhs_eff.dtype() == DataType::BFLOAT16 && rhs_bf16 &&
+               (out_dtype == DataType::FLOAT32 || is_32bit_int(out_dtype)) && lhs_activations.empty() &&
+               rhs_activations.empty() && post_activations.empty() && default_grids_match() && output_fits_cast();
+    }();
+    // The cast takes the intermediate's memory config, which carries the shard spec binary_ng resolved. A
+    // preallocated output gives the intermediate its memory config and receives the cast.
+    const auto compare_then_cast = [&](const auto& a, const auto& b, const std::optional<CoreRangeSet>& cast_grids) {
+        const auto intermediate = dispatch(
+            a,
+            b,
+            DataType::BFLOAT16,
+            std::nullopt,
+            output_preallocated ? std::optional<MemoryConfig>{output->memory_config()} : memory_config);
+        const auto cast_memory_config =
+            output_preallocated ? std::nullopt : std::optional<MemoryConfig>{intermediate.memory_config()};
+        return ttnn::typecast(intermediate, out_dtype, cast_memory_config, output, cast_grids);
+    };
+
+    if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
+        // is_layout_or_scalar reports a scalar as row-major, so a scalar first operand reaches here too.
+        // typecast takes no sub_core_grids for a row-major input.
+        if (bf16_compare_to_32bit && !sub_core_grids.has_value() && !sub_device_id.has_value()) {
+            return compare_then_cast(lhs_eff, rhs_eff, std::nullopt);
+        }
+        return dispatch(lhs_eff, rhs_eff, out_dtype, output, memory_config);
+    }
+    // A BFLOAT8_B / BFLOAT4_B pack shares one exponent per 16-lane block of a row, padding included. When a logical
+    // width is not a multiple of 16 and the op is inf or nan at the zero padding (a division by it, or an activation
+    // such as reciprocal), that value sets the exponent of the last block and its real lanes are packed as 0.
+    // Input activations (and the reciprocal fast DIV applies to b) are packed into intermediates in the input's
+    // format, so such an input is widened to BFLOAT16 first.
+    const auto tiled_a = operations::binary::detail::to_layout(lhs_eff, Layout::TILE, sub_core_grids);
+    auto cast_sub_core_grids = sub_core_grids;
+    if (sub_device_id.has_value()) {
+        cast_sub_core_grids =
+            tiled_a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+    }
+    const bool is_div = binary_op_type == operations::binary::BinaryOpType::DIV;
+    const auto widen_if_non_finite_at_padding = [&](const auto& t, bool non_finite) {
+        if constexpr (requires { t.dtype(); }) {
+            if (non_finite && t.layout() == Layout::TILE && is_block_float(t.dtype()) &&
+                t.logical_shape()[-1] % tt::constants::FACE_WIDTH != 0) {
+                return ttnn::typecast(t, DataType::BFLOAT16, std::nullopt, std::nullopt, cast_sub_core_grids);
+            }
+        }
+        return t;
+    };
+    // Unset resolves to false for DIV, as in binary_ng's kernel selection.
+    const bool fast_div = is_div && fast_and_approximate_mode.value_or(false);
+    const auto input_a = widen_if_non_finite_at_padding(
+        tiled_a,
+        (fast_div && scalar_is_lhs) ||
+            std::ranges::any_of(lhs_activations, operations::unary::utils::is_non_finite_at_zero));
+    const auto input_b = widen_if_non_finite_at_padding(
+        operations::binary::detail::to_layout(rhs_eff, Layout::TILE, sub_core_grids),
+        (fast_div && !scalar_is_lhs) ||
+            std::ranges::any_of(rhs_activations, operations::unary::utils::is_non_finite_at_zero));
+
+    // The output is packed the same way, so it is produced as BFLOAT16 (FLOAT32 for an FLOAT32 input) and the
+    // typecast zeroes the padding first.
+    // DIV_FLOOR / DIV_TRUNC also divide by b but are INT32 only.
+    const bool divides_by_rhs = is_div || binary_op_type == operations::binary::BinaryOpType::REMAINDER ||
+                                binary_op_type == operations::binary::BinaryOpType::FMOD;
+    const bool divides_by_padding = divides_by_rhs && ((requires { input_b.logical_shape(); }) || scalar_is_lhs);
+    const bool non_finite_at_padding =
+        divides_by_padding || std::ranges::any_of(lhs_activations, operations::unary::utils::is_non_finite_at_zero) ||
+        std::ranges::any_of(rhs_activations, operations::unary::utils::is_non_finite_at_zero) ||
+        std::ranges::any_of(post_activations, operations::unary::utils::is_non_finite_at_zero);
+    const uint32_t out_width = [&] {
+        const uint32_t a_width = input_a.logical_shape()[-1];
+        if constexpr (requires { input_b.logical_shape(); }) {
+            return a_width == 1 ? input_b.logical_shape()[-1] : a_width;
+        } else {
+            return a_width;
+        }
+    }();
+    auto result = [&] {
+        if (bf16_compare_to_32bit) {
+            return compare_then_cast(input_a, input_b, cast_sub_core_grids);
+        }
+        if (non_finite_at_padding && is_block_float(out_dtype) && out_width % tt::constants::FACE_WIDTH != 0) {
+            const auto intermediate_memory_config =
+                output.has_value() ? std::optional<MemoryConfig>{output->memory_config()} : memory_config;
+            const bool fp32_input = input_a.dtype() == DataType::FLOAT32 || [&] {
+                if constexpr (requires { input_b.dtype(); }) {
+                    return input_b.dtype() == DataType::FLOAT32;
+                } else {
+                    return false;
+                }
+            }();
+            const auto intermediate = dispatch(
+                input_a,
+                input_b,
+                fp32_input ? DataType::FLOAT32 : DataType::BFLOAT16,
+                std::nullopt,
+                intermediate_memory_config);
+            return ttnn::typecast(intermediate, out_dtype, memory_config, output, cast_sub_core_grids);
+        }
+        return dispatch(input_a, input_b, out_dtype, output, memory_config);
+    }();
+
+    // if both inputs are in row major, convert the output to row major
+    // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
+    // since it leads to better perf
+    if (input_a_rm and input_b_rm) {
+        return operations::binary::detail::to_layout(result, Layout::ROW_MAJOR, sub_core_grids);
+    }
+
+    return result;
+}
+
+Tensor invoke_binary_ng(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    operations::binary::BinaryOpType binary_op_type,
+    const std::optional<const DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return invoke_binary_ng_impl(
+        lhs,
+        rhs,
+        binary_op_type,
+        dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+
+Tensor invoke_binary_ng(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    operations::binary::BinaryOpType binary_op_type,
+    const std::optional<const DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
+    bool scalar_is_lhs) {
+    return invoke_binary_ng_impl(
+        lhs,
+        rhs,
+        binary_op_type,
+        dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id,
+        scalar_is_lhs);
+}
+
+bool resolve_fast_and_approximate_mode(const std::optional<bool>& fast_and_approximate_mode) {
+    // ADD/SUB/RSUB keep the FPU kernel as their default, so an unset flag means `true`.
+    return fast_and_approximate_mode.value_or(true);
+}
+
+Tensor invoke_binary_ng_isclose(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    float rtol,
+    float atol,
+    bool equal_nan,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const auto fa = lhs.dtype() == DataType::INT32 ? ttnn::typecast(lhs, DataType::FLOAT32) : lhs;
+    const auto fb = rhs.dtype() == DataType::INT32 ? ttnn::typecast(rhs, DataType::FLOAT32) : rhs;
+
+    const auto input_a_rm = fa.layout() == Layout::ROW_MAJOR;
+    const auto input_b_rm = fb.layout() == Layout::ROW_MAJOR;
+    const auto input_a_sharded = fa.memory_config().is_sharded();
+    const auto input_b_sharded = fb.memory_config().is_sharded();
+
+    using BinaryOpType = ttnn::operations::binary_ng::BinaryOpType;
+
+    if (input_a_rm && input_b_rm && !input_a_sharded && !input_b_sharded) {
+        return ttnn::prim::binary_ng(
+            fa,
+            fb,
+            BinaryOpType::ISCLOSE,
+            std::nullopt,
+            memory_config,
             output,
-            lhs_activations,
-            rhs_activations,
-            post_activations);
+            std::nullopt,
+            {},
+            {},
+            {},
+            std::nullopt,
+            sub_core_grids,
+            std::nullopt,
+            rtol,
+            atol,
+            equal_nan);
+    }
 
-        // if both inputs are in row major, convert the output to row major
-        // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
-        // since it leads to better perf
-        if (input_a_rm and input_b_rm) {
-            return detail::to_layout(result, Layout::ROW_MAJOR);
-        }
+    const auto input_a = operations::binary::detail::to_layout(fa, Layout::TILE, sub_core_grids);
+    const auto input_b = operations::binary::detail::to_layout(fb, Layout::TILE, sub_core_grids);
+    auto result = ttnn::prim::binary_ng(
+        input_a,
+        input_b,
+        BinaryOpType::ISCLOSE,
+        std::nullopt,
+        memory_config,
+        output,
+        std::nullopt,
+        {},
+        {},
+        {},
+        std::nullopt,
+        sub_core_grids,
+        std::nullopt,
+        rtol,
+        atol,
+        equal_nan);
 
-        return result;
-    } else {
-        const auto input_a = detail::to_dtype(lhs, DataType::BFLOAT16);
-        const auto input_b = detail::to_dtype(rhs, DataType::BFLOAT16);
-        const auto output_tensor =
-            output_preallocated and typecast_out ? ttnn::typecast(*output, DataType::BFLOAT16) : output;
+    // if both inputs are in row major, convert the output to row major
+    // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
+    // since it leads to better perf
+    if (input_a_rm && input_b_rm) {
+        return operations::binary::detail::to_layout(result, Layout::ROW_MAJOR, sub_core_grids);
+    }
+    return result;
+}
 
-        Tensor result = ttnn::prim::binary_ng(
-            queue_id,
-            input_a,
-            input_b,
-            binary_op_type,
-            input_a.dtype(),
-            mem_config,
-            output_tensor,
-            lhs_activations,
-            rhs_activations,
-            post_activations);
-
-        return typecast_out ? ttnn::typecast(result, out_dtype, mem_config, output) : result;
+// The scalar of bitwise_and/or/xor must be representable in the input dtype; shift amounts are not checked here.
+static void validate_bitwise_scalar(operations::unary::UnaryOpType op_type, const Tensor& lhs, int64_t rhs) {
+    using operations::unary::UnaryOpType;
+    if (op_type != UnaryOpType::BITWISE_AND && op_type != UnaryOpType::BITWISE_OR &&
+        op_type != UnaryOpType::BITWISE_XOR) {
+        return;
+    }
+    if (lhs.dtype() == DataType::INT32) {
+        TT_FATAL(
+            rhs >= std::numeric_limits<int32_t>::min() && rhs <= std::numeric_limits<int32_t>::max(),
+            "{} on an INT32 tensor requires a scalar in [-2147483648, 2147483647], got {}.",
+            enchantum::to_string(op_type),
+            rhs);
+    } else if (lhs.dtype() == DataType::UINT32) {
+        TT_FATAL(
+            rhs >= 0 && rhs <= std::numeric_limits<uint32_t>::max(),
+            "{} on a UINT32 tensor requires a scalar in [0, 4294967295], got {}.",
+            enchantum::to_string(op_type),
+            rhs);
+    } else if (lhs.dtype() == DataType::UINT16) {
+        TT_FATAL(
+            rhs >= 0 && rhs <= std::numeric_limits<uint16_t>::max(),
+            "{} on a UINT16 tensor requires a scalar in [0, 65535], got {}.",
+            enchantum::to_string(op_type),
+            rhs);
     }
 }
 
-}  // namespace detail
+}  // namespace ttnn::detail
+
+namespace ttnn::operations::binary {
 
 template <BinaryOpType binary_op_type>
-Tensor BinaryOperation<binary_op_type>::invoke(
-    QueueId queue_id,
-    const Tensor& lhs,
-    const Tensor& rhs,
-    const std::optional<const DataType>& dtype,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    const std::optional<bool>& use_legacy) {
-    return detail::invoke_binary_ng(
-        queue_id,
-        lhs,
-        rhs,
-        binary_op_type,
-        dtype,
-        memory_config,
-        output,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor BinaryOperation<binary_op_type>::invoke(
-    QueueId queue_id,
+Tensor relational_binary(
     const ttnn::Tensor& lhs,
-    float rhs,
-    const std::optional<const DataType>& dtype,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    const std::optional<bool>& use_legacy) {
-    return detail::invoke_binary_ng(
-        queue_id,
-        lhs,
-        rhs,
-        binary_op_type,
-        dtype,
-        memory_config,
-        output,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor RelationalBinary<binary_op_type>::invoke(
-    QueueId queue_id,
-    const Tensor& lhs,
-    const Tensor& rhs,
-    const std::optional<const DataType>& dtype,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    const std::optional<bool>& use_legacy) {
-    return detail::invoke_binary_ng(
-        queue_id,
-        lhs,
-        rhs,
-        binary_op_type,
-        dtype,
-        memory_config,
-        output,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor RelationalBinary<binary_op_type>::invoke(
-    QueueId queue_id,
-    const ttnn::Tensor& lhs,
-    const float rhs,
+    unary::ScalarVariant rhs,
     const std::optional<const DataType>& dtype,
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    const std::optional<bool>& use_legacy) {
-    if (use_legacy ? *use_legacy
-                   : binary::is_legacy_only(lhs, rhs, memory_config, output, lhs_activations, rhs_activations) and
-                         (not detail::is_binary_ng_only(lhs, rhs, binary_op_type))) {
-        {
-            return detail::binary_impl(DefaultQueueId, binary_op_type, lhs, rhs, dtype, memory_config, output);
-        }
-    }
-
-    return detail::invoke_binary_ng(
-        queue_id,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
         lhs,
         rhs,
         binary_op_type,
@@ -581,244 +1310,730 @@ Tensor RelationalBinary<binary_op_type>::invoke(
         post_activations,
         lhs_activations,
         rhs_activations,
-        use_legacy);
+        /*fast_and_approximate_mode*/ false,
+        sub_core_grids,
+        sub_device_id);
 }
+
 // scalar - tensor combination not available on Pytorch for this op
 template <BinaryOpType binary_op_type>
-Tensor RelationalBinary<binary_op_type>::invoke(
-    QueueId queue_id,
+Tensor relational_binary(
     const float lhs,
     const ttnn::Tensor& rhs,
-    const std::optional<const DataType>& dtype,
+    const std::optional<const DataType>& /*dtype*/,
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
-    return detail::binary_impl(DefaultQueueId, binary_op_type, lhs, rhs, memory_config, output);
+    return detail::binary_impl(binary_op_type, lhs, rhs, memory_config, output);
 }
 
 template <BinaryOpType binary_op_type>
-Tensor InplaceRelationalBinary<binary_op_type>::invoke(
-    QueueId queue_id,
+Tensor inplace_relational_binary(
     const Tensor& lhs,
     const Tensor& rhs,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    std::optional<bool> use_legacy) {
-    return RelationalBinary<binary_op_type>::invoke(
-        queue_id,
-        lhs,
-        rhs,
-        std::nullopt,
-        std::nullopt,
-        lhs,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor InplaceRelationalBinary<binary_op_type>::invoke(
-    QueueId queue_id,
-    const ttnn::Tensor& lhs,
-    const float rhs,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    std::optional<bool> use_legacy) {
-    return RelationalBinary<binary_op_type>::invoke(
-        queue_id,
-        lhs,
-        rhs,
-        std::nullopt,
-        std::nullopt,
-        lhs,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor InplaceLogicalBinary<binary_op_type>::invoke(
-    QueueId queue_id,
-    const Tensor& lhs,
-    const Tensor& rhs,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    std::optional<bool> use_legacy) {
-    return BinaryOperation<binary_op_type>::invoke(
-        queue_id,
-        lhs,
-        rhs,
-        std::nullopt,
-        std::nullopt,
-        lhs,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor InplaceBinaryOperation<binary_op_type>::invoke(
-    QueueId queue_id,
-    const Tensor& lhs,
-    const Tensor& rhs,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    std::optional<bool> use_legacy) {
-    return BinaryOperation<binary_op_type>::invoke(
-        queue_id,
-        lhs,
-        rhs,
-        std::nullopt,
-        std::nullopt,
-        lhs,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor InplaceBinaryOperation<binary_op_type>::invoke(
-    QueueId queue_id,
-    const ttnn::Tensor& lhs,
-    const float rhs,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    std::optional<bool> use_legacy) {
-    return BinaryOperation<binary_op_type>::invoke(
-        queue_id,
-        lhs,
-        rhs,
-        std::nullopt,
-        std::nullopt,
-        lhs,
-        post_activations,
-        lhs_activations,
-        rhs_activations,
-        use_legacy);
-}
-
-template <BinaryOpType binary_op_type>
-Tensor BinaryOperationSfpu<binary_op_type>::invoke(
-    QueueId queue_id,
-    const Tensor& lhs,
-    const Tensor& rhs,
-    const std::optional<const DataType>& dtype,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> post_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> lhs_activations,
-    tt::stl::Span<const ttnn::operations::unary::UnaryWithParam> rhs_activations,
-    std::optional<bool> use_legacy) {
-    return detail::invoke_binary_ng(
-        queue_id,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
         lhs,
         rhs,
         binary_op_type,
-        dtype,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        /*fast_and_approximate_mode*/ false,
+        sub_core_grids,
+        sub_device_id);
+}
+
+template <BinaryOpType binary_op_type>
+Tensor inplace_relational_binary(
+    const ttnn::Tensor& lhs,
+    unary::ScalarVariant rhs,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return relational_binary<binary_op_type>(
+        lhs,
+        rhs,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        sub_core_grids,
+        sub_device_id);
+}
+
+template <BinaryOpType binary_op_type>
+Tensor inplace_mul_operation_with_fast_approx(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    std::optional<bool> fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    bool is_block_fmt_inp = (is_block_float(lhs.dtype()) || is_block_float(rhs.dtype()));
+    bool fast_and_approx = is_block_fmt_inp ? true : fast_and_approximate_mode.value_or(false);
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        binary_op_type,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approx,
+        sub_core_grids,
+        sub_device_id);
+}
+
+template <BinaryOpType binary_op_type>
+Tensor inplace_mul_operation_with_fast_approx(
+    const ttnn::Tensor& lhs,
+    unary::ScalarVariant rhs,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    std::optional<bool> fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    bool is_block_fmt_inp = (is_block_float(lhs.dtype()));
+    bool fast_and_approx = is_block_fmt_inp ? true : fast_and_approximate_mode.value_or(false);
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        binary_op_type,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approx,
+        sub_core_grids,
+        sub_device_id);
+}
+
+template <BinaryOpType binary_op_type>
+Tensor binary_operation_addalpha(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    float alpha,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "addalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
+    ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::ADD,
+        std::nullopt,
+        memory_config,
+        output,
+        {},
+        {},
+        rhs_activations,
+        // Keep the FPU kernel: ADD/SUB honour this flag, and addalpha/subalpha do not expose it.
+        /*fast_and_approximate_mode*/ true,
+        std::nullopt);
+}
+
+template <BinaryOpType binary_op_type>
+Tensor binary_operation_subalpha(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    float alpha,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "subalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
+    ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::SUB,
+        std::nullopt,
+        memory_config,
+        output,
+        {},
+        {},
+        rhs_activations,
+        // Keep the FPU kernel: ADD/SUB honour this flag, and addalpha/subalpha do not expose it.
+        /*fast_and_approximate_mode*/ true,
+        std::nullopt);
+}
+
+template <BinaryOpType binary_op_type>
+Tensor where_operation_with_scalar(
+    const Tensor& condition,
+    const Tensor& true_false_tensor,
+    unary::ScalarVariant scalar_value,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    constexpr ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> none{};
+    return ttnn::prim::binary_ng(
+        condition,
+        true_false_tensor,
+        binary_op_type,
+        std::nullopt,
+        memory_config,
+        optional_output_tensor,
+        false,         // fast_and_approximate_mode
+        none,          // lhs_activations
+        none,          // rhs_activations
+        none,          // post_activations
+        scalar_value,  // scalar
+        sub_core_grids,
+        sub_device_id);
+}
+
+template Tensor where_operation_with_scalar<BinaryOpType::WHERE_TST>(
+    const Tensor&,
+    const Tensor&,
+    unary::ScalarVariant,
+    const std::optional<MemoryConfig>&,
+    const std::optional<Tensor>&,
+    const std::optional<CoreRangeSet>&,
+    const std::optional<tt::tt_metal::SubDeviceId>&);
+template Tensor where_operation_with_scalar<BinaryOpType::WHERE_TTS>(
+    const Tensor&,
+    const Tensor&,
+    unary::ScalarVariant,
+    const std::optional<MemoryConfig>&,
+    const std::optional<Tensor>&,
+    const std::optional<CoreRangeSet>&,
+    const std::optional<tt::tt_metal::SubDeviceId>&);
+
+}  // namespace ttnn::operations::binary
+
+namespace ttnn {
+
+TTNN_BINARY_OP_TENSOR_TENSOR_FAST_APPROX_IMPL(add, ADD)
+TTNN_BINARY_OP_TENSOR_SCALAR_FAST_APPROX_IMPL(add, ADD)
+TTNN_BINARY_OP_SCALAR_TENSOR_IMPL(add, ADD, ttnn::detail::resolve_fast_and_approximate_mode(fast_and_approximate_mode))
+TTNN_BINARY_OP_INPLACE_FAST_APPROX_IMPL(add_, ADD)
+TTNN_BINARY_OP_TENSOR_TENSOR_FAST_APPROX_IMPL(subtract, SUB)
+TTNN_BINARY_OP_TENSOR_SCALAR_FAST_APPROX_IMPL(subtract, SUB)
+TTNN_BINARY_OP_SCALAR_TENSOR_IMPL(
+    subtract, SUB, ttnn::detail::resolve_fast_and_approximate_mode(fast_and_approximate_mode))
+TTNN_BINARY_OP_INPLACE_FAST_APPROX_IMPL(subtract_, SUB)
+TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(eq, EQ)
+TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(eq, EQ)
+TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(eq, EQ)
+TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(ne, NE)
+TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(ne, NE)
+TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(ne, NE)
+TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(ge, GE)
+TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(ge, GE)
+TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(ge, GE)
+TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(gt, GT)
+TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(gt, GT)
+TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(gt, GT)
+TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(le, LE)
+TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(le, LE)
+TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(le, LE)
+TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL(lt, LT)
+TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL(lt, LT)
+TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(lt, LT)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logical_and, LOGICAL_AND)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_and, LOGICAL_AND)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logical_or, LOGICAL_OR)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_or, LOGICAL_OR)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logical_xor, LOGICAL_XOR)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_xor, LOGICAL_XOR)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(ldexp, LDEXP)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(ldexp, LDEXP)
+TTNN_BINARY_OP_INPLACE_IMPL(ldexp_, LDEXP)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logaddexp, LOGADDEXP)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logaddexp, LOGADDEXP)
+TTNN_BINARY_OP_INPLACE_IMPL(logaddexp_, LOGADDEXP)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logaddexp2, LOGADDEXP2)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logaddexp2, LOGADDEXP2)
+TTNN_BINARY_OP_INPLACE_IMPL(logaddexp2_, LOGADDEXP2)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(squared_difference, SQUARED_DIFFERENCE)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(squared_difference, SQUARED_DIFFERENCE)
+TTNN_BINARY_OP_INPLACE_IMPL(squared_difference_, SQUARED_DIFFERENCE)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logical_right_shift, LOGICAL_RIGHT_SHIFT)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_right_shift, LOGICAL_RIGHT_SHIFT)
+TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(bitwise_and, BITWISE_AND)
+TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(bitwise_and, BITWISE_AND)
+TTNN_BINARY_OP_TENSOR_UINT32_BITWISE_IMPL(bitwise_and, BITWISE_AND)
+TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(bitwise_or, BITWISE_OR)
+TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(bitwise_or, BITWISE_OR)
+TTNN_BINARY_OP_TENSOR_UINT32_BITWISE_IMPL(bitwise_or, BITWISE_OR)
+TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(bitwise_xor, BITWISE_XOR)
+TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(bitwise_xor, BITWISE_XOR)
+TTNN_BINARY_OP_TENSOR_UINT32_BITWISE_IMPL(bitwise_xor, BITWISE_XOR)
+TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(bitwise_left_shift, LEFT_SHIFT)
+TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(bitwise_left_shift, LEFT_SHIFT)
+TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(bitwise_right_shift, RIGHT_SHIFT)
+TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(bitwise_right_shift, RIGHT_SHIFT)
+TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL(logical_left_shift, LEFT_SHIFT)
+TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL(logical_left_shift, LEFT_SHIFT)
+TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(xlogy, XLOGY)
+TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(xlogy, XLOGY)
+
+Tensor divide(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::DIV,
+        output_dtype,
         memory_config,
         output,
         post_activations,
         lhs_activations,
         rhs_activations,
-        use_legacy);
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+Tensor divide(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::DIV,
+        output_dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+Tensor divide_(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    std::optional<bool> fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::DIV,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+Tensor divide_(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    std::optional<bool> fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::DIV,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+namespace {
+
+// Fused SFPU ops for multiply(activation(gate), up), one row per op, board and form of the activation's call.
+struct FusedActivationRoute {
+    operations::unary::UnaryOpType gate_activation;
+    // The activation's one parameter, where it selects a mode of the same function (GELU_TANH's fast form); none
+    // for the plain call.
+    std::optional<float> gate_parameter;
+    operations::binary::BinaryOpType op;
+    tt::ARCH arch;
+};
+
+constexpr std::array fused_activation_routes{
+    FusedActivationRoute{
+        operations::unary::UnaryOpType::GELU_TANH,
+        std::nullopt,
+        operations::binary::BinaryOpType::GEGLU_TANH,
+        tt::ARCH::BLACKHOLE},
+    FusedActivationRoute{
+        operations::unary::UnaryOpType::GELU_TANH,
+        0.0f,
+        operations::binary::BinaryOpType::GEGLU_TANH,
+        tt::ARCH::BLACKHOLE},
+    FusedActivationRoute{
+        operations::unary::UnaryOpType::GELU_TANH,
+        1.0f,
+        operations::binary::BinaryOpType::GEGLU_TANH,
+        tt::ARCH::BLACKHOLE},
+    FusedActivationRoute{
+        operations::unary::UnaryOpType::SILU,
+        std::nullopt,
+        operations::binary::BinaryOpType::SILU_GLU,
+        tt::ARCH::BLACKHOLE},
+};
+
+struct FusedActivationOperands {
+    operations::binary::BinaryOpType op;
+    bool lhs_is_gate;
+};
+
+std::optional<FusedActivationOperands> fused_activation_operands(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode) {
+    // The kernels read BF16 data in DEST: BFLOAT16 tiles, and BFLOAT8_B tiles, which unpack to BF16. The packer
+    // stores the BF16 result in either.
+    const auto bf16_dest = [](DataType dtype) { return dtype == DataType::BFLOAT16 || dtype == DataType::BFLOAT8_B; };
+    if (lhs.device() == nullptr || lhs.dtype() != rhs.dtype() || !bf16_dest(lhs.dtype()) ||
+        !bf16_dest(output_dtype.value_or(lhs.dtype())) || output.has_value() || !post_activations.empty() ||
+        fast_and_approximate_mode.value_or(false)) {
+        return std::nullopt;
+    }
+    const auto arch = lhs.device()->arch();
+    const auto routed = [arch](
+                            ttsl::Span<const operations::unary::EltwiseUnaryWithParam> gate,
+                            ttsl::Span<const operations::unary::EltwiseUnaryWithParam> up)
+        -> std::optional<operations::binary::BinaryOpType> {
+        if (gate.size() != 1 || !up.empty()) {
+            return std::nullopt;
+        }
+        const auto parameter = gate[0].get_param_as<float>(0);
+        const bool one_parameter = parameter.has_value() && !gate[0].get_param_as<float>(1).has_value();
+        for (const auto& route : fused_activation_routes) {
+            const bool same_call = route.gate_parameter.has_value()
+                                       ? one_parameter && *parameter == *route.gate_parameter
+                                       : !gate[0].has_parameter();
+            if (route.gate_activation == gate[0].type() && route.arch == arch && same_call) {
+                return route.op;
+            }
+        }
+        return std::nullopt;
+    };
+    if (const auto op = routed(lhs_activations, rhs_activations)) {
+        return FusedActivationOperands{*op, true};
+    }
+    // Operand A sets the output's placement when memory_config is unset, so the swapped order needs equal ones.
+    if (memory_config.has_value() || lhs.memory_config() == rhs.memory_config()) {
+        if (const auto op = routed(rhs_activations, lhs_activations)) {
+            return FusedActivationOperands{*op, false};
+        }
+    }
+    return std::nullopt;
 }
 
-template <BinaryOpType binary_op_type>
-Tensor BinaryOperationAddalpha<binary_op_type>::invoke(
-    QueueId queue_id,
+}  // namespace
+
+Tensor multiply(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    if (const auto fused = fused_activation_operands(
+            lhs,
+            rhs,
+            output_dtype,
+            memory_config,
+            output,
+            post_activations,
+            lhs_activations,
+            rhs_activations,
+            fast_and_approximate_mode)) {
+        return ttnn::detail::invoke_binary_ng(
+            fused->lhs_is_gate ? lhs : rhs,
+            fused->lhs_is_gate ? rhs : lhs,
+            fused->op,
+            output_dtype,
+            memory_config,
+            std::nullopt,
+            {},
+            {},
+            {},
+            std::nullopt,
+            sub_core_grids,
+            sub_device_id);
+    }
+    bool is_block_fmt_inp = (is_block_float(lhs.dtype()) || is_block_float(rhs.dtype()));
+    bool fast_and_approx = is_block_fmt_inp ? true : fast_and_approximate_mode.value_or(false);
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::MUL,
+        output_dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approx,
+        sub_core_grids,
+        sub_device_id);
+}
+Tensor multiply(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    bool is_block_fmt_inp = (is_block_float(lhs.dtype()));
+    bool fast_and_approx = is_block_fmt_inp ? true : fast_and_approximate_mode.value_or(false);
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::MUL,
+        output_dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approx,
+        sub_core_grids,
+        sub_device_id);
+}
+Tensor multiply(const Tensor& lhs, const Tensor& rhs, bool fast_and_approximate_mode) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::MUL,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        {},
+        {},
+        {},
+        fast_and_approximate_mode,
+        std::nullopt);
+}
+Tensor multiply(const Tensor& lhs, operations::unary::ScalarVariant rhs, bool fast_and_approximate_mode) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::MUL,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        {},
+        {},
+        {},
+        fast_and_approximate_mode,
+        std::nullopt);
+}
+Tensor multiply(
+    operations::unary::ScalarVariant lhs,
+    const Tensor& rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<bool>& fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    // Block-float arithmetic runs on the FPU only, so the tensor's format forces the mode
+    // here exactly as it does for the other operand orders. Not shared with the scalar-first
+    // macro because MUL is the only op with this override.
+    bool is_block_fmt_inp = (is_block_float(rhs.dtype()));
+    bool fast_and_approx = is_block_fmt_inp ? true : fast_and_approximate_mode.value_or(false);
+    return ttnn::detail::invoke_binary_ng(
+        rhs,
+        lhs,
+        operations::binary::BinaryOpType::MUL,
+        output_dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approx,
+        sub_core_grids,
+        sub_device_id,
+        /*scalar_is_lhs=*/true);
+}
+TTNN_BINARY_OP_SCALAR_TENSOR_IMPL(divide, DIV, fast_and_approximate_mode)
+Tensor multiply_(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    std::optional<bool> fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return operations::binary::inplace_mul_operation_with_fast_approx<operations::binary::BinaryOpType::MUL>(
+        lhs,
+        rhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+Tensor multiply_(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    std::optional<bool> fast_and_approximate_mode,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return operations::binary::inplace_mul_operation_with_fast_approx<operations::binary::BinaryOpType::MUL>(
+        lhs,
+        rhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        fast_and_approximate_mode,
+        sub_core_grids,
+        sub_device_id);
+}
+TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(gt_, GT)
+TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(ge_, GE)
+TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(le_, LE)
+TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(lt_, LT)
+TTNN_BINARY_OP_INPLACE_INVOKE_IMPL(logical_and_, LOGICAL_AND)
+TTNN_BINARY_OP_INPLACE_INVOKE_IMPL(logical_or_, LOGICAL_OR)
+TTNN_BINARY_OP_INPLACE_INVOKE_IMPL(logical_xor_, LOGICAL_XOR)
+TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(eq_, EQ)
+TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL(ne_, NE)
+TTNN_BINARY_OP_INPLACE_FAST_APPROX_IMPL(rsub_, RSUB)
+TTNN_BINARY_OP_INPLACE_INVOKE_IMPL(bias_gelu_, BIAS_GELU)
+#undef TTNN_BINARY_OP_TENSOR_TENSOR_IMPL
+#undef TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL
+#undef TTNN_BINARY_OP_TENSOR_SCALAR_UINT8_IMPL
+#undef TTNN_BINARY_OP_TENSOR_TENSOR_UINT8_IMPL
+#undef TTNN_BINARY_OP_TENSOR_SCALAR_IMPL
+#undef TTNN_BINARY_OP_TENSOR_TENSOR_BITWISE_IMPL
+#undef TTNN_BINARY_OP_TENSOR_INT32_BITWISE_IMPL
+#undef TTNN_BINARY_OP_TENSOR_UINT32_BITWISE_IMPL
+#undef TTNN_BINARY_OP_INPLACE_IMPL
+#undef TTNN_BINARY_OP_INPLACE_RELATIONAL_IMPL
+#undef TTNN_BINARY_OP_INPLACE_INVOKE_IMPL
+#undef TTNN_BINARY_OP_TENSOR_TENSOR_FAST_APPROX_IMPL
+#undef TTNN_BINARY_OP_TENSOR_SCALAR_FAST_APPROX_IMPL
+#undef TTNN_BINARY_OP_INPLACE_FAST_APPROX_IMPL
+Tensor addalpha(
     const Tensor& lhs,
     const Tensor& rhs,
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
-    SmallVector<unary::UnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
-    return BinaryOperation<operations::binary::BinaryOpType::ADD>::invoke(
-        queue_id, lhs, rhs, std::nullopt, memory_config, output, {}, {}, rhs_activations, false);
+    return operations::binary::binary_operation_addalpha<operations::binary::BinaryOpType::ADDALPHA>(
+        lhs, rhs, alpha, memory_config, output);
 }
-
-template <BinaryOpType binary_op_type>
-Tensor BinaryOperationSubalpha<binary_op_type>::invoke(
-    QueueId queue_id,
+Tensor subalpha(
     const Tensor& lhs,
     const Tensor& rhs,
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
-    SmallVector<unary::UnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
-    return BinaryOperation<operations::binary::BinaryOpType::SUB>::invoke(
-        queue_id, lhs, rhs, std::nullopt, memory_config, output, {}, {}, rhs_activations, false);
+    return operations::binary::binary_operation_subalpha<operations::binary::BinaryOpType::SUBALPHA>(
+        lhs, rhs, alpha, memory_config, output);
+}
+Tensor hypot(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor) {
+    return ttnn::detail::invoke_binary_ng(
+        input_tensor_a,
+        input_tensor_b,
+        operations::binary::BinaryOpType::HYPOT,
+        std::nullopt,
+        memory_config,
+        optional_output_tensor,
+        {},
+        {},
+        {},
+        /*fast_and_approximate_mode*/ false,
+        std::nullopt);
 }
 
-template struct BinaryOperation<BinaryOpType::ADD>;
-template struct InplaceBinaryOperation<BinaryOpType::ADD>;
-template struct BinaryOperation<BinaryOpType::SUB>;
-template struct InplaceBinaryOperation<BinaryOpType::SUB>;
-template struct BinaryOperation<BinaryOpType::MUL>;
-template struct InplaceBinaryOperation<BinaryOpType::MUL>;
-template struct BinaryOperation<BinaryOpType::LOGICAL_AND>;
-template struct BinaryOperation<BinaryOpType::LOGICAL_OR>;
-template struct BinaryOperation<BinaryOpType::LOGICAL_XOR>;
-template struct BinaryOperation<BinaryOpType::LDEXP>;
-template struct InplaceBinaryOperation<BinaryOpType::LDEXP>;
-template struct BinaryOperation<BinaryOpType::LOGADDEXP>;
-template struct InplaceBinaryOperation<BinaryOpType::LOGADDEXP>;
-template struct BinaryOperation<BinaryOpType::LOGADDEXP2>;
-template struct InplaceBinaryOperation<BinaryOpType::LOGADDEXP2>;
-template struct BinaryOperation<BinaryOpType::SQUARED_DIFFERENCE>;
-template struct InplaceBinaryOperation<BinaryOpType::SQUARED_DIFFERENCE>;
-template struct BinaryOperation<BinaryOpType::DIV>;
-template struct InplaceBinaryOperation<BinaryOpType::DIV>;
-template struct BinaryOperation<BinaryOpType::BIAS_GELU>;
-template struct InplaceBinaryOperation<BinaryOpType::BIAS_GELU>;
-template struct BinaryOperation<BinaryOpType::RSUB>;
-template struct InplaceBinaryOperation<BinaryOpType::RSUB>;
-template struct BinaryOperation<BinaryOpType::BITWISE_AND>;
-template struct BinaryOperation<BinaryOpType::BITWISE_OR>;
-template struct BinaryOperation<BinaryOpType::BITWISE_XOR>;
-template struct BinaryOperation<BinaryOpType::LEFT_SHIFT>;
-template struct BinaryOperation<BinaryOpType::RIGHT_SHIFT>;
-template struct BinaryOperation<BinaryOpType::LOGICAL_RIGHT_SHIFT>;
-template struct BinaryOperation<BinaryOpType::XLOGY>;
+Tensor isclose(
+    const Tensor& input_a,
+    const Tensor& input_b,
+    float rtol,
+    float atol,
+    bool equal_nan,
+    const std::optional<MemoryConfig>& output_mem_config) {
+    return ttnn::detail::invoke_binary_ng_isclose(
+        input_a, input_b, rtol, atol, equal_nan, output_mem_config, std::nullopt);
+}
 
-template struct RelationalBinary<BinaryOpType::EQ>;
-template struct RelationalBinary<BinaryOpType::NE>;
-template struct RelationalBinary<BinaryOpType::GE>;
-template struct RelationalBinary<BinaryOpType::GT>;
-template struct RelationalBinary<BinaryOpType::LE>;
-template struct RelationalBinary<BinaryOpType::LT>;
-
-template struct InplaceRelationalBinary<BinaryOpType::GT>;
-template struct InplaceRelationalBinary<BinaryOpType::LT>;
-template struct InplaceRelationalBinary<BinaryOpType::GE>;
-template struct InplaceRelationalBinary<BinaryOpType::LE>;
-template struct InplaceRelationalBinary<BinaryOpType::EQ>;
-template struct InplaceRelationalBinary<BinaryOpType::NE>;
-
-template struct InplaceLogicalBinary<BinaryOpType::LOGICAL_AND>;
-template struct InplaceLogicalBinary<BinaryOpType::LOGICAL_OR>;
-template struct InplaceLogicalBinary<BinaryOpType::LOGICAL_XOR>;
-
-template struct BinaryOperationSfpu<BinaryOpType::POWER>;
-template struct BinaryOperationSfpu<BinaryOpType::BITWISE_AND>;
-template struct BinaryOperationSfpu<BinaryOpType::BITWISE_XOR>;
-template struct BinaryOperationSfpu<BinaryOpType::BITWISE_OR>;
-template struct BinaryOperationSfpu<BinaryOpType::LEFT_SHIFT>;
-template struct BinaryOperationSfpu<BinaryOpType::RIGHT_SHIFT>;
-template struct BinaryOperationSfpu<BinaryOpType::LOGICAL_RIGHT_SHIFT>;
-template struct BinaryOperationSfpu<BinaryOpType::MAXIMUM>;
-template struct BinaryOperationSfpu<BinaryOpType::MINIMUM>;
-template struct BinaryOperationSfpu<BinaryOpType::GCD>;
-template struct BinaryOperationSfpu<BinaryOpType::LCM>;
-
-template struct BinaryOperationAddalpha<BinaryOpType::ADDALPHA>;
-template struct BinaryOperationSubalpha<BinaryOpType::SUBALPHA>;
-
-}  // namespace ttnn::operations::binary
+}  // namespace ttnn

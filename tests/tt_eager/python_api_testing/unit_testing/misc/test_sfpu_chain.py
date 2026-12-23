@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -6,9 +6,9 @@
 import torch
 
 import ttnn
-from models.utility_functions import comp_pcc
+from models.common.utility_functions import comp_pcc
 from loguru import logger
-from models.utility_functions import is_wormhole_b0
+from models.common.utility_functions import is_wormhole_b0
 
 
 def test_eltwise_unary_chain(device):
@@ -18,23 +18,14 @@ def test_eltwise_unary_chain(device):
     W = 32
     x = torch.randn((N, C, H, W)).bfloat16().float()
 
-    xt = (
-        ttnn.Tensor(
-            x.reshape(-1).tolist(),
-            x.shape,
-            ttnn.bfloat16,
-            ttnn.ROW_MAJOR_LAYOUT,
-        )
-        .to(ttnn.TILE_LAYOUT)
-        .to(device)
-    )
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(ttnn.TILE_LAYOUT).to(device)
 
     xtt = ttnn.unary_chain(
         xt,
         [
             ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
             ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP, False),
-            ttnn.UnaryWithParam(ttnn.UnaryOpType.POWER, 2),
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE),
         ],
     )
     assert list(xtt.padded_shape) == [N, C, H, W]
@@ -56,31 +47,13 @@ def test_eltwise_binary_fused(device):
     x = torch.randn((N, C, H, W)).bfloat16().float()
     y = torch.randn((N, C, H, W)).bfloat16().float()
 
-    xt = (
-        ttnn.Tensor(
-            x.reshape(-1).tolist(),
-            x.shape,
-            ttnn.bfloat16,
-            ttnn.ROW_MAJOR_LAYOUT,
-        )
-        .to(ttnn.TILE_LAYOUT)
-        .to(device)
-    )
-    yt = (
-        ttnn.Tensor(
-            y.reshape(-1).tolist(),
-            y.shape,
-            ttnn.bfloat16,
-            ttnn.ROW_MAJOR_LAYOUT,
-        )
-        .to(ttnn.TILE_LAYOUT)
-        .to(device)
-    )
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(ttnn.TILE_LAYOUT).to(device)
+    yt = ttnn.from_torch(y, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT).to(ttnn.TILE_LAYOUT).to(device)
 
     xtt = ttnn.add(
         xt,
         yt,
-        activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU), ttnn.UnaryWithParam(ttnn.UnaryOpType.POWER, 2)],
+        activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU), ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE)],
     )
     assert list(xtt.padded_shape) == [N, C, H, W]
 

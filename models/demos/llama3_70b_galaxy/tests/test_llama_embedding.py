@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 import torch
@@ -7,17 +7,14 @@ from loguru import logger
 import ttnn
 from models.demos.llama3_70b_galaxy.tt.llama_embedding import TtLlamaEmbedding
 from models.demos.llama3_70b_galaxy.tt.model_config import TtModelArgs
-from models.demos.t3000.llama2_70b.reference.llama.llama31_8b.tokenizer import Tokenizer
-from models.utility_functions import (
+from models.common.utility_functions import (
     comp_pcc,
     comp_allclose,
 )
-from models.utility_functions import skip_for_grayskull
 from models.demos.llama3_70b_galaxy.tt.llama_common import HostEmbedding
 
 
 @torch.no_grad()
-@skip_for_grayskull("Requires wormhole_b0 to run")
 @pytest.mark.parametrize(
     "mesh_device",
     [
@@ -49,7 +46,6 @@ def test_llama_embedding(max_seq_len, batch_size, mesh_device, reset_seeds, ensu
     model_args.n_layers = 1
 
     state_dict = model_args.load_state_dict()
-    tokenizer = Tokenizer(model_args.tokenizer_path)
 
     reference_emb = HostEmbedding(model_args)
     if model_args.is_vision():
@@ -67,7 +63,9 @@ def test_llama_embedding(max_seq_len, batch_size, mesh_device, reset_seeds, ensu
     )
 
     prompts = ["Joy"] * 32
-    pt_input = torch.tensor([tokenizer.encode(prompt, bos=False, eos=False) for prompt in prompts])
+    pt_input = torch.tensor(
+        [model_args.encode_prompt(prompt, instruct=False, add_special_tokens=False) for prompt in prompts]
+    )
     reference_output = reference_emb(pt_input)
     logger.info(f"reference_output: {reference_output.shape}")
 

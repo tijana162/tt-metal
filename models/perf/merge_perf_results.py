@@ -1,27 +1,14 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
-from models.perf.perf_utils import check_perf_results, merge_perf_files, today
+"""Re-export shim. Implementation lives in tt_py_test_utils_common.perf.merge_perf_results."""
 
-expected_cols = [
-    "Model",
-    "Setting",
-    "Batch",
-    "First Run (sec)",
-    "Second Run (sec)",
-    "Compile Time (sec)",
-    "Expected Compile Time (sec)",
-    "Inference Time (sec)",
-    "Expected Inference Time (sec)",
-    "Throughput (Batch*inf/sec)",
-    "Inference Time CPU (sec)",
-    "Throughput CPU (Batch*inf/sec)",
-]
+import sys
 
-check_cols = ["Inference Time (sec)"]
+from tt_py_test_utils_common.perf import merge_perf_results as _impl
 
 if __name__ == "__main__":
-    fname = f"Models_Perf_{today}.csv"
-    merge_perf_files(fname, "perf", expected_cols)
-    check_perf_results(fname, expected_cols, check_cols)
+    raise SystemExit(_impl.main())
+
+sys.modules[__name__] = _impl

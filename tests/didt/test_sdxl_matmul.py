@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 import os
@@ -6,52 +6,22 @@ from loguru import logger
 import pytest
 import torch
 
-from tests.didt.op_test_base import OpTestBase, get_blackhole_grid_size
+from tests.didt.didt_chip import pick_submesh
+from tests.didt.op_test_base import OpTestBase, OpParameter, get_mesh_grid_size
 import ttnn
-from models.utility_functions import skip_for_blackhole, is_blackhole, skip_for_wormhole_b0
+from models.common.utility_functions import skip_for_blackhole, is_blackhole, skip_for_wormhole_b0
+
+NUM_DEVICES = ttnn.distributed.get_num_devices()
+MESH_X = NUM_DEVICES if NUM_DEVICES <= 8 else 8
+MESH_Y = 1 if NUM_DEVICES <= 8 else int(NUM_DEVICES / MESH_X)
 
 
 class SdxlMmTest(OpTestBase):
-    def __init__(
-        self,
-        mesh_device,
-        in0_shape,
-        in1_shape,
-        in0_mem_config,
-        in1_mem_config,
-        out_mem_config,
-        in0_dtype,
-        in1_dtype,
-        out_dtype,
-        in0_layout,
-        in1_layout,
-        program_config,
-        compute_config,
-        loop_count=1000,
-        determinism_check_enabled=False,
-        determinism_check_interval=False,
-    ):
-        super().__init__(
-            mesh_device,
-            in0_shape,
-            in1_shape,
-            in0_mem_config,
-            in1_mem_config,
-            out_mem_config,
-            in0_dtype,
-            in1_dtype,
-            out_dtype,
-            in0_layout,
-            in1_layout,
-            program_config,
-            compute_config,
-            loop_count,
-            determinism_check_enabled,
-            determinism_check_interval,
-        )
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
 
     def deallocate_activations(self):
-        if self.in0_mem_config != ttnn.DRAM_MEMORY_CONFIG:
+        if self.activation.mem_config != ttnn.DRAM_MEMORY_CONFIG:
             self.activations.deallocate(True)
 
 
@@ -160,6 +130,7 @@ mm_test_cases = [
         pytest.param(2, id="2chips"),
         pytest.param(8, id="8chips"),
         pytest.param((8, 4), id="galaxy"),
+        pytest.param((MESH_X, MESH_Y), id="all"),  # run on all available devices
     ],
     indirect=["mesh_device"],
 )
@@ -168,16 +139,9 @@ def test_sdxl_matmul(
     didt_workload_iterations,
     determinism_check_interval,
     test_config,
-    grid_size=(8, 8),
 ):
-    if is_blackhole() and mesh_device.get_num_devices() > 1:
-        pytest.skip("Multi-chip Blackhole has not been tested")
-
     # Initialize input configurations
-    if is_blackhole():
-        compute_grid = get_blackhole_grid_size(mesh_device)
-    else:
-        compute_grid = ttnn.CoreCoord(grid_size[0], grid_size[1])
+    compute_grid = get_mesh_grid_size(mesh_device)
     logger.info(f"Running on {compute_grid} cores")
 
     in0_shape = [1, 1, test_config["M"], test_config["K"]]
@@ -225,28 +189,27 @@ def test_sdxl_matmul(
 
     sdxl_matmul_test = SdxlMmTest(
         mesh_device,
-        in0_shape=in0_shape,
-        in1_shape=in1_shape,
-        in0_mem_config=in0_mem_config,
-        in1_mem_config=in1_mem_config,
+        OpParameter(in0_shape, ttnn.DataType.BFLOAT16, ttnn.TILE_LAYOUT, in0_mem_config),  # activations
+        [
+            OpParameter(in1_shape, ttnn.DataType.BFLOAT8_B, ttnn.TILE_LAYOUT, in1_mem_config),  # inputs
+        ],
         out_mem_config=out_mem_config,
-        in0_dtype=ttnn.DataType.BFLOAT16,
-        in1_dtype=ttnn.DataType.BFLOAT8_B,
         out_dtype=ttnn.DataType.BFLOAT16,
-        in0_layout=ttnn.TILE_LAYOUT,
-        in1_layout=ttnn.TILE_LAYOUT,
         program_config=program_config,
         compute_config=compute_config,
         loop_count=didt_workload_iterations,
-        determinism_check_enabled=True if determinism_check_interval > 0 else False,
+        determinism_check_enabled=determinism_check_interval > 0,
         determinism_check_interval=determinism_check_interval,
     )
 
     # Run test
+    # ND core attribution (matmul 2D factory): core (x, y) computes and writes output block (by = y, bx = x)
+    sdxl_matmul_test.nd_core_block = (32 * per_core_M, 32 * per_core_N)
+    sdxl_matmul_test.nd_core_grid_size = (compute_grid.x, compute_grid.y)
+
     sdxl_matmul_test.run_op_test()
 
 
-@skip_for_blackhole("Multi-chip Blackhole has not been tested")
 @pytest.mark.parametrize("test_config", mm_test_cases, ids=[c["id"] for c in mm_test_cases])
 @pytest.mark.parametrize("logical_chip_id", range(32), ids=[f"logical_chip_{i}_" for i in range(32)])
 @pytest.mark.parametrize(
@@ -268,8 +231,9 @@ def test_specific_chip_sdxl_matmul(
 ):
     assert len(mesh_device.get_device_ids()) > logical_chip_id, "Not enough devices!"
 
+    chip = pick_submesh(mesh_device.create_submeshes(ttnn.MeshShape((1, 1))), logical_chip_id)
     test_sdxl_matmul(
-        mesh_device.get_device(logical_chip_id),
+        chip,
         didt_workload_iterations,
         determinism_check_interval,
         test_config,
@@ -301,11 +265,6 @@ def test_specific_board_sdxl_matmul(
 @skip_for_blackhole("Use test_blackhole_grid_size_ff1_matmul for blackhole!")
 @pytest.mark.parametrize("test_config", mm_test_cases, ids=[c["id"] for c in mm_test_cases])
 @pytest.mark.parametrize(
-    "grid_size",
-    [(i, 8) for i in range(1, 9)] + [(8, i) for i in range(1, 8)],
-    ids=[f"{i}x8" for i in range(1, 9)] + [f"8x{i}" for i in range(1, 8)],  # 1x8, 2x8 ... 8x1, 8x2...
-)
-@pytest.mark.parametrize(
     "mesh_device",
     [
         pytest.param(1, id="1chips"),
@@ -315,27 +274,18 @@ def test_specific_board_sdxl_matmul(
     ],
     indirect=["mesh_device"],
 )
-def test_grid_size_sdxl_matmul(
-    mesh_device, grid_size, didt_workload_iterations, determinism_check_interval, test_config
-):
+def test_grid_size_sdxl_matmul(mesh_device, didt_workload_iterations, determinism_check_interval, test_config):
     test_sdxl_matmul(
         mesh_device,
         didt_workload_iterations,
         determinism_check_interval,
         test_config,
-        grid_size=grid_size,
     )
 
 
 @skip_for_blackhole("Blackhole has not been tested, see #25544")
 @skip_for_wormhole_b0("Use test_grid_size_ff1_matmul for blackhole!")
 @pytest.mark.parametrize("test_config", mm_test_cases, ids=[c["id"] for c in mm_test_cases])
-@pytest.mark.parametrize(
-    "grid_size",
-    [(i, 10) for i in range(1, 14)] + [(13, i) for i in range(1, 10)],
-    ids=[f"{i}x10" for i in range(1, 14)]
-    + [f"13x{i}" for i in range(1, 10)],  # 1x10, 2x10 ..., 13x10, 13x1, 13x2, 13x9
-)
 @pytest.mark.parametrize(
     "mesh_device",
     [
@@ -347,12 +297,11 @@ def test_grid_size_sdxl_matmul(
     indirect=["mesh_device"],
 )
 def test_blackhole_grid_size_sdxl_matmul(
-    mesh_device, grid_size, didt_workload_iterations, determinism_check_interval, test_config
+    mesh_device, didt_workload_iterations, determinism_check_interval, test_config
 ):
     test_sdxl_matmul(
         mesh_device,
         didt_workload_iterations,
         determinism_check_interval,
         test_config,
-        grid_size=grid_size,
     )

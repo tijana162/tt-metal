@@ -1,52 +1,73 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
-//
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <string>
+#include "prod_nc_device_operation.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
-#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/util.hpp>
-#include <tt-metalium/host_api.hpp>
-#include "ttnn/operation.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
-namespace tt {
-using namespace constants;
-namespace operations {
+#include <filesystem>
 
-namespace primary {
+namespace ttnn::prim {
 
-tt::tt_metal::operation::ProgramWithCallbacks prod_nc_format(
-    const tt::tt_metal::Tensor& input, const tt::tt_metal::Tensor& output, int64_t dim) {
+using namespace tt;
+using namespace tt::tt_metal;
+namespace m2 = tt::tt_metal;
+using ttnn::device_operation::ProgramArtifacts;
+
+ProgramArtifacts ProdNcDeviceOperation::ProdNcProgramFactory::create_program_artifacts(
+    const ProdNcParams& operation_attributes, const ProdNcInputs& tensor_args, Tensor& /*tensor_return_value*/) {
+    const auto& input = tensor_args.input.mesh_tensor();
+    const auto& output = tensor_args.output.mesh_tensor();
+    const int64_t dim = operation_attributes.dim;
+
     TT_FATAL(dim == 0 || dim == 1, "Dimension ({}) must be either 0 or 1", dim);
 
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Device Setup
-    ////////////////////////////////////////////////////////////////////////////
-    auto* device = input.device();
-    auto program = tt::tt_metal::Program();
+    auto* device = tensor_args.input.device();
+    const auto arch = device->arch();
+
+    // Metal 2.0 named resource handles for the prod_nc ProgramSpec.
+    const m2::DFBSpecName INPUT_DFB{"input"};    // legacy c_0
+    const m2::DFBSpecName OUTPUT_DFB{"output"};  // legacy c_3
+    const m2::TensorParamName INPUT{"input"};
+    const m2::TensorParamName OUTPUT{"output"};
+    const m2::KernelSpecName READER{"reader"};
+    const m2::KernelSpecName WRITER{"writer"};
+    const m2::KernelSpecName COMPUTE_G1{"compute_g1"};
+    const m2::KernelSpecName COMPUTE_G2{"compute_g2"};
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
     ////////////////////////////////////////////////////////////////////////////
-    const auto cb_data_format = datatype_to_dataformat_converter(output.dtype());
+    const auto in_cb_data_format = datatype_to_dataformat_converter(input.dtype());
+    const auto out_cb_data_format = datatype_to_dataformat_converter(output.dtype());
+    const uint32_t in_single_tile_size = tile_size(in_cb_data_format);
+    const uint32_t out_single_tile_size = tile_size(out_cb_data_format);
 
     const auto& input_shape = input.padded_shape();
+    const uint32_t tile_height = input.tensor_spec().tile().get_height();
+    const uint32_t tile_width = input.tensor_spec().tile().get_width();
+    const uint32_t tile_hw = input.tensor_spec().tile().get_tile_hw();
 
-    const auto N = input_shape[0];
+    [[maybe_unused]] const auto N = input_shape[0];
     const auto C = input_shape[1];
-    const auto Ht = input_shape[2] / TILE_HEIGHT;
-    const auto Wt = input_shape[3] / TILE_WIDTH;
-    const auto HtWt = Ht * Wt;
-    const auto CHtWt = C * Ht * Wt;
-    const auto num_reduce_input_tile = input_shape[dim];
-    const auto input_tile_offset = (dim == 0) ? (CHtWt) : (HtWt);
-    const auto num_output_tiles = output.physical_volume() / TILE_HW;
+    const auto Ht = input_shape[2] / tile_height;
+    const auto Wt = input_shape[3] / tile_width;
+    TT_FATAL(Ht != 0 && Wt != 0, "Height and width in tiles must be non-zero (Ht={}, Wt={})", Ht, Wt);
 
-    log_debug(LogTest, "N {} C {} Ht {} Wt {}", N, C, Ht, Wt);
+    const uint32_t HtWt = Ht * Wt;
+    const uint32_t CHtWt = C * Ht * Wt;
+    const uint32_t num_reduce_input_tile = input_shape[dim];
+    const uint32_t input_tile_offset = (dim == 0) ? CHtWt : HtWt;
+    const uint32_t num_output_tiles = output.physical_volume() / tile_hw;
+
+    log_debug(tt::LogOp, "N {} C {} Ht {} Wt {}", N, C, Ht, Wt);
     log_debug(
-        LogTest,
+        tt::LogOp,
         "dim {} num_reduce_input_tile {} input_tile_offset {}, num_output_tiles {}",
         dim,
         num_reduce_input_tile,
@@ -58,11 +79,8 @@ tt::tt_metal::operation::ProgramWithCallbacks prod_nc_format(
     ////////////////////////////////////////////////////////////////////////////
     auto grid = device->compute_with_storage_grid_size();
     const auto num_cores_y = grid.y;
+    TT_FATAL(num_cores_y != 0, "Compute grid y-dimension must be non-zero");
 
-    const uint32_t in0_t = 2;        // input
-    const uint32_t in1_t = 1;        // zero
-    const uint32_t intermed0_t = 1;  // accumulated sum
-    const uint32_t out0_t = 2;       // output
     const auto
         [num_cores_to_be_used,
          all_cores,
@@ -71,69 +89,119 @@ tt::tt_metal::operation::ProgramWithCallbacks prod_nc_format(
          num_cols_per_core_group_1,
          num_cols_per_core_group_2] = tt::tt_metal::split_work_to_cores(grid, num_output_tiles);
 
-    ////////////////////////////////////////////////////////////////////////////
-    //                         CircularBuffer Setup
-    ////////////////////////////////////////////////////////////////////////////
-    ttnn::operations::CreateCircularBuffer(
-        program,
-        all_cores,
-        cb_data_format,
-        {
-            {CBIndex::c_0, in0_t},        // input
-            {CBIndex::c_1, in1_t},        // zero
-            {CBIndex::c_2, intermed0_t},  // accumulated sum
-            {CBIndex::c_3, out0_t},       // output
-        });
+    validate_reduce_op_program_grid("Prod_nc", all_cores, grid, nullptr, true, {{&tensor_args.output, "output"}});
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      DataMovementKernel SetUp
+    //                         Dataflow buffers (legacy c_0 / c_3)
     ////////////////////////////////////////////////////////////////////////////
-
-    tt_metal::Buffer* input_buffer_type = input.buffer();
-    bool input_is_dram = input_buffer_type->buffer_type() == tt_metal::BufferType::DRAM;
-    std::vector<uint32_t> reader_compile_time_args = {(std::uint32_t)input_is_dram, static_cast<uint32_t>(dim)};
-
-    tt_metal::Buffer* output_buffer_type = output.buffer();
-    constexpr uint32_t cb_id_out = CBIndex::c_3;
-    bool output_is_dram = output_buffer_type->buffer_type() == tt_metal::BufferType::DRAM;
-    std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)cb_id_out, (std::uint32_t)output_is_dram};
-
-    const auto reader_kernel_file =
-        "ttnn/cpp/ttnn/operations/reduction/prod/device/kernels/dataflow/reader_prod_nc.cpp";
-    const auto writer_kernel_file =
-        "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp";
-    const auto reader_kernel_id =
-        ttnn::operations::CreateReadKernel(program, reader_kernel_file, all_cores, reader_compile_time_args);
-    const auto writer_kernel_id =
-        ttnn::operations::CreateWriteKernel(program, writer_kernel_file, all_cores, writer_compile_time_args);
+    constexpr uint32_t in0_t = 2;   // input
+    constexpr uint32_t out0_t = 2;  // output
+    m2::DataflowBufferSpec input_dfb{
+        .unique_id = INPUT_DFB,
+        .entry_size = in_single_tile_size,
+        .num_entries = in0_t,
+        .data_format_metadata = in_cb_data_format,
+    };
+    m2::DataflowBufferSpec output_dfb{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = out_single_tile_size,
+        .num_entries = out0_t,
+        .data_format_metadata = out_cb_data_format,
+    };
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      ComputeKernel SetUp
+    //                      Compute hardware config (Style B)
     ////////////////////////////////////////////////////////////////////////////
-    const std::vector<uint32_t> compute_args_group_1{num_cols_per_core_group_1};
-    std::map<std::string, std::string> compute_defines;
+    // Enabling fp32 DEST accumulation for bf16 output forces the Wormhole HiFi3
+    // workaround below, which adversely affects the accuracy of the reduction.
+    const bool fp32_dest_acc_en = output.dtype() != DataType::BFLOAT16;
+    // On Wormhole B0, HiFi4 must not be combined with fp32_dest_acc_en due to a hardware bug
+    // (see tenstorrent/tt-metal#38306); drop to HiFi3 only on that arch. Other architectures keep HiFi4.
+    const bool needs_wh_fp32_workaround = fp32_dest_acc_en && arch == tt::ARCH::WORMHOLE_B0;
+    const auto math_fidelity = needs_wh_fp32_workaround ? MathFidelity::HiFi3 : MathFidelity::HiFi4;
 
-    const auto compute_kernel_file = "ttnn/cpp/ttnn/operations/reduction/prod/device/kernels/compute/prod_nc.cpp";
-    const auto compute_kernel_1_id = ttnn::operations::CreateComputeKernel(
-        program, compute_kernel_file, {core_group_1, num_cols_per_core_group_1, compute_args_group_1}, compute_defines);
-
-    std::optional<tt::tt_metal::KernelHandle> compute_kernel_2_id = std::nullopt;
-    if (!core_group_2.ranges().empty()) {
-        const std::vector<uint32_t> compute_args_group_2{num_cols_per_core_group_2};
-        compute_kernel_2_id = ttnn::operations::CreateComputeKernel(
-            program,
-            compute_kernel_file,
-            {core_group_2, num_cols_per_core_group_2, compute_args_group_2},
-            compute_defines);
+    m2::ComputeHardwareConfig compute_hw{
+        .fpu_math_fidelity = math_fidelity,
+        // legacy math_approx_mode unset (default false) -> sfpu_precision_mode default (Precise)
+        .enable_32_bit_dest = fp32_dest_acc_en,
+        .double_buffer_dest = true,  // legacy dst_full_sync_en = false -> !false
+    };
+    // Compute consumes INPUT_DFB; with enable_32_bit_dest an explicit unpack mode is required for a
+    // Float32-formatted consumed DFB. Legacy set no unpack_to_dest_mode (default -> UnpackToSrc).
+    if (in_cb_data_format == DataFormat::Float32) {
+        compute_hw.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToSrc});
     }
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      RuntimeArgs SetUp
+    //                         Kernels
     ////////////////////////////////////////////////////////////////////////////
-    for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
+    m2::KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            std::filesystem::path{"ttnn/cpp/ttnn/operations/reduction/prod/device/kernels/dataflow/reader_prod_nc.cpp"},
+        .dfb_bindings = {m2::DFBBinding{
+            .dfb_spec_name = INPUT_DFB, .accessor_name = "in", .endpoint_type = m2::DFBEndpointType::PRODUCER}},
+        .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
+        .compile_time_args = {{"dim", static_cast<uint32_t>(dim)}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"num_input_tiles", "num_output_tiles", "input_tile_offset", "start_id", "HtWt", "CHtWt"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-        uint32_t num_tiles_per_core;
+    m2::KernelSpec writer{
+        .unique_id = WRITER,
+        .source = std::filesystem::path{"ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                                        "writer_unary_interleaved_start_id_metal2.cpp"},
+        .dfb_bindings = {m2::DFBBinding{
+            .dfb_spec_name = OUTPUT_DFB, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER}},
+        .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+
+    // One compute KernelSpec per legacy compute KernelDescriptor (per core group), preserving the
+    // work-split multiplicity over disjoint node sets.
+    auto make_compute = [&](const m2::KernelSpecName& unique_id) {
+        return m2::KernelSpec{
+            .unique_id = unique_id,
+            .source =
+                std::filesystem::path{"ttnn/cpp/ttnn/operations/reduction/prod/device/kernels/compute/prod_nc.cpp"},
+            // Match the legacy build: ComputeConfig defaults compute kernels to -O3 (Metal 2.0 defaults to -O2).
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {m2::DFBBinding{
+                     .dfb_spec_name = INPUT_DFB, .accessor_name = "in", .endpoint_type = m2::DFBEndpointType::CONSUMER},
+                 m2::DFBBinding{
+                     .dfb_spec_name = OUTPUT_DFB,
+                     .accessor_name = "out",
+                     .endpoint_type = m2::DFBEndpointType::PRODUCER}},
+            .runtime_arg_schema = {.runtime_arg_names = {"num_input_tiles", "num_output_tiles"}},
+            .hw_config = compute_hw,
+        };
+    };
+    m2::KernelSpec compute_g1 = make_compute(COMPUTE_G1);
+    const bool group_2_present = !core_group_2.ranges().empty();
+    m2::KernelSpec compute_g2 = group_2_present ? make_compute(COMPUTE_G2) : m2::KernelSpec{};
+
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Tensor parameters
+    ////////////////////////////////////////////////////////////////////////////
+    m2::TensorParameter input_param{.unique_id = INPUT, .spec = input.tensor_spec()};
+    m2::TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec()};
+
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Per-node runtime args (node-first loop, transposed by the helper)
+    ////////////////////////////////////////////////////////////////////////////
+    m2::KernelRunArgs reader_run{.kernel = READER};
+    m2::KernelRunArgs writer_run{.kernel = WRITER};
+    m2::KernelRunArgs compute_run_g1{.kernel = COMPUTE_G1};
+    m2::KernelRunArgs compute_run_g2{.kernel = COMPUTE_G2};
+
+    for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
+        m2::NodeCoord core = {i / num_cores_y, i % num_cores_y};
+
+        uint32_t num_tiles_per_core = 0;
         if (core_group_1.contains(core)) {
             num_tiles_per_core = num_cols_per_core_group_1;
         } else if (core_group_2.contains(core)) {
@@ -142,65 +210,74 @@ tt::tt_metal::operation::ProgramWithCallbacks prod_nc_format(
             TT_THROW("Core not in specified core ranges.");
         }
 
-        SetRuntimeArgs(
-            program,
-            reader_kernel_id,
+        m2::AddRuntimeArgsForNode(
+            reader_run.runtime_arg_values,
             core,
-            {input.buffer()->address(),
-             num_reduce_input_tile,
-             num_tiles_per_core,
-             input_tile_offset,
-             tile_offset,
-             static_cast<uint32_t>(ttnn::operations::is_dram(input)),
-             HtWt,
-             CHtWt,
-             static_cast<uint32_t>(dim)});
+            {{"num_input_tiles", num_reduce_input_tile},
+             {"num_output_tiles", num_tiles_per_core},
+             {"input_tile_offset", input_tile_offset},
+             {"start_id", tile_offset},
+             {"HtWt", HtWt},
+             {"CHtWt", CHtWt}});
 
-        SetRuntimeArgs(
-            program,
-            writer_kernel_id,
-            core,
-            {output.buffer()->address(),
-             num_tiles_per_core,
-             tile_offset,
-             static_cast<uint32_t>(ttnn::operations::is_dram(output))});
+        m2::AddRuntimeArgsForNode(
+            writer_run.runtime_arg_values, core, {{"num_pages", num_tiles_per_core}, {"start_id", tile_offset}});
 
         if (core_group_1.contains(core)) {
-            SetRuntimeArgs(program, compute_kernel_1_id, core, {num_reduce_input_tile, num_tiles_per_core});
+            m2::AddRuntimeArgsForNode(
+                compute_run_g1.runtime_arg_values,
+                core,
+                {{"num_input_tiles", num_reduce_input_tile}, {"num_output_tiles", num_tiles_per_core}});
         } else if (core_group_2.contains(core)) {
-            TT_FATAL(compute_kernel_2_id.has_value(), "compute_kernel_2_id needs to have a value");
-            SetRuntimeArgs(program, compute_kernel_2_id.value(), core, {num_reduce_input_tile, num_tiles_per_core});
+            TT_FATAL(group_2_present, "compute_g2 needs to be present");
+            m2::AddRuntimeArgsForNode(
+                compute_run_g2.runtime_arg_values,
+                core,
+                {{"num_input_tiles", num_reduce_input_tile}, {"num_output_tiles", num_tiles_per_core}});
         } else {
             TT_THROW("Core not in specified core ranges.");
         }
         tile_offset += num_tiles_per_core;
     }
 
-    auto override_runtime_arguments_callback = [reader_kernel_id, writer_kernel_id, num_cores_to_be_used, num_cores_y](
-                                                   const void* operation,
-                                                   const tt::tt_metal::Program& program,
-                                                   const std::vector<tt::tt_metal::Tensor>& input_tensors,
-                                                   const std::vector<std::optional<const tt::tt_metal::Tensor>>&,
-                                                   const std::vector<tt::tt_metal::Tensor>& output_tensors) {
-        const auto* input_buffer = input_tensors.at(0).buffer();
-        const auto* output_buffer = input_tensors.at(1).buffer();
-        for (uint32_t i = 0; i < num_cores_to_be_used; ++i) {
-            CoreCoord core = {i / num_cores_y, i % num_cores_y};
-            {
-                auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-                runtime_args[0] = input_buffer->address();
-            }
-
-            {
-                auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
-                runtime_args[0] = output_buffer->address();
-            }
-        }
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Assemble spec + run args
+    ////////////////////////////////////////////////////////////////////////////
+    m2::ProgramSpec spec{
+        .name = "prod_nc",
+        .kernels = {reader, writer, compute_g1},
+        .dataflow_buffers = {input_dfb, output_dfb},
+        .tensor_parameters = {input_param, output_param},
+        .work_units = {m2::WorkUnitSpec{
+            .name = "prod_nc_g1", .kernels = {READER, WRITER, COMPUTE_G1}, .target_nodes = core_group_1}},
     };
 
-    return {.program = std::move(program), .override_runtime_arguments_callback = override_runtime_arguments_callback};
+    m2::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {reader_run, writer_run, compute_run_g1};
+    run_args.tensor_args = {
+        {INPUT, m2::TensorArgument{input}},
+        {OUTPUT, m2::TensorArgument{output}},
+    };
+
+    if (group_2_present) {
+        spec.kernels.push_back(compute_g2);
+        spec.work_units.push_back(m2::WorkUnitSpec{
+            .name = "prod_nc_g2", .kernels = {READER, WRITER, COMPUTE_G2}, .target_nodes = core_group_2});
+        run_args.kernel_run_args.push_back(compute_run_g2);
+    }
+
+    return ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-}  // namespace primary
-}  // namespace operations
-}  // namespace tt
+ttnn::command_list::CmdListBindings ProdNcDeviceOperation::ProdNcProgramFactory::map_cmd_list_parameters(
+    const ProdNcDeviceOperation::operation_attributes_t&,
+    const ProdNcDeviceOperation::tensor_args_t&,
+    const tt::tt_metal::ProgramSpec& spec,
+    const tt::tt_metal::ProgramRunArgs& run_params) {
+    ttnn::command_list::CmdListBinder binder{spec, run_params};
+    binder.tensor(/*invoke_name=*/"input_tensor", /*program_spec_param_name=*/tt::tt_metal::TensorParamName{"input"});
+    binder.tensor(/*invoke_name=*/"output_tensor", /*program_spec_param_name=*/tt::tt_metal::TensorParamName{"output"});
+    return binder.finish();
+}
+
+}  // namespace ttnn::prim

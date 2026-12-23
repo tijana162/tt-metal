@@ -1,40 +1,34 @@
 
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 #include "mesh_trace.hpp"
 
-#include <boost/move/utility_core.hpp>
-#include <mesh_command_queue.hpp>
-#include <mesh_coord.hpp>
-#include <stdint.h>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <cstdint>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <functional>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
-#include "allocator_types.hpp"
-#include "assert.hpp"
-#include "buffer.hpp"
-#include "buffer_types.hpp"
-#include "device.hpp"
-#include "hal.hpp"
-#include "hal_types.hpp"
-#include "math.hpp"
-#include "mesh_buffer.hpp"
-#include "mesh_device.hpp"
-#include "mesh_trace_id.hpp"
-#include "dispatch/system_memory_manager.hpp"
-#include "trace/trace_buffer.hpp"
-#include "tt_metal/impl/dispatch/device_command.hpp"
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/experimental/allocation_context.hpp>
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/memory/buffer/mesh_buffer.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
+#include "tt-metalium/vocabulary/mesh_trace_id.hpp"
 #include "tt_metal/impl/trace/dispatch.hpp"
+#include "impl/allocator/allocator.hpp"
+#include <distributed/mesh_device_impl.hpp>
 
 namespace tt::tt_metal::distributed {
 
@@ -43,115 +37,16 @@ MeshTraceId MeshTrace::next_id() {
     return MeshTraceId(global_trace_id++);
 }
 
-void MeshTraceDescriptor::assemble_dispatch_commands(
-    MeshDevice* mesh_device, const std::vector<MeshTraceStagingMetadata>& mesh_trace_md) {
-    auto& trace_data = this->ordered_trace_data;
-    // Track the trace region size per device range
-    // The size of the allocated trace buffer will be the max
-    // across all regions
-    std::unordered_map<MeshCoordinateRange, uint32_t> trace_sizes;
-
-    for (auto& trace_md : mesh_trace_md) {
-        auto& sysmem_mgr_coord = trace_md.sysmem_manager_coord;
-        auto& sysmem_manager = mesh_device->get_device(sysmem_mgr_coord)->sysmem_manager();
-        auto trace_data_word_offset = trace_md.offset / sizeof(uint32_t);
-        auto trace_data_size_words = trace_md.size / sizeof(uint32_t);
-        auto& bypass_data = sysmem_manager.get_bypass_data();
-        bool intersection_found = false;
-
-        std::vector<MeshTraceData> intermed_trace_data = {};
-        std::vector<uint32_t> program_cmds_vector(
-            std::make_move_iterator(bypass_data.begin() + trace_data_word_offset),
-            std::make_move_iterator(bypass_data.begin() + trace_data_word_offset + trace_data_size_words));
-        std::vector<MeshCoordinateRange> device_ranges_to_invalidate;
-        for (auto& program : trace_data) {
-            if (program.device_range.intersects(trace_md.device_range)) {
-                // The current program intersects with a program that was previously
-                // placed on the Mesh.
-                intersection_found = true;
-                auto intersection = *program.device_range.intersection(trace_md.device_range);
-                if (intersection == program.device_range) {
-                    // Intersection matches the originally placed program.
-                    program.data.insert(
-                        program.data.end(),
-                        std::make_move_iterator(program_cmds_vector.begin()),
-                        std::make_move_iterator(program_cmds_vector.end()));
-                    // Update size of intersection
-                    trace_sizes[intersection] += trace_md.size;
-                } else {
-                    // Intersection is a subset of the originally placed program.
-                    auto complement = subtract(program.device_range, intersection);
-                    for (const auto& complement_range : complement.ranges()) {
-                        intermed_trace_data.push_back(MeshTraceData{complement_range, program.data});
-                        // Trace region size of complement doesn't change
-                        trace_sizes[complement_range] = trace_sizes[program.device_range];
-                    }
-                    intermed_trace_data.push_back(MeshTraceData{intersection, program.data});
-                    // Update size of intersection
-                    trace_sizes[intersection] = trace_sizes[program.device_range] + trace_md.size;
-                    auto& intersection_data = intermed_trace_data.back().data;
-                    intersection_data.insert(
-                        intersection_data.end(),
-                        std::make_move_iterator(program_cmds_vector.begin()),
-                        std::make_move_iterator(program_cmds_vector.end()));
-                    device_ranges_to_invalidate.push_back(program.device_range);
-                }
-            }
-        }
-        if (intermed_trace_data.size()) {
-            // Invalidate programs with partial intersections with current programs.
-            for (auto& program : trace_data) {
-                if (std::find(
-                        device_ranges_to_invalidate.begin(), device_ranges_to_invalidate.end(), program.device_range) ==
-                    device_ranges_to_invalidate.end()) {
-                    intermed_trace_data.push_back(std::move(program));
-                } else {
-                    // Clear trace size of invalid range
-                    trace_sizes.erase(trace_sizes.find(program.device_range));
-                }
-            }
-            trace_data = intermed_trace_data;
-        }
-        if (not intersection_found) {
-            // Intersection not found, place program on Mesh.
-            trace_data.push_back(MeshTraceData{trace_md.device_range, std::move(program_cmds_vector)});
-            trace_sizes[trace_md.device_range] = trace_md.size;
-        }
-    }
-    uint32_t max_trace_size = 0;
-    for (const auto& size_per_range : trace_sizes) {
-        max_trace_size = std::max(size_per_range.second, max_trace_size);
-    }
-    this->total_trace_size = max_trace_size;
-    MeshCoordinateRange bcast_device_range(mesh_device->shape());
-    std::vector<uint32_t> exec_buf_end = {};
-
-    DeviceCommand command_sequence(MetalContext::instance().hal().get_alignment(HalMemType::HOST));
-    command_sequence.add_prefetch_exec_buf_end();
-
-    exec_buf_end.reserve(command_sequence.size_bytes() / sizeof(uint32_t));
-    for (int i = 0; i < command_sequence.size_bytes() / sizeof(uint32_t); i++) {
-        exec_buf_end.push_back(((uint32_t*)command_sequence.data())[i]);
-    }
-
-    for (auto& program : trace_data) {
-        if (program.device_range.intersects(bcast_device_range)) {
-            program.data.insert(program.data.end(), exec_buf_end.begin(), exec_buf_end.end());
-        }
-    }
-    this->total_trace_size += command_sequence.size_bytes();
-
-    this->sub_device_ids.reserve(this->descriptors.size());
-    for (const auto& [id, _] : this->descriptors) {
-        this->sub_device_ids.push_back(id);
-    }
-}
-
 std::shared_ptr<MeshTraceBuffer> MeshTrace::create_empty_mesh_trace_buffer() {
     return std::make_shared<MeshTraceBuffer>(std::make_shared<MeshTraceDescriptor>(), nullptr);
 }
 
-void MeshTrace::populate_mesh_buffer(MeshCommandQueue& mesh_cq, std::shared_ptr<MeshTraceBuffer>& trace_buffer) {
+void MeshTrace::populate_mesh_buffer(
+    MeshCommandQueue& mesh_cq,
+    std::shared_ptr<MeshTraceBuffer>& trace_buffer,
+    DeviceAddr dram_allocation_high_water_mark,
+    DeviceAddr dram_deletion_high_water_mark,
+    DeviceAddr max_live_trace_high_water_mark) {
     uint64_t unpadded_size = trace_buffer->desc->total_trace_size;
     size_t page_size = trace_dispatch::compute_interleaved_trace_buf_page_size(
         unpadded_size, mesh_cq.device()->allocator()->get_num_banks(BufferType::DRAM));
@@ -159,30 +54,102 @@ void MeshTrace::populate_mesh_buffer(MeshCommandQueue& mesh_cq, std::shared_ptr<
 
     const auto current_trace_buffers_size = mesh_cq.device()->get_trace_buffers_size();
     mesh_cq.device()->set_trace_buffers_size(current_trace_buffers_size + padded_size);
-    auto trace_region_size = mesh_cq.device()->allocator()->get_config().trace_region_size;
-    TT_FATAL(
-        mesh_cq.device()->get_trace_buffers_size() <= trace_region_size,
-        "Creating trace buffers of size {}B on MeshDevice {}, but only {}B is allocated for trace region.",
-        mesh_cq.device()->get_trace_buffers_size(),
-        mesh_cq.device()->id(),
-        trace_region_size);
+    auto trace_region_size = mesh_cq.device()->allocator_impl()->get_config().trace_region_size;
+
+    // When trace_region_size is 0, use dynamic allocation mode (allocate in DRAM, top-down)
+    BufferType buffer_type = BufferType::TRACE;
+    std::optional<bool> bottom_up = std::nullopt;
+
+    if (trace_region_size == 0) {
+        // Dynamic allocation mode: allocate trace buffer in DRAM (top-down)
+        buffer_type = BufferType::DRAM;
+        bottom_up = false;  // Top-down allocation
+    } else {
+        // Traditional mode: use dedicated trace region. trace_region_size is the TOTAL trace budget across all
+        // DRAM banks (see AllocatorImpl::init_one_bank_per_channel), matching get_trace_buffers_size(), which
+        // tracks the total interleaved size across all banks.
+        TT_FATAL(
+            mesh_cq.device()->get_trace_buffers_size() <= trace_region_size,
+            "Creating trace buffers of size {}B on MeshDevice {}, but only {}B is allocated for trace region.",
+            mesh_cq.device()->get_trace_buffers_size(),
+            mesh_cq.device()->id(),
+            trace_region_size);
+    }
 
     DeviceLocalBufferConfig device_local_trace_buf_config = {
         .page_size = page_size,
-        .buffer_type = BufferType::TRACE,
+        .buffer_type = buffer_type,
+        .bottom_up = bottom_up,
     };
 
     ReplicatedBufferConfig global_trace_buf_config = {
         .size = padded_size,
     };
 
-    trace_buffer->mesh_buffer =
-        MeshBuffer::create(global_trace_buf_config, device_local_trace_buf_config, mesh_cq.device());
+    // Trace storage is safe from every live trace: reserved BufferType::TRACE storage is disjoint from ordinary DRAM,
+    // and dynamic top-down BufferType::DRAM storage is checked against every live trace's high-water mark below. The
+    // "trace_storage" allocation context is explicitly recognized by the trace allocation tracker, which uses it to
+    // exclude both forms from unsafe-allocation accounting (and from the tracking-disabled warning).
+    {
+        auto trace_storage_context = tt::tt_metal::make_allocation_context_guard("trace_storage");
+        trace_buffer->mesh_buffer =
+            MeshBuffer::create(global_trace_buf_config, device_local_trace_buf_config, mesh_cq.device());
+    }
+
+    // In dynamic allocation mode, validate that the new trace buffer is outside the replay footprint of every live
+    // trace.
+    trace_buffer->dram_high_water_mark = std::max(dram_allocation_high_water_mark, dram_deletion_high_water_mark);
+    const DeviceAddr effective_high_water_mark = std::max({trace_buffer->dram_high_water_mark, max_live_trace_high_water_mark});
+    if (trace_region_size == 0 && effective_high_water_mark > 0) {
+        DeviceAddr trace_buffer_address = trace_buffer->mesh_buffer->address();
+        if (trace_buffer_address < effective_high_water_mark) {
+            // Determine which high water mark caused the overlap for a more specific error message
+            bool allocation_overlap =
+                dram_allocation_high_water_mark > 0 && trace_buffer_address < dram_allocation_high_water_mark;
+            bool deletion_overlap =
+                dram_deletion_high_water_mark > 0 && trace_buffer_address < dram_deletion_high_water_mark;
+
+            if (allocation_overlap && deletion_overlap) {
+                TT_FATAL(
+                    false,
+                    "Trace buffer at address {} overlaps with DRAM activity during trace capture. "
+                    "Allocation high water mark: {}, Deletion high water mark: {}. "
+                    "Reduce allocations during trace capture or set a non-zero trace_region_size.",
+                    trace_buffer_address,
+                    dram_allocation_high_water_mark,
+                    dram_deletion_high_water_mark);
+            } else if (deletion_overlap) {
+                TT_FATAL(
+                    false,
+                    "Trace buffer at address {} overlaps with buffers deallocated during trace capture "
+                    "(deletion high water mark: {}). "
+                    "Avoid deallocating DRAM buffers during trace capture or set a non-zero trace_region_size.",
+                    trace_buffer_address,
+                    dram_deletion_high_water_mark);
+            } else if (allocation_overlap) {
+                TT_FATAL(
+                    false,
+                    "Trace buffer at address {} overlaps with buffers allocated during trace capture "
+                    "(allocation high water mark: {}). "
+                    "Reduce allocations during trace capture or set a non-zero trace_region_size.",
+                    trace_buffer_address,
+                    dram_allocation_high_water_mark);
+            } else {
+                TT_FATAL(
+                    false,
+                    "Trace buffer at address {} overlaps with DRAM activity captured by another live trace "
+                    "(maximum live trace high water mark: {}). "
+                    "Release the existing trace before capturing this trace or set a non-zero trace_region_size.",
+                    trace_buffer_address,
+                    max_live_trace_high_water_mark);
+            }
+        }
+    }
 
     std::unordered_map<MeshCoordinateRange, uint32_t> write_offset_per_device_range = {};
     for (auto& mesh_trace_data : trace_buffer->desc->ordered_trace_data) {
         auto& device_range = mesh_trace_data.device_range;
-        if (write_offset_per_device_range.find(device_range) == write_offset_per_device_range.end()) {
+        if (!write_offset_per_device_range.contains(device_range)) {
             write_offset_per_device_range.insert({device_range, 0});
         }
         std::vector<uint32_t> write_data = mesh_trace_data.data;
@@ -194,9 +161,80 @@ void MeshTrace::populate_mesh_buffer(MeshCommandQueue& mesh_cq, std::shared_ptr<
         }
         auto write_region =
             BufferRegion(write_offset_per_device_range.at(device_range), write_data.size() * sizeof(uint32_t));
-        mesh_cq.enqueue_write_shard_to_sub_grid(
-            *(trace_buffer->mesh_buffer), write_data.data(), device_range, true, write_region);
+        if (mesh_trace_data.device_patches.empty()) {
+            mesh_cq.enqueue_write_shard_to_sub_grid(
+                *(trace_buffer->mesh_buffer), write_data.data(), device_range, true, write_region);
+        } else {
+            // Per-device runtime args: the stream goes to the whole range once; then each device gets only the pages
+            // that hold its own words, patched.
+            mesh_cq.enqueue_write_shard_to_sub_grid(
+                *(trace_buffer->mesh_buffer), write_data.data(), device_range, true, write_region);
+            const size_t page_words = page_size / sizeof(uint32_t);
+            std::vector<uint32_t> pages;
+            std::vector<uint32_t> run;
+            for (const auto& coord : device_range) {
+                if (!mesh_cq.device()->impl().is_local(coord)) {
+                    continue;
+                }
+                pages.clear();
+                for (const auto& patch : mesh_trace_data.device_patches) {
+                    if (patch.device != coord || patch.words.empty()) {
+                        continue;
+                    }
+                    TT_FATAL(
+                        patch.byte_offset % sizeof(uint32_t) == 0 &&
+                            patch.byte_offset + patch.words.size() * sizeof(uint32_t) <=
+                                mesh_trace_data.data.size() * sizeof(uint32_t),
+                        "Per-device runtime args trace patch out of bounds");
+                    const uint32_t first = patch.byte_offset / page_size;
+                    const uint32_t last = (patch.byte_offset + patch.words.size() * sizeof(uint32_t) - 1) / page_size;
+                    for (uint32_t page = first; page <= last; ++page) {
+                        pages.push_back(page);
+                    }
+                }
+                std::sort(pages.begin(), pages.end());
+                pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+                // Each run of consecutive pages is one write of the device's patched words.
+                for (size_t a = 0; a < pages.size();) {
+                    size_t b = a + 1;
+                    while (b < pages.size() && pages[b] == pages[b - 1] + 1) {
+                        ++b;
+                    }
+                    const size_t begin_word = pages[a] * page_words;
+                    const size_t end_word = (pages[b - 1] + 1) * page_words;
+                    run.assign(write_data.begin() + begin_word, write_data.begin() + end_word);
+                    for (const auto& patch : mesh_trace_data.device_patches) {
+                        if (patch.device != coord) {
+                            continue;
+                        }
+                        const size_t patch_word = patch.byte_offset / sizeof(uint32_t);
+                        for (size_t w = 0; w < patch.words.size(); ++w) {
+                            const size_t word = patch_word + w;
+                            if (word >= begin_word && word < end_word) {
+                                run[word - begin_word] = patch.words[w];
+                            }
+                        }
+                    }
+                    mesh_cq.enqueue_write_shard_to_sub_grid(
+                        *(trace_buffer->mesh_buffer),
+                        run.data(),
+                        MeshCoordinateRange(coord),
+                        true,
+                        BufferRegion(
+                            write_offset_per_device_range.at(device_range) + begin_word * sizeof(uint32_t),
+                            run.size() * sizeof(uint32_t)));
+                    a = b;
+                }
+            }
+        }
         write_offset_per_device_range.at(device_range) += mesh_trace_data.data.size() * sizeof(uint32_t);
+    }
+}
+
+MeshTraceBuffer::~MeshTraceBuffer() {
+    if (this->mesh_buffer && this->mesh_buffer->is_allocated() && this->mesh_buffer->device()) {
+        auto current_trace_buffers_size = this->mesh_buffer->device()->get_trace_buffers_size();
+        this->mesh_buffer->device()->set_trace_buffers_size(current_trace_buffers_size - this->mesh_buffer->size());
     }
 }
 

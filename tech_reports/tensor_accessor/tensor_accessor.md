@@ -2,7 +2,7 @@
 
 ## Overview
 
-The [TensorAccessor](../../tt_metal/hw/inc/accessor/tensor_accessor.h) is a utility for efficiently accessing all tensors distributed across multiple memory banks. It provides an abstraction that handles the mapping from logical tensor indices to physical memory locations.
+The [TensorAccessor](../../tt_metal/hw/inc/api/tensor/tensor_accessor.h) is a utility for efficiently accessing all tensors distributed across multiple memory banks. It provides an abstraction that handles the mapping from logical tensor indices to physical memory locations.
 
 The main thing to keep in mind when working with it is that developer can choose which arguments of accessor are passed through compile time arguments, which through common-runtime arguments.
 Parameters may consist of rank, number of banks, tensor shape, shard shape, banks coordinates, etc.
@@ -44,7 +44,7 @@ You can configure which parts of the accessor arguments are passed through runti
 
 These flags can be combined with bitwise OR (|) to specify multiple runtime parameters.
 
-There is one important limitation: In case size of container (rank/num_banks) is runtime argument, then values of containers (tensor_shape/shard_shape/bank_coords) must also be runtime arguments. The reason is that all compile-time indecies must be constexpr expressions, and it's impossible to calculate offset for shapes without knowing their sizes.
+There is one important limitation: In case size of container (rank/num_banks) is runtime argument, then values of containers (tensor_shape/shard_shape/bank_coords) must also be runtime arguments. The reason is that all compile-time indices must be constexpr expressions, and it's impossible to calculate offset for shapes without knowing their sizes.
 
 ## Device-Side Usage
 **Creating an Accessor**
@@ -66,7 +66,9 @@ constexpr uint32_t new_base_idx_cta = args.next_compile_time_args_offset();
 // new_base_idx_crta might be constexpr if rank and number of banks are static
 uint32_t new_base_idx_crta = args.next_common_runtime_args_offset();
 
-// Create a TensorAccessor with runtime page size
+// Option 1 (preferred, less error-prone): Using default tensor buffer's aligned_page_size to create a TensorAccessor
+auto tensor_accessor = TensorAccessor(args, bank_base_address);
+// Option 2: Create a TensorAccessor with custom runtime page size passed in as the 3rd argument. Used when we need to override the compile-time aligned_page_size if we have a program cache hit on a buffer with a different aligned_page_size.
 auto tensor_accessor = TensorAccessor(args, bank_base_address, page_size);
 ```
 
@@ -74,10 +76,10 @@ auto tensor_accessor = TensorAccessor(args, bank_base_address, page_size);
 Sometimes you might need more control. For example you want to reuse same bank coordinates between different accessors. In such case you can manually create DistributionSpec from rank, number of banks, tensor/shard shape and bank coordinates:
 
 ```c++
-using tensor_shape = tensor_accessor::ArrayStaticWrapper<10, 10>;
-using shard_shape = tensor_accessor::ArrayStaticWrapper<3, 3>;
-// Each number in the bank coordinates represent the coordinates of two banks (x0, y0, x1, y1) compressed into a single uint32_t
-using banks_coords = tensor_accessor::ArrayStaticWrapper<1179666, 1245202, 1310738, 1376274, 1179667, 1245203, 1310739, 1376275, 1179668, 1245204, 1310740, 1376276, 1179669, 1245205, 1310741, 1376277>;
+using tensor_shape = tensor_accessor::ArrayStaticWrapperU32<10, 10>;
+using shard_shape = tensor_accessor::ArrayStaticWrapperU32<3, 3>;
+// Each number is one bank's (x << 8 | y) packed into a uint16_t
+using banks_coords = tensor_accessor::ArrayStaticWrapperU16<0x0102, 0x0202, 0x0302, 0x0402, 0x0103, 0x0203, 0x0303, 0x0403, 0x0104, 0x0204, 0x0304, 0x0404, 0x0105, 0x0205, 0x0305, 0x0405>;
 auto dspec = tensor_accessor::DistributionSpec<2, 16, tensor_shape, shard_shape, banks_coords>();
 auto tensor_accessor = TensorAccessor(std::move(dspec), 0, 1024);
 
@@ -85,8 +87,8 @@ auto tensor_accessor = TensorAccessor(std::move(dspec), 0, 1024);
 uint32_t tensor_shape[2] = {10, 10};
 uint32_t shard_shape[2] = {3, 3};
 using dyn = tensor_accessor::ArrayDynamicWrapper;
-// Each number in the bank coordinates represent the coordinates of two banks (x0, y0, x1, y1) compressed into a single uint32_t
-using banks_coords = tensor_accessor::ArrayStaticWrapper<1179666, 1245202, 1310738, 1376274, 1179667, 1245203, 1310739, 1376275, 1179668, 1245204, 1310740, 1376276, 1179669, 1245205, 1310741, 1376277>;
+// Each number is one bank's (x << 8 | y) packed into a uint16_t
+using banks_coords = tensor_accessor::ArrayStaticWrapperU16<0x0102, 0x0202, 0x0302, 0x0402, 0x0103, 0x0203, 0x0303, 0x0403, 0x0104, 0x0204, 0x0304, 0x0404, 0x0105, 0x0205, 0x0305, 0x0405>;
 auto dspec = tensor_accessor::DistributionSpec<0, 16, dyn, dyn, banks_coords>(2, 0, tensor_shape, shard_shape, nullptr);
 auto tensor_accessor = TensorAccessor(std::move(dspec), 0, 1024);
 
@@ -98,21 +100,21 @@ Address Calculation
 
 ```c++
 // Get the NOC address for a given page
-uint32_t noc_addr = tensor_accessor.get_noc_addr(page_id);
+uint64_t noc_addr = tensor_accessor.get_noc_addr(page_id);
 
 // Get bank ID and offset for a given page
 auto [bank_id, bank_offset] = tensor_accessor.get_bank_and_offset(page_id);
 
 // You can also address pages by nd coordinate (such address calculation is a little bit cheaper)
 std::array<uint32_t, 4> page_coord{0, 1, 2, 3};
-uint32_t noc_addr = tensor_accessor.get_noc_addr(page_coord);   // <- Anything with operator[] should work
+uint64_t noc_addr = tensor_accessor.get_noc_addr(page_coord);   // <- Anything with operator[] should work
 
 // For sharded tensor, you can get address of shards:
 static_assert(args::is_sharded, "Sharded API requires sharded tensor");
-uint32_t noc_addr = tensor_accessor.get_shard_noc_addr(shard_id);
+uint64_t noc_addr = tensor_accessor.get_shard_noc_addr(shard_id);
 
 std::array<uint32_t, 4> shard_coord{0, 1, 2, 3};
-uint32_t noc_addr = tensor_accessor.get_shard_noc_addr(shard_coord); // <- Anything with operator[] should work
+uint64_t noc_addr = tensor_accessor.get_shard_noc_addr(shard_coord); // <- Anything with operator[] should work
 ```
 
 Data Transfer
@@ -170,12 +172,33 @@ bool is_local = tensor_accessor.is_local_page(page_id);
 bool is_local = tensor_accessor.is_local_shard(shard_id);
 ```
 
-Note: In case containers size is compile-time, then shapes, strides, coords are `std::array<uint32_t, rank/num_banks>`, otherwide `Span<uint32_t>`
+Note: In case containers size is compile-time, then shapes, strides, coords are `std::array<uint32_t, rank/num_banks>`, otherwise `Span<uint32_t>`
 
+### Contiguous pages
+
+`num_contiguous_pages(page_id, end_page_id)` returns how many pages from `page_id` (inclusive) are contiguous in memory: page ids `page_id + k * contiguous_page_stride()` for `k` in `[0, pages)`, `get_aligned_page_size()` bytes apart. One transfer can then replace a run of per-page ones.
+
+```c++
+// Sharded accessors also have num_contiguous_pages(page_id), which runs to the tensor edge; interleaved ones need end_page_id.
+uint32_t pages = tensor_accessor.num_contiguous_pages(page_id, end_page_id);
+pages = std::min(pages, dst_capacity_pages);
+noc.async_read(tensor_accessor, cb, pages * tensor_accessor.get_aligned_page_size(), {.page_id = page_id}, {.offset_bytes = 0});
+```
+
+- `contiguous_page_stride()` depends only on the shapes, so read it once. It is the number of banks for interleaved tensors and `1` for most sharded tensors; for a shard one page wide in the trailing dims, it is the product of those tensor dims. With a stride > 1, a run's pages land in stride order, not page-id order.
+- `end_page_id` is an exclusive page id, not a count.
+- Interleaved pages are the page size rounded up to the allocator alignment apart. That equals `get_aligned_page_size()` for the default page size from `TensorAccessorArgs`; for an explicit unaligned one (e.g. a row-major stick size), every run is 1 page.
+- A sharded run stops at a shard edge, even when the next shard follows in the same bank, and at the tensor edge. Starting at a shard's first page, it covers the whole shard only if the shard's page ids form one arithmetic sequence (e.g. height sharding, or a one-page-wide shard); for a multi-page-wide tile block shard it covers one shard row. Use [`shard_pages()`](./tensor_accessor_iterator.md) to walk whole shards.
+- `BufferDistributionSpec::contiguous_page_stride()` and `num_contiguous_pages()` are host twins with the same semantics.
+
+## Tensor Accessor iterators
+You can use TensorAccessor iterators to speed up and/or simplify iteration over pages in a tensor.
+[Tensor Accessor iterators documentation.](./tensor_accessor_iterator.md)
 
 ## Performance Considerations
 - If rank is static, then construction of TensorAccessor is 0-cost, meaning that everything is precomputed in compile time.
-- Calculation of address scales ~lineary with number rank
+- Calculation of address scales ~linearly with rank
+- Iterator-based approaches are more efficient than repeated calls to get_noc_addr() due to state caching (especially shard_pages)
 
 
 ## Examples:

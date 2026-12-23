@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 from typing import Optional, Tuple
@@ -10,7 +10,7 @@ from tests.sweep_framework.sweep_utils.utils import gen_shapes, sanitize_shape_r
 from tests.tt_eager.python_api_testing.sweep_tests.generation_funcs import gen_func_with_cast_tt
 
 from tests.ttnn.utils_for_testing import check_with_pcc, start_measuring_time, stop_measuring_time
-from models.utility_functions import torch_random
+from models.common.utility_functions import torch_random
 
 
 # Parameters provided to the test vector generator are defined here.
@@ -62,7 +62,7 @@ def run(
 
     alpha = torch.tensor(1, dtype=torch.bfloat16).uniform_(0.01, 10).item()
 
-    intermediate_result = torch.nn.functional.elu(torch_input_tensor_a, alpha=alpha)
+    intermediate_result = torch.nn.functional.celu(torch_input_tensor_a, alpha=alpha)
     intermediate_result.backward(gradient=torch_grad_tensor)
     torch_output_tensor = torch_input_tensor_a.grad
 
@@ -83,7 +83,7 @@ def run(
     )
 
     start_time = start_measuring_time()
-    output_tensor = ttnn.elu_bw(grad_tensor, input_tensor_a, alpha=alpha, memory_config=output_memory_config)[0]
+    output_tensor = ttnn.celu_bw(grad_tensor, input_tensor_a, alpha=alpha, memory_config=output_memory_config)[0]
     output_tensor = ttnn.to_torch(output_tensor)
     e2e_perf = stop_measuring_time(start_time)
 

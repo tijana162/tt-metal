@@ -1,341 +1,251 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "utils/bfloat16.h"
+#include "api/numeric/bfloat16.h"
 #include <stdint.h>
-#include "dataflow_api.h"
-#include "ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp"
-#include "ttnn/deprecated/tt_dnn/kernels/dataflow/generate_reduce_scaler.hpp"
-
+#include <type_traits>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 /* This kernel does:
 Top-p Cumulative Probability Filtering:
 Iteratively accumulates probabilities, comparing them against the nucleus threshold p to determine the smallest set of
-tokens satisfying cumulative probabilty > p condition.
+tokens satisfying cumulative probability > p condition.
 
 Top-k Sampling:
 Samples from the top-k subset by comparing cumulative sums of probabilities with a random threshold to select the
 appropriate index.
 */
 
-uint16_t bfloat16_add(uint16_t bf16_a, uint16_t bf16_b) {
-    // Extract the sign, exponent, and mantissa from both values
-    uint16_t sign_a = bf16_a & 0x8000;
-    uint16_t sign_b = bf16_b & 0x8000;
-    int16_t exp_a = (bf16_a & 0x7F80) >> 7;
-    int16_t exp_b = (bf16_b & 0x7F80) >> 7;
-    uint16_t mant_a = (bf16_a & 0x007F) | 0x0080;  // Add implicit leading 1
-    uint16_t mant_b = (bf16_b & 0x007F) | 0x0080;  // Add implicit leading 1
+constexpr uint32_t FACE_WIDTH = 16;
+constexpr uint32_t FACE_HEIGHT = 16;
 
-    // Handle subnormal numbers (exponent is zero)
-    if (exp_a == 0) {
-        mant_a &= 0x007F;  // Remove implicit leading 1
-    }
-    if (exp_b == 0) {
-        mant_b &= 0x007F;
-    }
-
-    // Align the mantissas by shifting the smaller one
-    if (exp_a > exp_b) {
-        mant_b >>= (exp_a - exp_b);
-    } else if (exp_b > exp_a) {
-        mant_a >>= (exp_b - exp_a);
-        exp_a = exp_b;
-    }
-
-    // Add or subtract mantissas based on signs
-    uint16_t mant_res;
-    uint16_t sign_res;
-    if (sign_a == sign_b) {
-        mant_res = mant_a + mant_b;
-        sign_res = sign_a;  // Result keeps the same sign
-    } else {
-        if (mant_a >= mant_b) {
-            mant_res = mant_a - mant_b;
-            sign_res = sign_a;  // Result keeps the sign of the larger magnitude
-        } else {
-            mant_res = mant_b - mant_a;
-            sign_res = sign_b;
-        }
-    }
-
-    // Handle zero result
-    if (mant_res == 0) {
-        return 0;
-    }
-
-    // Normalize the result
-    if (mant_res & 0x0100) {  // Mantissa overflow
-        mant_res >>= 1;
-        exp_a += 1;
-    }
-    while (mant_res && !(mant_res & 0x0080)) {  // Normalize mantissa (shift left)
-        mant_res <<= 1;
-        exp_a -= 1;
-    }
-
-    // Handle exponent overflow and underflow
-    if (exp_a >= 0xFF) {  // Overflow to infinity
-        return sign_res | 0x7F80;
-    }
-    if (exp_a <= 0) {              // Underflow to zero or subnormal
-        mant_res >>= (1 - exp_a);  // Shift mantissa to make exponent zero
-        exp_a = 0;
-    }
-
-    // Combine the result
-    uint16_t result = sign_res | (exp_a << 7) | (mant_res & 0x007F);
-    return result;
-}
-
-uint16_t bfloat16_div(uint16_t bf16_a, uint16_t bf16_b) {
-    // Extract sign, exponent, mantissa
-    uint16_t sign_a = bf16_a & 0x8000;
-    uint16_t sign_b = bf16_b & 0x8000;
-    int16_t exp_a = (bf16_a & 0x7F80) >> 7;
-    int16_t exp_b = (bf16_b & 0x7F80) >> 7;
-    uint16_t mant_a = bf16_a & 0x007F;
-    uint16_t mant_b = bf16_b & 0x007F;
-
-    // Handle special cases (NaN, inf, zero)
-    int a_is_nan = (exp_a == 0xFF) && (mant_a != 0);
-    int b_is_nan = (exp_b == 0xFF) && (mant_b != 0);
-    int a_is_inf = (exp_a == 0xFF) && (mant_a == 0);
-    int b_is_inf = (exp_b == 0xFF) && (mant_b == 0);
-    int a_is_zero = (exp_a == 0) && (mant_a == 0);
-    int b_is_zero = (exp_b == 0) && (mant_b == 0);
-
-    // NaN propagation
-    if (a_is_nan) {
-        return bf16_a;
-    }
-    if (b_is_nan) {
-        return bf16_b | 0x0040;  // Make sure it's a quiet NaN
-    }
-
-    // Inf/0 rules
-    if (a_is_inf && b_is_inf) {
-        return 0x7FC0;  // NaN
-    }
-    if (a_is_inf) {
-        return (sign_a ^ sign_b) | 0x7F80;  // Inf with correct sign
-    }
-    if (b_is_inf) {
-        return (sign_a ^ sign_b);  // Zero with correct sign
-    }
-    if (a_is_zero && b_is_zero) {
-        return 0x7FC0;  // NaN
-    }
-    if (a_is_zero) {
-        return (sign_a ^ sign_b);  // Zero
-    }
-    if (b_is_zero) {
-        return (sign_a ^ sign_b) | 0x7F80;  // Inf
-    }
-
-    // Handle subnormal numbers (normalize them first)
-    if (exp_a == 0) {
-        // Subnormal number - normalize it
-        exp_a = 1;  // Start with minimum normal exponent
-        while (mant_a && !(mant_a & 0x80)) {
-            mant_a <<= 1;
-            exp_a -= 1;
-        }
-        // If mant_a became 0, it was actually zero (handled above)
-        // Otherwise, mant_a now has implicit leading 1 in bit 7
-        if (mant_a) {
-            mant_a &= 0x7F;  // Remove the implicit leading 1
-        }
-    } else {
-        // Normal number - add implicit leading 1
-        mant_a = mant_a | 0x80;
-    }
-
-    if (exp_b == 0) {
-        // Subnormal number - normalize it
-        exp_b = 1;  // Start with minimum normal exponent
-        while (mant_b && !(mant_b & 0x80)) {
-            mant_b <<= 1;
-            exp_b -= 1;
-        }
-        // If mant_b became 0, it was actually zero (handled above)
-        if (mant_b) {
-            mant_b &= 0x7F;  // Remove the implicit leading 1
-        }
-    } else {
-        // Normal number - add implicit leading 1
-        mant_b = mant_b | 0x80;
-    }
-
-    // Result sign
-    uint16_t sign_res = sign_a ^ sign_b;
-
-    // Result exponent (subtract exponents, add bias)
-    int16_t exp_res = exp_a - exp_b + 127;
-
-    // Division of mantissas
-    // Use 16 bits for numerator to preserve precision
-    uint32_t mant_res = ((uint32_t)mant_a << 7) / mant_b;
-
-    // Normalize result mantissa
-    // The result should have leading 1 in bit 7 position
-    while (mant_res && !(mant_res & 0x80)) {
-        mant_res <<= 1;
-        exp_res -= 1;
-    }
-
-    // Handle exponent overflow
-    if (exp_res >= 0xFF) {
-        return sign_res | 0x7F80;  // Infinity
-    }
-
-    // Handle exponent underflow to subnormal or zero
-    if (exp_res <= 0) {
-        if (exp_res < -7) {
-            // Too small, return zero
-            return sign_res;
-        }
-        // Create subnormal result
-        // Shift mantissa right by (1 - exp_res) positions
-        mant_res >>= (1 - exp_res);
-        exp_res = 0;
-    } else {
-        // Normal result - remove implicit leading 1
-        mant_res &= 0x7F;
-    }
-
-    // Combine the result
-    uint16_t result = sign_res | (exp_res << 7) | (mant_res & 0x7F);
+// Widen bf16 to float32 — exact since bf16 is a subset of float32.
+// Uses soft-float on the data-movement RISC-V core.
+FORCE_INLINE float bf16_to_f32(uint16_t bf16) {
+    uint32_t bits = static_cast<uint32_t>(bf16) << 16;
+    float result;
+    __builtin_memcpy(&result, &bits, sizeof(float));
     return result;
 }
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
+    constexpr auto final_indices_stick_size = get_arg(args::final_indices_stick_size);
+    // The host also supplies out_stick_size; this kernel does not read it.
+    constexpr auto core_id = get_arg(args::core_id);
+    constexpr auto ids_per_batch = get_arg(args::ids_per_batch);
+    constexpr auto num_cores = get_arg(args::num_cores);
+    // Local sort-index width must match the index buffer format / fp32 dest accumulation chosen by
+    // the host: 32-bit (Int32) on Quasar, 16-bit (UInt16) on WH/BH.
+    constexpr bool use_32bit_index = get_arg(args::use_32bit_index) == 1;
+    // Number of running cores / users. The final-indices buffer holds one stick per user (no longer
+    // hard-coded to 32), so this kernel waits/pops exactly `num_users` sticks.
+    constexpr auto num_users = get_arg(args::num_users);
+    constexpr uint32_t k_chunk_size = num_cores * sizeof(uint32_t);     // 4 bytes per uint32_t
+    constexpr uint32_t p_chunk_size = num_cores * sizeof(uint16_t);     // 2 bytes per uint16_t
+    constexpr uint32_t temp_chunk_size = num_cores * sizeof(uint16_t);  // 2 bytes per uint16_t
+    constexpr uint32_t out_chunk_size = num_cores * sizeof(uint32_t);   // 4 bytes per uint32_t
+    DataflowBuffer dfb_scaler_max(dfb::scaler_max);
+    DataflowBuffer dfb_scaler_sum(dfb::scaler_sum);
+    dataflow_kernel_lib::
+        calculate_and_prepare_reduce_scaler<dfb::scaler_max, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>(
+            dfb_scaler_max);
+    dataflow_kernel_lib::
+        calculate_and_prepare_reduce_scaler<dfb::scaler_sum, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            dfb_scaler_sum);
+    // read k, p, temp
 
-    uint32_t arg_id = 0;
-    constexpr bool dst_is_dram = (bool)get_compile_time_arg_val(0);
+    const Noc noc;
+    const Scratchpad<volatile uint32_t> k_chunk(scratch::k);
+    const Scratchpad<volatile uint16_t> p_chunk(scratch::p);
+    DataflowBuffer dfb_temp(dfb::temp);
+    DataflowBuffer dfb_rand(dfb::rand);
+    DataflowBuffer dfb_final_indices(dfb::final_indices);
+    DataflowBuffer dfb_local_values(dfb::local_values);
+    DataflowBuffer dfb_local_indices(dfb::local_indices);
+    const Scratchpad<volatile uint32_t> index_out(scratch::out);
 
-    constexpr uint32_t cb_id_out = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_id_mask = get_compile_time_arg_val(2);
-    constexpr uint32_t scale_cb_index = get_compile_time_arg_val(3);
-    constexpr uint32_t packed_identity_scalar = get_compile_time_arg_val(4);
-    constexpr uint32_t output_final_indices_rm_cb_index = get_compile_time_arg_val(5);
-    constexpr uint32_t output_local_values_cb_index = get_compile_time_arg_val(6);
-    constexpr uint32_t output_local_indices_cb_index = get_compile_time_arg_val(7);
-    constexpr uint32_t final_indices_stick_size = get_compile_time_arg_val(8);
-    constexpr uint32_t out_stick_size = get_compile_time_arg_val(9);
-    constexpr uint32_t rand_tile_index = get_compile_time_arg_val(10);
-    constexpr uint32_t k = get_compile_time_arg_val(11);
-    constexpr uint32_t p = get_compile_time_arg_val(12);
-    constexpr uint32_t core_id = get_compile_time_arg_val(13);
-    constexpr uint32_t ids_per_batch = get_compile_time_arg_val(14);
+    const auto addrg_k = TensorAccessor(tensor::k);
+    // Read the entire aligned chunk to avoid NOC alignment issues
+    noc.async_read(addrg_k, k_chunk, k_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    // Index into the chunk to get this core's value
+    uint32_t k;
+    {
+        const auto k_lock = k_chunk.scoped_lock(core_id, 1);
+        k = k_chunk[core_id];
+    }
 
-    // Reduce ops need to multiply by a scalar. We always want to multiply by 1.0f
-    generate_reduce_scaler(scale_cb_index, packed_identity_scalar);
+    const auto addrg_p = TensorAccessor(tensor::p);
+    // Read the entire aligned chunk to avoid NOC alignment issues
+    noc.async_read(addrg_p, p_chunk, p_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    // Index into the chunk to get this core's value
+    uint32_t p;
+    {
+        const auto p_lock = p_chunk.scoped_lock(core_id, 1);
+        p = p_chunk[core_id];
+    }
 
+    const auto addrg_temp = TensorAccessor(tensor::temp);
+    // dfb_temp.reserve_back(1);
+    const uint32_t dfb_temp_ptr = dfb_temp.get_write_ptr();
+    // Read the entire aligned chunk to avoid NOC alignment issues
+    noc.async_read(addrg_temp, dfb_temp, temp_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    // dfb_temp.push_back(1);
+
+    const CoreLocalMem<volatile uint16_t> temp_ptr(dfb_temp_ptr);
+    // Index into the chunk to get this core's value
+    const uint16_t temp = temp_ptr[core_id];
+    const uint32_t temp_packed = (static_cast<uint32_t>(temp) << 16) + static_cast<uint32_t>(temp);
+    generate_bcast_unary_scalar(dfb_temp, temp_packed);
     // generate the top-k mask
     constexpr uint32_t one = 1;
-    generate_mask<cb_id_mask, one>(one, ids_per_batch / 32, k - 1);
-
+    generate_mask<dfb::mask, one>(one, ids_per_batch / 32, k - 1);
     // get random number
-    cb_wait_front(rand_tile_index, 1);
-    uint32_t cb_rand_addr = get_write_ptr(rand_tile_index);
-    volatile tt_l1_ptr uint16_t* rand_values = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_rand_addr);
-    uint16_t rand = rand_values[0];
-
+    dfb_rand.wait_front(1);
+    const CoreLocalMem<volatile uint16_t> rand_values(dfb_rand.get_read_ptr());
+    // Three independent digits, each uniform on {0, ..., 255}, become one threshold
+    // (d0 * 2^16 + d1 * 2^8 + d2) / 2^24. Every such multiple of 2^-24 is an exact FP32 value,
+    // and 2^-24 is the FP32 ulp on [0.5, 1). The largest threshold is 1 - 2^-24, so the draw is
+    // not capped at 255/256 the way a single packed BF16 uniform is.
+    // Elements 0, 1 and 2 are three different draws of the tile's first row: element 0 is lane 0
+    // of rand_tile's first SFPU store, element 1 is lane 0 of its second store (it lands because
+    // rand() programs its dest address mode on every call), and element 2 is lane 1 of the first
+    // store. A dead digit would put the threshold back on a coarser grid
+    // (test_sampling_low_digit_reaches_the_tail).
+    // The digits stay in float: every partial value below is an integer under 2^24, so each step is
+    // exact in FP32. This core has no FPU, and int/float conversions pull extra soft-float routines
+    // into the kernel, which measurably slowed decode at W=256. A draw of exactly 256 (rand_tile's
+    // range is inclusive) is clamped so it cannot carry into the next digit.
+    constexpr uint32_t RAND_DIGIT_0 = 0;
+    constexpr uint32_t RAND_DIGIT_1 = 1;
+    constexpr uint32_t RAND_DIGIT_2 = 2;
+    constexpr float RAND_DIGIT_MAX = 255.0f;
+    constexpr float RAND_DIGIT_BASE = 256.0f;
+    constexpr float RAND_GRID_SCALE = 1.0f / 16777216.0f;  // 2^-24
+    float digit_0 = bf16_to_f32(rand_values[RAND_DIGIT_0]);
+    float digit_1 = bf16_to_f32(rand_values[RAND_DIGIT_1]);
+    float digit_2 = bf16_to_f32(rand_values[RAND_DIGIT_2]);
+    digit_0 = digit_0 > RAND_DIGIT_MAX ? RAND_DIGIT_MAX : digit_0;
+    digit_1 = digit_1 > RAND_DIGIT_MAX ? RAND_DIGIT_MAX : digit_1;
+    digit_2 = digit_2 > RAND_DIGIT_MAX ? RAND_DIGIT_MAX : digit_2;
+    const float rand_f = ((digit_0 * RAND_DIGIT_BASE + digit_1) * RAND_DIGIT_BASE + digit_2) * RAND_GRID_SCALE;
     // wait for compute kernel
-    cb_wait_front(output_final_indices_rm_cb_index, 32);
-    cb_wait_front(output_local_values_cb_index, 1);
-    cb_wait_front(output_local_indices_cb_index, 1);
+    dfb_final_indices.wait_front(num_users);
+    dfb_local_values.wait_front(1);
+    dfb_local_indices.wait_front(1);
+    // Read producer-written compute outputs from these buffers in SRAM.
+    const CoreLocalMem<volatile uint16_t> local_values(dfb_local_values.get_read_ptr());
 
-    // Use cb as L1 scratch memory
-    uint32_t cb_local_values_addr = get_write_ptr(output_local_values_cb_index);
-    volatile tt_l1_ptr uint16_t* local_values = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_local_values_addr);
+    using local_index_t = std::conditional_t<use_32bit_index, uint32_t, uint16_t>;
+    const CoreLocalMem<volatile local_index_t> local_indices(dfb_local_indices.get_read_ptr());
 
-    uint32_t cb_local_indices_addr = get_write_ptr(output_local_indices_cb_index);
-    volatile tt_l1_ptr uint16_t* local_indices = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_local_indices_addr);
+    const CoreLocalMem<volatile uint32_t> final_indices(
+        dfb_final_indices.get_read_ptr() + (core_id * final_indices_stick_size));
 
-    uint32_t cb_final_indices_addr = get_write_ptr(output_final_indices_rm_cb_index);
-    volatile tt_l1_ptr uint32_t* final_indices =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_final_indices_addr + core_id * final_indices_stick_size);
-
-    uint32_t out_addr = get_write_ptr(cb_id_out);
-    volatile tt_l1_ptr uint32_t* index_out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_addr);
-
-    uint32_t start_id_local_phase_0 = core_id * 16;
+    uint32_t start_id_local_phase_0 = core_id * FACE_WIDTH;
     // each user is on 1 core, so core_id = user_id
-    // users 0-16 have their data on first 2 faces (2 * 16 * 16 values)
-    // skip the first 2 faces for users>=16
-    if (core_id >= 16) {
-        start_id_local_phase_0 = 32 * 16 + (core_id - 16) * 16;
+    // users 0-16 have their data on first 2 faces (2 * FACE_WIDTH * FACE_HEIGHT = 2*16*16 = 512 values)
+    // skip the first 2 faces for users >= FACE_WIDTH users (16 users)
+    if (core_id >= FACE_WIDTH) {
+        start_id_local_phase_0 = 2 * FACE_WIDTH * FACE_HEIGHT + (core_id - FACE_WIDTH) * FACE_WIDTH;
     }
-    uint32_t end_id_local_phase_0 = start_id_local_phase_0 + 16;
-    uint32_t start_id_local_phase_1 = 16 * 16 + start_id_local_phase_0;
-    uint32_t end_id_local_phase_1 = start_id_local_phase_1 + (k - 16);
-    if (k <= 16) {
+    uint32_t end_id_local_phase_0 = start_id_local_phase_0 + FACE_WIDTH;
+    uint32_t start_id_local_phase_1 = (FACE_WIDTH * FACE_HEIGHT) + start_id_local_phase_0;
+    uint32_t end_id_local_phase_1 = start_id_local_phase_1 + (k - FACE_WIDTH);
+    if (k <= FACE_WIDTH) {
         end_id_local_phase_0 = start_id_local_phase_0 + k;
         start_id_local_phase_1 = end_id_local_phase_0;
         end_id_local_phase_1 = end_id_local_phase_0;
     }
 
-    uint16_t bf16_p = static_cast<uint16_t>(p & 0xFFFF);
-    uint32_t cum_prob = 0;
-    bool cutoff_found = false;
+    // Top-p filtering in float32 for precision
+    const float p_f = bf16_to_f32(static_cast<uint16_t>(p & 0xFFFF));
+    float cum_prob_f = 0.0f;
+    uint32_t kept_tokens = 0;
+    bool cutoff_found_in_phase_0 = false;
+    bool cutoff_found_in_phase_1 = false;
     uint32_t top_p_cutoff = end_id_local_phase_1;  // Default to all tokens
     for (uint32_t i = start_id_local_phase_0; i < end_id_local_phase_0; ++i) {
-        cum_prob = bfloat16_add(cum_prob, local_values[i]);
-        if (bfloat16_greater(cum_prob, bf16_p)) {
-            top_p_cutoff = i + 1;  // Include this token in the top-p set
-            cutoff_found = true;
+        cum_prob_f += bf16_to_f32(local_values[i]);
+        if (cum_prob_f > p_f) {
+            top_p_cutoff = i + 1;
+            cutoff_found_in_phase_0 = true;
+            kept_tokens = top_p_cutoff - start_id_local_phase_0;
             break;
         }
     }
-    if (!cutoff_found) {
+    if (!cutoff_found_in_phase_0) {
+        kept_tokens = FACE_WIDTH;
         for (uint32_t i = start_id_local_phase_1; i < end_id_local_phase_1; ++i) {
             // cum sum of local values
-            cum_prob = bfloat16_add(cum_prob, local_values[i]);
-            if (bfloat16_greater(cum_prob, bf16_p)) {
+            cum_prob_f += bf16_to_f32(local_values[i]);
+            if (cum_prob_f > p_f) {
                 top_p_cutoff = i + 1;
+                kept_tokens += top_p_cutoff - start_id_local_phase_1;
+                cutoff_found_in_phase_1 = true;
                 break;
             }
         }
     }
     // adjust phase indices
-    end_id_local_phase_1 = start_id_local_phase_1 + (top_p_cutoff - 16);
-    if (top_p_cutoff <= 16) {
-        end_id_local_phase_0 = start_id_local_phase_0 + top_p_cutoff;
+    if (cutoff_found_in_phase_0) {
+        // skip last FACE_WIDTH tokens since cutoff found in phase 0
         start_id_local_phase_1 = end_id_local_phase_0;
         end_id_local_phase_1 = end_id_local_phase_0;
+        // adjust phase 0 to only keep the tokens that are in the top-p set
+        end_id_local_phase_0 = start_id_local_phase_0 + kept_tokens;
+    } else if (cutoff_found_in_phase_1) {
+        // in case cutoff not found in phase 0, but in phase 1,
+        // keep all tokens in phase 0 and part of tokens in phase 1 which is (kept_tokens - FACE_WIDTH)
+        end_id_local_phase_1 = start_id_local_phase_1 + (kept_tokens - FACE_WIDTH);
     }
 
-    uint32_t cum_sum = 0;
-    index_out[core_id] = final_indices[local_indices[start_id_local_phase_0]];
+    // Stochastic sampling in float32. rand_f is the k/2^24 threshold assembled above.
+    float cum_sum_f = 0.0f;
+    uint32_t sampled_index = final_indices[local_indices[start_id_local_phase_0]];
     bool index_found = false;
 
-    // Sample from the top-k values
     for (uint32_t i = start_id_local_phase_0; i < end_id_local_phase_0; ++i) {
-        // cum sum of local values
-        cum_sum = bfloat16_add(cum_sum, bfloat16_div(local_values[i], cum_prob));
-        if (bfloat16_greater(cum_sum, rand)) {
-            index_out[core_id] = final_indices[local_indices[i]];
+        cum_sum_f += bf16_to_f32(local_values[i]) / cum_prob_f;
+        if (cum_sum_f > rand_f) {
+            sampled_index = final_indices[local_indices[i]];
             index_found = true;
             break;
         }
     }
     if (!index_found) {
         for (uint32_t i = start_id_local_phase_1; i < end_id_local_phase_1; ++i) {
-            // cum sum of local values
-            cum_sum = bfloat16_add(cum_sum, bfloat16_div(local_values[i], cum_prob));
-            if (bfloat16_greater(cum_sum, rand)) {
-                index_out[core_id] = final_indices[local_indices[i]];
-                index_found = true;
+            cum_sum_f += bf16_to_f32(local_values[i]) / cum_prob_f;
+            if (cum_sum_f > rand_f) {
+                sampled_index = final_indices[local_indices[i]];
                 break;
             }
         }
     }
+    {
+        const auto out_lock = index_out.scoped_lock(core_id, 1);
+        index_out[core_id] = sampled_index;
+    }
 
-    const InterleavedAddrGen<dst_is_dram> s_out = {.bank_base_address = dst_addr, .page_size = out_stick_size};
-    uint64_t dst_noc_addr = get_noc_addr(0, s_out);
-    noc_async_write(out_addr + core_id * 4, dst_noc_addr + core_id * 4, 4);
-    noc_async_write_barrier();
+    // Release consumed buffers
+    dfb_rand.pop_front(1);
+    dfb_local_values.pop_front(1);
+    dfb_local_indices.pop_front(1);
+    dfb_final_indices.pop_front(num_users);
+
+    const auto s_out = TensorAccessor(tensor::output);
+    // Write individual core result - output buffer should handle alignment
+    noc.async_write(index_out, s_out, 4, {.offset_bytes = core_id * 4}, {.page_id = 0, .offset_bytes = core_id * 4});
+    noc.async_write_barrier();
 }

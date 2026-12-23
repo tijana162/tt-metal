@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -27,6 +27,11 @@ TEST_F(InMemoryTokenDatasetTest, GetSize) {
     size_t expected_size = tokens.size() - seq_length;
 
     ASSERT_EQ(dataset.get_size(), expected_size);
+}
+
+// Test get_num_tokens function
+TEST_F(InMemoryTokenDatasetTest, GetNumTokens) {
+    ASSERT_EQ(dataset.get_num_tokens(), tokens.size());
 }
 
 // Test get_item_impl function for the first sample
@@ -74,6 +79,6 @@ TEST_F(InMemoryTokenDatasetTest, GetItemLastSample) {
 // Test out of range error for get_item_impl function
 TEST_F(InMemoryTokenDatasetTest, GetItemOutOfRange) {
     size_t index = dataset.get_size();  // Index out of range
-    auto test_throw_lambda = [&]() { auto _ = dataset.get_item(index); };
+    auto test_throw_lambda = [&]() { [[maybe_unused]] auto _ = dataset.get_item(index); };
     EXPECT_THROW(test_throw_lambda(), std::out_of_range);
 }

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -6,7 +6,9 @@
 #define DM_COMMON_HPP
 
 #include <cstdint>
-#include "device_fixture.hpp"
+#include <unordered_map>
+// #include "device_fixture.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tuple>
 
 namespace tt::tt_metal::unit_tests::dm {
@@ -21,7 +23,7 @@ struct L1AddressInfo {
 };
 
 // Function to get L1 address and size
-L1AddressInfo get_l1_address_and_size(const IDevice* device, const CoreCoord& core_coord = {0, 0});
+L1AddressInfo get_l1_address_and_size(distributed::MeshDevice& mesh_device, const CoreCoord& core_coord = {0, 0});
 
 struct DramAddressInfo {
     uint64_t base_address;
@@ -29,10 +31,19 @@ struct DramAddressInfo {
 };
 
 // Function to get DRAM address and size
-DramAddressInfo get_dram_address_and_size(const IDevice* device);
+DramAddressInfo get_dram_address_and_size();
 
 // Function to compute physical constraints
-std::tuple<uint32_t, uint32_t, uint32_t> compute_physical_constraints(tt::ARCH arch, const IDevice* device);
+std::tuple<uint32_t, uint32_t, uint32_t> compute_physical_constraints(distributed::MeshDevice& mesh_device);
+
+// True if the device's SoC descriptor lists a PCIe core
+bool has_pcie_core(distributed::MeshDevice& mesh_device);
+
+// `size`, shrunk where needed so a grid of it starting at `start` fits in the device's worker grid
+CoreCoord fit_grid_size(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
+
+// `start`, moved toward the origin where needed so a grid of `size` starting there fits in the device's worker grid
+CoreCoord fit_grid_start(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
 
 }  // namespace tt::tt_metal::unit_tests::dm
 

@@ -1,35 +1,25 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    int i{0};
-    const auto output_addr = get_arg_val<uint32_t>(i++);
-    const bool output_is_dram = get_arg_val<uint32_t>(i++) == 1;
-
-    constexpr uint32_t cb_id_output = 16;
-
-    const uint32_t output_tile_bytes = get_tile_size(cb_id_output);
-    const auto output_data_format = get_dataformat(cb_id_output);
-
-    const InterleavedAddrGenFast<true> dram_output_addrg = {
-        .bank_base_address = output_addr, .page_size = output_tile_bytes, .data_format = output_data_format};
-
-    const InterleavedAddrGenFast<false> l1_output_addrg = {
-        .bank_base_address = output_addr, .page_size = output_tile_bytes, .data_format = output_data_format};
+    const auto s = TensorAccessor(tensor::output);
 
     constexpr uint32_t onetile = 1;
 
-    const auto output_l1_read_addr = get_read_ptr(cb_id_output);
-    cb_wait_front(cb_id_output, onetile);
-    if (output_is_dram) {
-        noc_async_write_tile(0, dram_output_addrg, output_l1_read_addr);
-    } else {
-        noc_async_write_tile(0, l1_output_addrg, output_l1_read_addr);
-    }
-    noc_async_write_barrier();
-    cb_pop_front(cb_id_output, onetile);
+    Noc noc;
+    DataflowBuffer dfb_output(dfb::output);
+    const auto output_tile_bytes = dfb_output.get_tile_size();
+
+    dfb_output.wait_front(onetile);
+    noc.async_write(dfb_output, s, output_tile_bytes, {.offset_bytes = 0}, {.page_id = 0});
+    noc.async_write_barrier();
+    dfb_output.pop_front(onetile);
 
 }  // void kernel_main()

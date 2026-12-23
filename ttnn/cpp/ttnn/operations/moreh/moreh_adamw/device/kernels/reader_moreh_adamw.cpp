@@ -1,134 +1,116 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
 
-#include "dataflow_api.h"
-#include "ttnn/deprecated/tt_dnn/kernels/dataflow/moreh_common.hpp"
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/kernel/dataflow/moreh_common.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t i = 0;
-    const auto param_addr = get_arg_val<uint32_t>(i++);
-    const auto grad_addr = get_arg_val<uint32_t>(i++);
-    const auto exp_avg_addr = get_arg_val<uint32_t>(i++);
-    const auto exp_avg_sq_addr = get_arg_val<uint32_t>(i++);
-    const auto max_exp_avg_sq_addr = get_arg_val<uint32_t>(i++);
+    const auto lr = get_arg(args::lr);
+    const auto beta1 = get_arg(args::beta1);
+    const auto beta2 = get_arg(args::beta2);
+    const auto eps = get_arg(args::eps);
+    const auto weight_decay = get_arg(args::weight_decay);
+    const auto beta1_exponent = get_arg(args::beta1_exponent);
+    const auto beta2_exponent = get_arg(args::beta2_exponent);
 
-    const auto lr = get_arg_val<uint32_t>(i++);
-    const auto beta1 = get_arg_val<uint32_t>(i++);
-    const auto beta2 = get_arg_val<uint32_t>(i++);
-    const auto eps = get_arg_val<uint32_t>(i++);
-    const auto weight_decay = get_arg_val<uint32_t>(i++);
-    const auto beta1_exponent = get_arg_val<uint32_t>(i++);
-    const auto beta2_exponent = get_arg_val<uint32_t>(i++);
+    const auto step = get_arg(args::step);
+    const auto amsgrad = get_arg(args::amsgrad) == 1;
+    const auto num_tiles_per_core = get_arg(args::num_tiles_per_core);
+    const auto start_id = get_arg(args::start_id);
 
-    const auto step = get_arg_val<uint32_t>(i++);
-    const auto amsgrad = get_arg_val<uint32_t>(i++) == 1;
-    const auto num_tiles_per_core = get_arg_val<uint32_t>(i++);
-    const auto start_id = get_arg_val<uint32_t>(i++);
-
-    constexpr uint32_t cb_id_param = tt::CBIndex::c_0;
-    constexpr uint32_t cb_id_grad = tt::CBIndex::c_1;
-    constexpr uint32_t cb_id_exp_avg = tt::CBIndex::c_2;
-    constexpr uint32_t cb_id_exp_avg_sq = tt::CBIndex::c_3;
+    constexpr auto cb_id_param = dfb::param_in;
+    constexpr auto cb_id_grad = dfb::grad;
+    constexpr auto cb_id_exp_avg = dfb::exp_avg_in;
+    constexpr auto cb_id_exp_avg_sq = dfb::exp_avg_sq_in;
 
     // lr, beta1, beta2, eps, weight_decay
-    constexpr uint32_t cb_scalar_args = tt::CBIndex::c_5;
-    constexpr uint32_t cb_id_one = tt::CBIndex::c_6;
+    constexpr auto cb_scalar_args = dfb::scalar_args;
+    constexpr auto cb_id_one = dfb::one;
 
-    constexpr uint32_t cb_beta1_exponent = tt::CBIndex::c_28;
-    constexpr uint32_t cb_beta2_exponent = tt::CBIndex::c_29;
+    constexpr auto cb_beta1_exponent = dfb::beta1_exponent;
+    constexpr auto cb_beta2_exponent = dfb::beta2_exponent;
 
-    const uint32_t param_tile_bytes = get_tile_size(cb_id_param);
-    const auto param_data_format = get_dataformat(cb_id_param);
-
-    const uint32_t grad_tile_bytes = get_tile_size(cb_id_grad);
-    const auto grad_data_format = get_dataformat(cb_id_grad);
-
-    const uint32_t exp_avg_tile_bytes = get_tile_size(cb_id_exp_avg);
-    const auto exp_avg_data_format = get_dataformat(cb_id_exp_avg);
-
-    const uint32_t exp_avg_sq_tile_bytes = get_tile_size(cb_id_exp_avg_sq);
-    const auto exp_avg_sq_data_format = get_dataformat(cb_id_exp_avg_sq);
-
-    constexpr bool param_is_dram = get_compile_time_arg_val(0) == 1;
-    constexpr bool grad_is_dram = get_compile_time_arg_val(1) == 1;
-    constexpr bool exp_avg_is_dram = get_compile_time_arg_val(2) == 1;
-    constexpr bool exp_avg_sq_is_dram = get_compile_time_arg_val(3) == 1;
-    constexpr bool max_exp_avg_sq_is_dram = get_compile_time_arg_val(4) == 1;
-
-    const InterleavedAddrGenFast<param_is_dram> param_addrg = {
-        .bank_base_address = param_addr, .page_size = param_tile_bytes, .data_format = param_data_format};
-
-    const InterleavedAddrGenFast<grad_is_dram> grad_addrg = {
-        .bank_base_address = grad_addr, .page_size = grad_tile_bytes, .data_format = grad_data_format};
-
-    const InterleavedAddrGenFast<exp_avg_is_dram> exp_avg_addrg = {
-        .bank_base_address = exp_avg_addr, .page_size = exp_avg_tile_bytes, .data_format = exp_avg_data_format};
-
-    const InterleavedAddrGenFast<exp_avg_sq_is_dram> exp_avg_sq_addrg = {
-        .bank_base_address = exp_avg_sq_addr,
-        .page_size = exp_avg_sq_tile_bytes,
-        .data_format = exp_avg_sq_data_format};
+    const auto param_addrg = TensorAccessor(tensor::param_in);
+    const auto grad_addrg = TensorAccessor(tensor::grad);
+    const auto exp_avg_addrg = TensorAccessor(tensor::exp_avg_in);
+    const auto exp_avg_sq_addrg = TensorAccessor(tensor::exp_avg_sq_in);
 
 #ifdef AMSGRAD
-    constexpr uint32_t cb_id_max_exp_avg_sq = tt::CBIndex::c_4;
-    const uint32_t max_exp_avg_sq_tile_bytes = get_tile_size(cb_id_max_exp_avg_sq);
-    const auto max_exp_avg_sq_data_format = get_dataformat(cb_id_max_exp_avg_sq);
-    const InterleavedAddrGenFast<max_exp_avg_sq_is_dram> max_exp_avg_sq_addrg = {
-        .bank_base_address = max_exp_avg_sq_addr,
-        .page_size = max_exp_avg_sq_tile_bytes,
-        .data_format = max_exp_avg_sq_data_format};
+    constexpr auto cb_id_max_exp_avg_sq = dfb::max_exp_avg_sq_in;
+    const auto max_exp_avg_sq_addrg = TensorAccessor(tensor::max_exp_avg_sq_in);
 #endif
 
-    fill_cb_with_value(cb_scalar_args, lr);
-    fill_cb_with_value(cb_scalar_args, beta1);
-    fill_cb_with_value(cb_scalar_args, beta2);
-    fill_cb_with_value(cb_scalar_args, eps);
-    fill_cb_with_value(cb_scalar_args, weight_decay);
-    fill_cb_with_value(cb_beta1_exponent, beta1_exponent);
-    fill_cb_with_value(cb_beta2_exponent, beta2_exponent);
+    DataflowBuffer dfb_scalar(cb_scalar_args);
+    DataflowBuffer dfb_beta1_exp(cb_beta1_exponent);
+    DataflowBuffer dfb_beta2_exp(cb_beta2_exponent);
+    DataflowBuffer dfb_one(cb_id_one);
+    fill_cb_with_value(dfb_scalar, lr);
+    fill_cb_with_value(dfb_scalar, beta1);
+    fill_cb_with_value(dfb_scalar, beta2);
+    fill_cb_with_value(dfb_scalar, eps);
+    fill_cb_with_value(dfb_scalar, weight_decay);
+    fill_cb_with_value(dfb_beta1_exp, beta1_exponent);
+    fill_cb_with_value(dfb_beta2_exp, beta2_exponent);
     union {
         float f;
         uint32_t u;
     } scaler;
     scaler.f = 1.0f;
-    fill_cb_with_value(cb_id_one, scaler.u);
+    fill_cb_with_value(dfb_one, scaler.u);
+
+    Noc noc;
+    DataflowBuffer dfb_param(cb_id_param);
+    DataflowBuffer dfb_grad(cb_id_grad);
+    DataflowBuffer dfb_exp_avg(cb_id_exp_avg);
+    DataflowBuffer dfb_exp_avg_sq(cb_id_exp_avg_sq);
+#ifdef AMSGRAD
+    DataflowBuffer dfb_max_exp_avg_sq(cb_id_max_exp_avg_sq);
+#endif
+
+    const auto param_tile_bytes = dfb_param.get_tile_size();
+    const auto grad_tile_bytes = dfb_grad.get_tile_size();
+    const auto exp_avg_tile_bytes = dfb_exp_avg.get_tile_size();
+    const auto exp_avg_sq_tile_bytes = dfb_exp_avg_sq.get_tile_size();
+#ifdef AMSGRAD
+    const auto max_exp_avg_sq_tile_bytes = dfb_max_exp_avg_sq.get_tile_size();
+#endif
 
     constexpr uint32_t onetile = 1;
     uint32_t end_id = start_id + num_tiles_per_core;
     for (uint32_t i = start_id; i < end_id; ++i) {
-        cb_reserve_back(cb_id_param, onetile);
-        uint32_t param_l1_write_addr = get_write_ptr(cb_id_param);
-        noc_async_read_tile(i, param_addrg, param_l1_write_addr);
-        noc_async_read_barrier();
-        cb_push_back(cb_id_param, onetile);
+        dfb_param.reserve_back(onetile);
+        noc.async_read(param_addrg, dfb_param, param_tile_bytes, {.page_id = i}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        dfb_param.push_back(onetile);
 
-        cb_reserve_back(cb_id_grad, onetile);
-        uint32_t grad_l1_write_addr = get_write_ptr(cb_id_grad);
-        noc_async_read_tile(i, grad_addrg, grad_l1_write_addr);
-        noc_async_read_barrier();
-        cb_push_back(cb_id_grad, onetile);
+        dfb_grad.reserve_back(onetile);
+        noc.async_read(grad_addrg, dfb_grad, grad_tile_bytes, {.page_id = i}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        dfb_grad.push_back(onetile);
 
-        cb_reserve_back(cb_id_exp_avg, onetile);
-        uint32_t exp_avg_l1_write_addr = get_write_ptr(cb_id_exp_avg);
-        noc_async_read_tile(i, exp_avg_addrg, exp_avg_l1_write_addr);
-        noc_async_read_barrier();
-        cb_push_back(cb_id_exp_avg, onetile);
+        dfb_exp_avg.reserve_back(onetile);
+        noc.async_read(exp_avg_addrg, dfb_exp_avg, exp_avg_tile_bytes, {.page_id = i}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        dfb_exp_avg.push_back(onetile);
 
-        cb_reserve_back(cb_id_exp_avg_sq, onetile);
-        uint32_t exp_avg_sq_l1_write_addr = get_write_ptr(cb_id_exp_avg_sq);
-        noc_async_read_tile(i, exp_avg_sq_addrg, exp_avg_sq_l1_write_addr);
-        noc_async_read_barrier();
-        cb_push_back(cb_id_exp_avg_sq, onetile);
+        dfb_exp_avg_sq.reserve_back(onetile);
+        noc.async_read(exp_avg_sq_addrg, dfb_exp_avg_sq, exp_avg_sq_tile_bytes, {.page_id = i}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        dfb_exp_avg_sq.push_back(onetile);
 
 #ifdef AMSGRAD
-        cb_reserve_back(cb_id_max_exp_avg_sq, onetile);
-        uint32_t max_exp_avg_sq_l1_write_addr = get_write_ptr(cb_id_max_exp_avg_sq);
-        noc_async_read_tile(i, max_exp_avg_sq_addrg, max_exp_avg_sq_l1_write_addr);
-        noc_async_read_barrier();
-        cb_push_back(cb_id_max_exp_avg_sq, onetile);
+        dfb_max_exp_avg_sq.reserve_back(onetile);
+        noc.async_read(
+            max_exp_avg_sq_addrg, dfb_max_exp_avg_sq, max_exp_avg_sq_tile_bytes, {.page_id = i}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        dfb_max_exp_avg_sq.push_back(onetile);
 #endif
     }
 }

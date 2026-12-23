@@ -1,61 +1,38 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <semaphore.hpp>
-#include <stdint.h>
+#include "semaphore.hpp"
+#include <cstdint>
 
-#include "hal_types.hpp"
-#include "impl/context/metal_context.hpp"
-#include <umd/device/tt_core_coordinates.h>
+#include <tt-umd/types/core_coordinates.hpp>
 
-namespace tt {
+namespace tt::tt_metal {
 
-namespace tt_metal {
-
-Semaphore::Semaphore(const CoreRangeSet& core_range_set, uint32_t id, uint32_t initial_value) :
-    core_range_set_(core_range_set), id_(id), initial_value_(initial_value), core_type_(CoreType::WORKER) {}
-
-Semaphore::Semaphore(const CoreRangeSet& core_range_set, uint32_t id, uint32_t initial_value, CoreType core_type) :
-    core_range_set_(core_range_set), id_(id), initial_value_(initial_value), core_type_(core_type) {}
+Semaphore::Semaphore(
+    const CoreRangeSet& core_range_set,
+    uint32_t id,
+    uint32_t initial_value,
+    uint32_t l1_alignment,
+    CoreType core_type) :
+    core_range_set_(core_range_set),
+    id_(id),
+    initial_value_(initial_value),
+    core_type_(core_type),
+    l1_alignment_(l1_alignment) {}
 
 Semaphore::Semaphore(const Semaphore& other) = default;
 
-Semaphore& Semaphore::operator=(const Semaphore& other) {
-    if (this != &other) {
-        this->core_range_set_ = other.core_range_set_;
-        this->id_ = other.id_;
-        this->initial_value_ = other.initial_value_;
-        this->core_type_ = other.core_type_;
-    }
-    return *this;
-}
+Semaphore& Semaphore::operator=(const Semaphore& other) = default;
 
-Semaphore::Semaphore(Semaphore&& other) noexcept :
-    core_range_set_(other.core_range_set_),
-    id_(other.id_),
-    initial_value_(other.initial_value_),
-    core_type_(other.core_type_) {}
+Semaphore::Semaphore(Semaphore&& other) noexcept = default;
 
-Semaphore& Semaphore::operator=(Semaphore&& other) noexcept {
-    if (this != &other) {
-        this->core_range_set_ = other.core_range_set_;
-        this->id_ = other.id_;
-        this->initial_value_ = other.initial_value_;
-        this->core_type_ = other.core_type_;
-    }
-    return *this;
-}
+Semaphore& Semaphore::operator=(Semaphore&& other) noexcept = default;
 
 bool Semaphore::initialized_on_logical_core(const CoreCoord& logical_core) const {
     return this->core_range_set_.contains(logical_core);
 }
 
-uint32_t Semaphore::offset() const {
-    uint32_t offset = MetalContext::instance().hal().get_alignment(HalMemType::L1) * id_;
-    return offset;
-}
+uint32_t Semaphore::offset() const { return l1_alignment_ * id_; }
 
-}  // namespace tt_metal
-
-}  // namespace tt
+}  // namespace tt::tt_metal

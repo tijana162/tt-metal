@@ -1,41 +1,37 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/tile_move_copy.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/kernel_thread_globals.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#include "experimental/kernel_args.h"
+#include "dram_read.hpp"
 
-namespace NAMESPACE {
-void MAIN {
-    uint32_t per_core_block_cnt = get_compile_time_arg_val(0);
-    uint32_t per_core_block_dim = get_compile_time_arg_val(1);
+void kernel_main() {
+    // With C compute threads, thread c takes tiles c, c + C, ..., the share a STRIDED binding gives it.
+    const uint32_t num_threads = get_num_threads();
+    const uint32_t total_tiles = get_arg(args::num_tiles);
+    const uint32_t num_tiles = total_tiles / num_threads + (get_my_thread_id() < total_tiles % num_threads ? 1u : 0u);
 
-    init_sfpu(tt::CBIndex::c_0, tt::CBIndex::c_2);
-    copy_tile_init(tt::CBIndex::c_0);
+    DataflowBuffer dfb_in_obj(dfb::in);
+    DataflowBuffer dfb_out_obj(dfb::out);
+    compute_kernel_hw_startup(dfb::in, dfb::out);
 
-    for (uint32_t block_index = 0; block_index < per_core_block_cnt; block_index++) {
-        cb_reserve_back(tt::CBIndex::c_2, per_core_block_dim);
-        for (uint32_t tile_index = 0; tile_index < per_core_block_dim; ++tile_index) {
-            tile_regs_acquire();
-
-            // Pop tile after tile, copy to DST and pack
-            cb_wait_front(tt::CBIndex::c_0, 1);
-
-            copy_tile(tt::CBIndex::c_0, 0, 0);
-
-            tile_regs_commit();
-
-            tile_regs_wait();
-
-            pack_tile(0, tt::CBIndex::c_2);
-
-            cb_pop_front(tt::CBIndex::c_0, 1);
-
-            tile_regs_release();
-        }
-        cb_push_back(tt::CBIndex::c_2, per_core_block_dim);
-    }
+    dram_read::for_each_chunk(num_tiles, [&](uint32_t count) {
+        compute_kernel_lib::copy<
+            compute_kernel_lib::input(
+                dfb::in,
+                compute_kernel_lib::WaitPolicy::PerTile,
+                compute_kernel_lib::PopPolicy::PerTile,
+                compute_kernel_lib::DataFormatReconfig::Disabled),
+            compute_kernel_lib::output(
+                dfb::out,
+                compute_kernel_lib::ReservePolicy::PerTile,
+                compute_kernel_lib::PushPolicy::PerTile,
+                compute_kernel_lib::DataFormatReconfig::Disabled)>(
+            compute_kernel_lib::IterationShape::tiles(count), dfb_in_obj, dfb_out_obj);
+    });
 }
-}  // namespace NAMESPACE

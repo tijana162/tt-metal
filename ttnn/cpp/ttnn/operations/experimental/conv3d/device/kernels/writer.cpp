@@ -1,10 +1,38 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
-#include "dataflow_api.h"
-#include "hostdevcommon/common_values.hpp"
+#include "api/dataflow/dataflow_api.h"
+#include "api/tile_constants.h"
+#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+#include "api/dataflow/noc_semaphore.h"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+
+template <
+    uint32_t tile_bytes,
+    uint32_t matmul_K_t,
+    uint32_t matmul_N_t,
+    uint32_t C_out_t,
+    typename WeightReader,
+    typename WeightCB>
+FORCE_INLINE void read_weight_block(
+    Noc noc,
+    const WeightReader& weight_reader,
+    const WeightCB& cb_weight,
+    uint32_t c_in_offset_t,
+    uint32_t c_out_offset_t) {
+    uint32_t weight_write_offset = 0;
+    for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
+        for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
+            const uint32_t weight_idx = row * C_out_t + col;
+            noc.async_read(
+                weight_reader, cb_weight, tile_bytes, {.page_id = weight_idx}, {.offset_bytes = weight_write_offset});
+            weight_write_offset += tile_bytes;
+        }
+    }
+    noc.async_read_barrier();
+}
 
 void kernel_main() {
     constexpr uint32_t cb_matmul_result_rm = get_compile_time_arg_val(0);
@@ -25,15 +53,22 @@ void kernel_main() {
     constexpr uint32_t matmul_K_t = get_compile_time_arg_val(15);
     constexpr uint32_t matmul_N_t = get_compile_time_arg_val(16);
     constexpr uint32_t num_patches_tile_padded = get_compile_time_arg_val(17);
-    constexpr uint32_t out_row_size_bytes = get_compile_time_arg_val(18);
-    constexpr uint32_t C_out_block_bytes = get_compile_time_arg_val(19);  // padded to tile width
+    constexpr uint32_t C_out_block_bytes = get_compile_time_arg_val(19);
     constexpr bool use_bias = get_compile_time_arg_val(20) == 1;
-    uint32_t semaphore_addr = get_semaphore(get_compile_time_arg_val(21));
+    constexpr uint32_t semaphore_id = get_compile_time_arg_val(21);
+    constexpr bool enable_streaming_output = get_compile_time_arg_val(22) == 1;
+    // Padded-output mode
+    // 0 == compact (page index unchanged).
+    constexpr uint32_t output_pad_h = get_compile_time_arg_val(23);
+    constexpr uint32_t output_pad_w = get_compile_time_arg_val(24);
+    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(25);
+    constexpr bool operand_split = get_compile_time_arg_val(26) == 1;
 
     uint32_t argidx = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t weight_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t bias_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t weight_lo_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t c_in_block_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t c_in_block_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t c_out_block_start = get_arg_val<uint32_t>(argidx++);
@@ -45,142 +80,212 @@ void kernel_main() {
     const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t is_reducer = get_arg_val<uint32_t>(argidx++);
-    const uint32_t reducer_core_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t reducer_core_y = get_arg_val<uint32_t>(argidx++);
     const uint32_t num_workers = get_arg_val<uint32_t>(argidx++);
 
-    const uint64_t reducer_semaphore_noc_addr = get_noc_addr(reducer_core_x, reducer_core_y, semaphore_addr);
-    volatile tt_l1_ptr uint32_t* local_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(semaphore_addr);
+    // Idle row tails have weight landing storage, but are excluded from the sender's ACK count.
+    // Return before constructing pipes: an idle core must not reset a live multicast semaphore.
+    if (c_in_block_start == c_in_block_end) {
+        return;
+    }
 
-    // Get worker core coordinates
-    tt_l1_ptr uint32_t* worker_core_xs = (tt_l1_ptr uint32_t*)(get_arg_addr(argidx));
-    argidx += num_workers;
-    tt_l1_ptr uint32_t* worker_core_ys = (tt_l1_ptr uint32_t*)(get_arg_addr(argidx));
+    Noc noc;
+    experimental::CB cb_out(cb_matmul_result_rm);
+    experimental::CB cb_weight(cb_weight_tiled);
+    experimental::CB cb_weight_lo(operand_split ? cb_weight_lo_tiled : cb_weight_tiled);
+    experimental::CB cb_bias(cb_bias_tiled);
+    experimental::CB cb_interm(cb_matmul_interm_tiled);
+    experimental::CB cb_reduction(cb_reduction_tiled);
+    experimental::CB cb_ack(cb_worker_ack_back);
+    Semaphore<> sem(semaphore_id);
+    constexpr auto out_args = TensorAccessorArgs<27>();
+    constexpr auto weight_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
+    constexpr auto weight_lo_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
+    constexpr auto weight_mcast = dataflow_kernel_lib::McastArgs<
+        get_named_compile_time_arg_val("weights_mcast_ct_offset"),
+        get_named_compile_time_arg_val("weights_mcast_rt_offset")>();
+    auto weight_sender = weight_mcast.optional_sender(noc);
+    auto weight_receiver = weight_mcast.optional_receiver(noc);
+
+    // Reducer coordinates and worker core coordinates are only present when num_workers > 0
+    uint32_t reducer_core_x = 0, reducer_core_y = 0;
+    tt_l1_ptr uint32_t* worker_core_xs = nullptr;
+    tt_l1_ptr uint32_t* worker_core_ys = nullptr;
+    if (num_workers > 0) {
+        reducer_core_x = get_arg_val<uint32_t>(argidx++);
+        reducer_core_y = get_arg_val<uint32_t>(argidx++);
+        worker_core_xs = (tt_l1_ptr uint32_t*)(get_arg_addr(argidx));
+        argidx += num_workers;
+        worker_core_ys = (tt_l1_ptr uint32_t*)(get_arg_addr(argidx));
+    }
 
     constexpr uint32_t tile_bytes = get_tile_size(cb_weight_tiled);
-    constexpr DataFormat data_format = get_dataformat(cb_weight_tiled);
-    const InterleavedAddrGen<true> out_writer = {.bank_base_address = out_addr, .page_size = out_row_size_bytes};
-    const InterleavedAddrGenFast<true> weight_reader = {
-        .bank_base_address = weight_addr, .page_size = tile_bytes, .data_format = data_format};
-    const InterleavedAddrGenFast<true> bias_reader = {
-        .bank_base_address = bias_addr, .page_size = tile_bytes, .data_format = data_format};
+    constexpr uint32_t partials_tile_bytes = get_tile_size(cb_matmul_interm_tiled);
+    const auto out_writer = TensorAccessor(out_args, out_addr);
+    const auto weight_reader = TensorAccessor(weight_args, weight_addr);
+    const auto bias_reader = TensorAccessor(bias_args, bias_addr);
+    const auto weight_lo_reader = TensorAccessor(weight_lo_args, weight_lo_addr);
 
     constexpr uint32_t output_tiles = matmul_M_t * matmul_N_t;
     constexpr uint32_t weight_tiles = matmul_K_t * matmul_N_t;
+    constexpr uint32_t weight_bytes = weight_tiles * tile_bytes;
     constexpr uint32_t C_out_t = C_out_num_blocks * matmul_N_t;
+    constexpr uint32_t H_out_p = H_out + 2 * output_pad_h;
+    constexpr uint32_t W_out_p = W_out + 2 * output_pad_w;
+    constexpr uint32_t T_out_H_out_W_out = T_out * H_out_p * W_out_p;
 
-    for (uint32_t c_in_block = c_in_block_start; c_in_block < c_in_block_end; c_in_block++) {
-        const uint32_t c_in_offset_t = c_in_block * matmul_K_t;
-        // Iterate only over assigned C_out blocks
-        for (uint32_t c_out_block = c_out_block_start; c_out_block < c_out_block_end; c_out_block++) {
-            const uint32_t c_out_offset_t = c_out_block * matmul_N_t;
+    uint32_t weight_round = 0;
+    // Process each batch element
+    for (uint32_t batch_idx = 0; batch_idx < N; batch_idx++) {
+        for (uint32_t c_in_block = c_in_block_start; c_in_block < c_in_block_end; c_in_block++) {
+            const uint32_t c_in_offset_t = c_in_block * matmul_K_t;
+            // Iterate only over assigned C_out blocks
+            for (uint32_t c_out_block = c_out_block_start; c_out_block < c_out_block_end; c_out_block++) {
+                const uint32_t c_out_offset_t = c_out_block * matmul_N_t;
 
-            // Read weights and bias for this block
-            cb_reserve_back(cb_weight_tiled, weight_tiles);
-            uint32_t weight_write_ptr = get_write_ptr(cb_weight_tiled);
-
-            for (uint32_t row = c_in_offset_t; row < c_in_offset_t + matmul_K_t; row++) {
-                for (uint32_t col = c_out_offset_t; col < c_out_offset_t + matmul_N_t; col++) {
-                    uint32_t weight_idx = row * C_out_t + col;
-                    noc_async_read_tile(weight_idx, weight_reader, weight_write_ptr);
-                    weight_write_ptr += tile_bytes;
-                }
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_weight_tiled, weight_tiles);
-
-            if constexpr (use_bias) {
-                if (is_reducer) {
-                    cb_reserve_back(cb_bias_tiled, matmul_N_t);
-                    uint32_t bias_write_ptr = get_write_ptr(cb_bias_tiled);
-                    for (uint32_t i = c_out_offset_t; i < c_out_offset_t + matmul_N_t; i++) {
-                        uint32_t bias_idx = i;
-                        noc_async_read_tile(bias_idx, bias_reader, bias_write_ptr);
-                        bias_write_ptr += tile_bytes;
+                cb_weight.reserve_back(weight_tiles);
+                const uint32_t weight_l1 = cb_weight.get_write_ptr();
+                if constexpr (weight_mcast.active) {
+                    if (weight_sender) {
+                        read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
+                            noc, weight_reader, cb_weight, c_in_offset_t, c_out_offset_t);
+                        weight_sender->send(weight_l1, weight_l1, weight_bytes);
+                    } else {
+                        // All members of a weight group share the same batch/channel loop and CB
+                        // layout. A chain receiver finishes forwarding before compute can use it.
+                        weight_receiver->receive_and_forward(weight_l1, weight_bytes, weight_round++);
                     }
-                    noc_async_read_barrier();
-                    cb_push_back(cb_bias_tiled, matmul_N_t);
+                } else {
+                    read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
+                        noc, weight_reader, cb_weight, c_in_offset_t, c_out_offset_t);
+                    if constexpr (operand_split) {
+                        cb_weight_lo.reserve_back(weight_tiles);
+                        read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
+                            noc, weight_lo_reader, cb_weight_lo, c_in_offset_t, c_out_offset_t);
+                        cb_weight_lo.push_back(weight_tiles);
+                    }
                 }
-            }
+                cb_weight.push_back(weight_tiles);
 
-            // Write output for assigned ranges
-            for (uint32_t t_block = t_out_start; t_block < t_out_end; t_block += T_block_size) {
-                const uint32_t t_block_end = std::min(t_block + T_block_size, t_out_end);
+                if constexpr (use_bias) {
+                    if (is_reducer) {
+                        cb_bias.reserve_back(matmul_N_t);
+                        uint32_t bias_write_offset = 0;
+                        for (uint32_t i = c_out_offset_t; i < c_out_offset_t + matmul_N_t; i++) {
+                            noc.async_read(
+                                bias_reader, cb_bias, tile_bytes, {.page_id = i}, {.offset_bytes = bias_write_offset});
+                            bias_write_offset += tile_bytes;
+                        }
+                        noc.async_read_barrier();
+                        cb_bias.push_back(matmul_N_t);
+                    }
+                }
 
-                for (uint32_t h_block = h_out_start; h_block < h_out_end; h_block += H_block_size) {
-                    const uint32_t h_block_end = std::min(h_block + H_block_size, h_out_end);
+                // Write output for assigned ranges
+                for (uint32_t t_block = t_out_start; t_block < t_out_end; t_block += T_block_size) {
+                    const uint32_t t_block_end = std::min(t_block + T_block_size, t_out_end);
 
-                    for (uint32_t w_block = w_out_start; w_block < w_out_end; w_block += W_block_size) {
-                        const uint32_t w_block_end = std::min(w_block + W_block_size, w_out_end);
+                    for (uint32_t h_block = h_out_start; h_block < h_out_end; h_block += H_block_size) {
+                        const uint32_t h_block_end = std::min(h_block + H_block_size, h_out_end);
 
-                        if (!is_reducer) {
-                            // I'm a worker.
-                            // Wait for compute to finish
-                            cb_wait_front(cb_reduction_tiled, output_tiles);
+                        for (uint32_t w_block = w_out_start; w_block < w_out_end; w_block += W_block_size) {
+                            const uint32_t w_block_end = std::min(w_block + W_block_size, w_out_end);
 
-                            // Reset our semaphore
-                            *local_semaphore_addr_ptr = 0;
+                            if (!is_reducer) {
+                                // I'm a worker.
+                                // Wait for compute to finish.
+                                cb_reduction.wait_front(output_tiles);
 
-                            // Signal to reducer that we have data ready
-                            noc_semaphore_inc(reducer_semaphore_noc_addr, 1);
+                                // Reset our semaphore.
+                                sem.set(0);
 
-                            // Wait for reducer to ack that it has read our data
-                            noc_semaphore_wait(local_semaphore_addr_ptr, 1);
+                                // Signal to reducer that we have data ready.
+                                sem.up(noc, reducer_core_x, reducer_core_y, 1);
 
-                            // Hanshake with compute so it can continue
-                            cb_pop_front(cb_reduction_tiled, output_tiles);
-                            cb_reserve_back(cb_worker_ack_back, 1);
-                            cb_push_back(cb_worker_ack_back, 1);
-                        } else {
-                            // I'm a reducer.
-                            // Wait for all workers to finish
-                            noc_semaphore_wait(local_semaphore_addr_ptr, num_workers);
+                                // Wait for reducer to ack that it has read our data.
+                                sem.wait(1);
 
-                            // Reset our semaphore
-                            *local_semaphore_addr_ptr = 0;
+                                // Handshake with compute so it can continue.
+                                cb_reduction.pop_front(output_tiles);
+                                cb_ack.reserve_back(1);
+                                cb_ack.push_back(1);
+                            } else {
+                                // I'm a reducer.
+                                if (num_workers > 0) {
+                                    // Wait for all workers to finish.
+                                    sem.wait(num_workers);
 
-                            const uint32_t worker_output_read_ptr = get_read_ptr(cb_matmul_interm_tiled);
-                            for (uint32_t worker_idx = 0; worker_idx < num_workers; worker_idx++) {
-                                // Read data from worker into reduction buffer
-                                // Stall if compute has not cleared buffer
-                                cb_reserve_back(cb_reduction_tiled, output_tiles);
-                                uint32_t reduction_write_ptr = get_write_ptr(cb_reduction_tiled);
-                                uint64_t worker_output_read_addr = get_noc_addr(
-                                    worker_core_xs[worker_idx], worker_core_ys[worker_idx], worker_output_read_ptr);
-                                for (uint32_t tile = 0; tile < output_tiles; tile++) {
-                                    noc_async_read(worker_output_read_addr, reduction_write_ptr, tile_bytes);
-                                    worker_output_read_addr += tile_bytes;
-                                    reduction_write_ptr += tile_bytes;
-                                }
-                                noc_async_read_barrier();
-                                cb_push_back(cb_reduction_tiled, output_tiles);
+                                    // Reset our semaphore.
+                                    sem.set(0);
 
-                                const uint64_t worker_semaphore_noc_addr = get_noc_addr(
-                                    worker_core_xs[worker_idx], worker_core_ys[worker_idx], semaphore_addr);
-                                noc_semaphore_inc(worker_semaphore_noc_addr, 1);
-                            }
+                                    const uint32_t worker_output_read_ptr = cb_interm.get_read_ptr();
+                                    for (uint32_t worker_idx = 0; worker_idx < num_workers; worker_idx++) {
+                                        // Read data from worker into reduction buffer.
+                                        cb_reduction.reserve_back(output_tiles);
+                                        const uint16_t worker_x = worker_core_xs[worker_idx];
+                                        const uint16_t worker_y = worker_core_ys[worker_idx];
+                                        UnicastEndpoint ep;
+                                        noc.async_read(
+                                            ep,
+                                            cb_reduction,
+                                            output_tiles * partials_tile_bytes,
+                                            {.noc_x = worker_x, .noc_y = worker_y, .addr = worker_output_read_ptr},
+                                            {.offset_bytes = 0});
+                                        noc.async_read_barrier();
+                                        cb_reduction.push_back(output_tiles);
 
-                            cb_wait_front(cb_matmul_result_rm, output_tiles);
-                            uint32_t cb_read_ptr = get_read_ptr(cb_matmul_result_rm);
-
-                            for (uint32_t t = t_block; t < t_block_end; ++t) {
-                                for (uint32_t h = h_block; h < h_block_end; ++h) {
-                                    for (uint32_t w = w_block; w < w_block_end; ++w) {
-                                        uint32_t out_page_idx = t * H_out * W_out + h * W_out + w;
-                                        uint64_t dst_addr = get_noc_addr(out_page_idx, out_writer);
-                                        dst_addr += c_out_block * C_out_block_bytes;  // Using block index directly
-                                        noc_async_write(cb_read_ptr, dst_addr, C_out_block_bytes);
-                                        cb_read_ptr += C_out_block_bytes;
+                                        sem.up(noc, worker_x, worker_y, 1);
                                     }
                                 }
+
+                                // Streaming output drains one single-tile C_out row at a time to overlap writes with
+                                // the remaining compute tail.
+                                constexpr uint32_t row_tiles = matmul_N_t;
+                                if constexpr (!enable_streaming_output) {
+                                    cb_out.wait_front(output_tiles);
+                                }
+                                uint32_t patch_idx = 0;
+                                uint32_t cb_read_offset = 0;
+                                uint32_t rows_waited = 0;
+                                for (uint32_t t = t_block; t < t_block_end; ++t) {
+                                    for (uint32_t h = h_block; h < h_block_end; ++h) {
+                                        for (uint32_t w = w_block; w < w_block_end; ++w) {
+                                            if constexpr (enable_streaming_output) {
+                                                if (patch_idx % tt::constants::TILE_HEIGHT == 0) {
+                                                    rows_waited++;
+                                                    cb_out.wait_front(rows_waited * row_tiles);
+                                                }
+                                            }
+                                            uint32_t out_page_idx = batch_idx * T_out_H_out_W_out +
+                                                                    t * H_out_p * W_out_p +
+                                                                    (h + output_pad_h) * W_out_p + (w + output_pad_w);
+                                            noc.async_write(
+                                                cb_out,
+                                                out_writer,
+                                                C_out_block_bytes,
+                                                {.offset_bytes = cb_read_offset},
+                                                {.page_id = out_page_idx,
+                                                 .offset_bytes = c_out_block * C_out_block_bytes});
+                                            cb_read_offset += C_out_block_bytes;
+                                            if constexpr (enable_streaming_output) {
+                                                patch_idx++;
+                                            }
+                                        }
+                                    }
+                                }
+                                if constexpr (enable_streaming_output) {
+                                    cb_out.wait_front(output_tiles);
+                                }
+                                noc.async_write_barrier();
+                                cb_out.pop_front(output_tiles);
                             }
-                            noc_async_write_barrier();
-                            cb_pop_front(cb_matmul_result_rm, output_tiles);
                         }
                     }
                 }
             }
         }
     }
+    // Drain outstanding output and multicast writes before retiring on every writer core.
+    noc.async_write_barrier();
+    noc.async_atomic_barrier();
 }

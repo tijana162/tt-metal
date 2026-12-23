@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: (c) 2024 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -26,6 +26,8 @@ public:
     InMemoryTokenDataset& operator=(const InMemoryTokenDataset&) = default;
     InMemoryTokenDataset& operator=(InMemoryTokenDataset&&) = default;
     ~InMemoryTokenDataset() = default;
+
+    [[nodiscard]] size_t get_num_tokens() const;
 
 private:
     [[nodiscard]] size_t get_size_impl() const;

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -22,6 +22,7 @@ from .distributed import (
     get_device_ids,
     create_mesh_device,
     visualize_mesh_device,
+    visualize_tensor,
     visualize_system_mesh,
     distribute,
 )

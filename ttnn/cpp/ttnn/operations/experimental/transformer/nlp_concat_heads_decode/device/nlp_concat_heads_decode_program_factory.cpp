@@ -1,31 +1,35 @@
-// SPDX-FileCopyrightText: © 2024 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/util.hpp>
-#include "nlp_concat_heads_decode_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include "nlp_concat_heads_decode_program_factory.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
-namespace ttnn::operations::experimental::transformer {
+namespace ttnn::experimental::prim {
 
 using namespace tt;
 using namespace tt::constants;
+using namespace tt::tt_metal;
 
-tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_concat_heads_decode(
-    const Tensor& input_tensor, Tensor& output, CoreCoord compute_with_storage_grid_size) {
-    tt_metal::Program program = tt_metal::CreateProgram();
+ttnn::device_operation::ProgramArtifacts NLPConcatHeadsDecodeProgramFactory::create_program_artifacts(
+    const NlpConcatHeadsDecodeParams& /*operation_attributes*/,
+    const NlpConcatHeadsDecodeInputs& tensor_args,
+    Tensor& output) {
+    const auto& input_tensor = tensor_args.input;
+    const auto& input_mesh_tensor = input_tensor.mesh_tensor();
+    const auto& output_mesh_tensor = output.mesh_tensor();
 
     const auto& input_shape = input_tensor.padded_shape();
     const uint32_t head_dim = input_shape[-1];
     const uint32_t batch = input_shape[1];
 
-    tt_metal::IDevice* device = input_tensor.device();
+    tt::DataFormat data_format = tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
 
-    tt::DataFormat cb_data_format = tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-
-    uint32_t single_tile_size = tt_metal::detail::TileSize(cb_data_format);
+    uint32_t single_tile_size = tt::tile_size(data_format);
 
     uint32_t head_tiles = head_dim / TILE_WIDTH;
     uint32_t head_size = head_tiles * single_tile_size;
@@ -37,266 +41,136 @@ tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_concat_heads_decode
     auto q_num_tiles = q_shard_spec.shape[0] * q_shard_spec.shape[1] / TILE_HW;
     auto in_shard_spec = input_tensor.shard_spec().value();
     auto in_cores = in_shard_spec.grid;
-    auto in_num_tiles = in_shard_spec.shape[0] * in_shard_spec.shape[1] / TILE_HW;
 
-    uint32_t q_output_cb_index = CBIndex::c_16;
-    tt_metal::CircularBufferConfig cb_q_output_config =
-        tt_metal::CircularBufferConfig(q_num_tiles * single_tile_size, {{q_output_cb_index, cb_data_format}})
-            .set_page_size(q_output_cb_index, single_tile_size)
-            .set_globally_allocated_address(*output.buffer());
-    auto cb_q_output = tt_metal::CreateCircularBuffer(program, q_cores, cb_q_output_config);
+    // Program-scope resource names (function-local: this op's two factories share a
+    // translation unit under unity builds, so no anonymous-namespace constants).
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const DFBSpecName Q_OUT{"q_out"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
 
-    uint32_t q_base_addr = input_tensor.buffer()->address();
+    // The output-resident DFB: borrowed from the output tensor's L1 shard memory
+    // (the backing address resolves at runtime from the OUTPUT tensor argument).
+    DataflowBufferSpec q_out_dfb{
+        .unique_id = Q_OUT,
+        .entry_size = single_tile_size,
+        .num_entries = q_num_tiles,
+        .data_format_metadata = data_format,
+        .borrowed_from = OUTPUT,
+    };
 
-    // cores to read and write to output
+    // cores to read and write to output. Shard order, not a rectangle anchored at logical (0, 0).
     uint32_t num_cores = q_cores.num_cores();  // number of cores of the output
-    auto core_grid = q_cores.bounding_box();
-    uint32_t num_cores_x = core_grid.end_coord.x + 1, num_cores_y = core_grid.end_coord.y + 1;
-    const auto& cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, true);
+    const auto cores = corerange_to_cores(q_cores, num_cores, /*row_wise=*/true);
 
-    // cores for input
-    uint32_t in_num_cores = in_cores.num_cores();  // number of cores of the input
-    auto in_core_grid = in_cores.bounding_box();
-    uint32_t in_num_cores_x = in_core_grid.end_coord.x + 1, in_num_cores_y = in_core_grid.end_coord.y + 1;
+    // Input tile count is num_x * num_y. grid_size() is the bounding rectangle; end_coord + 1
+    // counts from logical (0, 0) and inflates a grid that does not start there.
+    const auto in_grid_extent = in_cores.bounding_box().grid_size();
+    uint32_t in_num_cores_x = in_grid_extent.x, in_num_cores_y = in_grid_extent.y;
 
-    std::vector<uint32_t> noc_x_coords;
-    noc_x_coords.reserve(in_num_cores_x);
-    for (uint32_t x = 0; x < in_num_cores_x; ++x) {
-        noc_x_coords.push_back(device->worker_core_from_logical_core({x, 0}).x);
-    }
-    std::vector<uint32_t> noc_y_coords;
-    noc_y_coords.reserve(in_num_cores_y);
-    for (uint32_t y = 0; y < in_num_cores_y; ++y) {
-        noc_y_coords.push_back(device->worker_core_from_logical_core({0, y}).y);
-    }
+    // We parallelize the reader on risc0 and risc1, where each risc reads a sub-tile of the input (phase1 and phase2 of
+    // a tile respectively)
+    KernelSpec::CompileTimeArgs reader_compile_time_args{
+        {"element_size", element_size},
+        {"subtile_line_bytes", sub_tile_line_bytes},
+        {"head_size", head_size},
+        {"batch", batch},
+        {"head_size_num_tiles", head_tiles},
+        {"phases_to_read", 1},  // read the first phase
+        {"num_x", in_num_cores_x},
+        {"num_y", in_num_cores_y},
+    };
 
-    // We parallize the reader on risc0 and risc1, where each risc reads a sub-tile of the input (phase1 and phase2 of a
-    // tile respectively)
-    std::vector<uint32_t> reader_compile_time_args = {
-        (std::uint32_t)element_size,
-        (std::uint32_t)sub_tile_line_bytes,
-        q_output_cb_index,
-        head_size,
-        batch,
-        head_tiles,
-        1,  // read the first phase
-        in_num_cores_x,
-        in_num_cores_y};
-    auto reader_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_concat_heads_decode.cpp",
-        q_cores,
-        tt_metal::ReaderDataMovementConfig(reader_compile_time_args));
-    reader_compile_time_args[6] = 2;  // read the second phase
-    auto writer_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_concat_heads_decode.cpp",
-        q_cores,
-        tt_metal::WriterDataMovementConfig(reader_compile_time_args));
+    KernelSpec::CompileTimeArgs writer_compile_time_args = reader_compile_time_args;
+    writer_compile_time_args["phases_to_read"] = 2;  // read the second phase
 
-    uint32_t q_start_addr = q_base_addr;
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/device/kernels/dataflow/"
+            "reader_tm_tile_layout_nlp_concat_heads_decode.cpp",
+        // Both instances of the kernel only raw-write the output-resident DFB (no FIFO ops);
+        // the PRODUCER/CONSUMER split between them is cosmetic 1P+1C to satisfy the validator.
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = Q_OUT,
+            .accessor_name = "q_out",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        }},
+        .tensor_bindings = {TensorBinding{
+            .tensor_parameter_name = INPUT,
+            .accessor_name = "input",
+        }},
+        .compile_time_args = std::move(reader_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"in_tile_offset_by_head"}},
+        .hw_config = create_reader_datamovement_config(),
+    };
+
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/device/kernels/dataflow/"
+            "reader_tm_tile_layout_nlp_concat_heads_decode.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = Q_OUT,
+            .accessor_name = "q_out",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        }},
+        .tensor_bindings = {TensorBinding{
+            .tensor_parameter_name = INPUT,
+            .accessor_name = "input",
+        }},
+        .compile_time_args = std::move(writer_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"in_tile_offset_by_head"}},
+        .hw_config = create_writer_datamovement_config(),
+    };
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
 
     for (uint32_t i = 0; i < num_cores; ++i) {
+        // Each output core i corresponds to head index i. Within the input shard, that head lives in
+        // head-tile (i / 32) at row (i % 32). The two cases below pick the row's byte offset within
+        // a single 32x32 tile (face 0 for rows < 16, face 2 for rows >= 16); add the head-tile skip
+        // to land in the right tile when padded_heads > 32.
+        uint32_t head_tile_idx = i / 32;
+        uint32_t head_in_tile = i % 32;
         uint32_t in_tile_offset_by_batch =
-            i < 16 ? i * sub_tile_line_bytes : (i - 16) * sub_tile_line_bytes + 512 * element_size;
+            (head_in_tile < 16 ? head_in_tile * sub_tile_line_bytes
+                               : (head_in_tile - 16) * sub_tile_line_bytes + 512 * element_size) +
+            head_tile_idx * head_size;
 
         const auto& core = cores[i];
-        std::vector<uint32_t> reader_runtime_args;
-        reader_runtime_args.reserve(2 + in_num_cores_x + in_num_cores_y);
-        reader_runtime_args = {
-            in_tile_offset_by_batch,
-            q_start_addr,
-        };
-        reader_runtime_args.insert(reader_runtime_args.end(), noc_x_coords.begin(), noc_x_coords.end());
-        reader_runtime_args.insert(reader_runtime_args.end(), noc_y_coords.begin(), noc_y_coords.end());
-
-        tt_metal::SetRuntimeArgs(program, reader_kernel_id, core, reader_runtime_args);
-        tt_metal::SetRuntimeArgs(program, writer_kernel_id, core, reader_runtime_args);
+        // Reader and writer instances receive identical per-core values; only the phase CTA differs.
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, core, {{"in_tile_offset_by_head", in_tile_offset_by_batch}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values, core, {{"in_tile_offset_by_head", in_tile_offset_by_batch}});
     }
 
-    auto override_runtime_arguments_callback =
-        [reader_kernel_id, writer_kernel_id, num_cores, cb_q_output, cores, element_size, sub_tile_line_bytes](
-            const void* operation,
-            tt::tt_metal::Program& program,
-            const std::vector<Tensor>& input_tensors,
-            const std::vector<std::optional<const Tensor>>& optional_input_tensors,
-            const std::vector<Tensor>& output_tensors) {
-            auto src_buffer = input_tensors.at(0).buffer();
+    ProgramSpec spec{
+        .name = "nlp_concat_heads_decode",
+        .kernels = {std::move(reader), std::move(writer)},
+        .dataflow_buffers = {std::move(q_out_dfb)},
+        .tensor_parameters =
+            {TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()},
+             // OUTPUT is borrow-only: no kernel binds it, but the Q_OUT DFB borrows its memory.
+             TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()}},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {READER, WRITER},
+            .target_nodes = q_cores,
+        }},
+    };
 
-            auto dst_buffer_query = output_tensors.at(0).buffer();
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {{INPUT, input_mesh_tensor}, {OUTPUT, output_mesh_tensor}};
 
-            UpdateDynamicCircularBufferAddress(program, cb_q_output, *dst_buffer_query);
-
-            uint32_t q_base_addr = input_tensors[0].buffer()->address();
-
-            uint32_t q_start_addr = q_base_addr;
-
-            for (uint32_t i = 0; i < num_cores; ++i) {
-                uint32_t in_tile_offset_by_batch =
-                    i < 16 ? i * sub_tile_line_bytes : (i - 16) * sub_tile_line_bytes + 512 * element_size;
-                const auto& core = cores[i];
-                auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-                runtime_args[0] = in_tile_offset_by_batch;
-                runtime_args[1] = q_start_addr;
-
-                auto& runtime_args_writer = GetRuntimeArgs(program, writer_kernel_id, core);
-                runtime_args_writer[0] = in_tile_offset_by_batch;
-                runtime_args_writer[1] = q_start_addr;
-            }
-        };
-
-    return {.program = std::move(program), .override_runtime_arguments_callback = override_runtime_arguments_callback};
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-tt::tt_metal::operation::ProgramWithCallbacks multi_core_nlp_concat_heads_decode_subcoregrids(
-    const Tensor& input_tensor, Tensor& output, CoreCoord compute_with_storage_grid_size) {
-    tt_metal::Program program = tt_metal::CreateProgram();
-
-    const auto& input_shape = input_tensor.padded_shape();
-    const uint32_t head_dim = input_shape[-1];
-    const uint32_t batch = input_shape[1];
-
-    tt_metal::IDevice* device = input_tensor.device();
-
-    tt::DataFormat cb_data_format = tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-
-    const uint32_t single_tile_size = tt_metal::detail::TileSize(cb_data_format);
-    auto tile_shape = input_tensor.tensor_spec().tile().get_tile_shape();
-    auto tile_h = tile_shape[0];
-    auto tile_w = tile_shape[1];
-    auto tile_hw = tile_h * tile_w;
-
-    auto face_shape = input_tensor.tensor_spec().tile().get_face_shape();
-    auto face_h = face_shape[0];
-    auto face_w = face_shape[1];
-    auto face_hw = face_h * face_w;
-
-    const uint32_t head_tiles = head_dim / tile_w;
-    const uint32_t head_size = head_tiles * single_tile_size;
-
-    const uint32_t element_size = input_tensor.element_size();
-    const uint32_t sub_tile_line_bytes = face_w * element_size;
-    const auto q_shard_spec = output.shard_spec().value();
-    const auto q_cores = q_shard_spec.grid;
-    const auto q_num_tiles = q_shard_spec.shape[0] * q_shard_spec.shape[1] / tile_hw;
-    const auto in_shard_spec = input_tensor.shard_spec().value();
-    const auto in_cores = in_shard_spec.grid;
-    const auto in_num_tiles = in_shard_spec.shape[0] * in_shard_spec.shape[1] / tile_hw;
-
-    uint32_t q_output_cb_index = CBIndex::c_16;
-    tt_metal::CircularBufferConfig cb_q_output_config =
-        tt_metal::CircularBufferConfig(q_num_tiles * single_tile_size, {{q_output_cb_index, cb_data_format}})
-            .set_page_size(q_output_cb_index, single_tile_size)
-            .set_globally_allocated_address(*output.buffer());
-    auto cb_q_output = tt_metal::CreateCircularBuffer(program, q_cores, cb_q_output_config);
-
-    uint32_t q_start_addr = input_tensor.buffer()->address();
-
-    // cores to read and write to output
-    const uint32_t num_cores = q_cores.num_cores();  // number of cores of the output
-    const auto& cores = corerange_to_cores(q_cores, num_cores, true);
-
-    // cores for input
-    const uint32_t in_num_cores = in_cores.num_cores();  // number of cores of the input
-    const auto& in_cores_vec = corerange_to_cores(in_cores, in_num_cores, true);
-
-    std::vector<uint32_t> noc_x_coords;
-    noc_x_coords.reserve(in_num_cores);
-    std::vector<uint32_t> noc_y_coords;
-    noc_y_coords.reserve(in_num_cores);
-    for (uint32_t i = 0; i < in_num_cores; ++i) {
-        noc_x_coords.push_back(device->worker_core_from_logical_core(in_cores_vec[i]).x);
-        noc_y_coords.push_back(device->worker_core_from_logical_core(in_cores_vec[i]).y);
-    }
-
-    // We parallize the reader on risc0 and risc1 as two phases, where each risc reads half-tile of the input (Phase 1
-    // reads left half-tile and Phase 2 reads right half-tile respectively)
-    std::vector<uint32_t> reader_compile_time_args = {
-        (std::uint32_t)element_size,
-        (std::uint32_t)sub_tile_line_bytes,
-        q_output_cb_index,
-        head_size,
-        batch,
-        head_tiles,
-        1,  // read the first phase
-        in_num_cores,
-        face_h,
-        face_hw};
-    auto reader_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_concat_heads_decode_subcoregrid.cpp",
-        q_cores,
-        tt_metal::ReaderDataMovementConfig(reader_compile_time_args));
-    reader_compile_time_args[6] = 2;  // read the second phase
-    auto writer_kernel_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_concat_heads_decode_subcoregrid.cpp",
-        q_cores,
-        tt_metal::WriterDataMovementConfig(reader_compile_time_args));
-
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        // in_tile_offset_by_batch is the start address of each batch in the input tile. The first face_h batches are in
-        // the upper half of the tile and rest are in the lower half of tile.
-        uint32_t in_tile_offset_by_batch = i < face_h ? i * sub_tile_line_bytes : (i + face_h) * sub_tile_line_bytes;
-
-        const auto& core = cores[i];
-        std::vector<uint32_t> reader_runtime_args;
-        reader_runtime_args.reserve(2 + 2 * in_num_cores);
-        reader_runtime_args = {
-            in_tile_offset_by_batch,
-            q_start_addr,
-        };
-        reader_runtime_args.insert(reader_runtime_args.end(), noc_x_coords.begin(), noc_x_coords.end());
-        reader_runtime_args.insert(reader_runtime_args.end(), noc_y_coords.begin(), noc_y_coords.end());
-
-        tt_metal::SetRuntimeArgs(program, reader_kernel_id, core, reader_runtime_args);
-        tt_metal::SetRuntimeArgs(program, writer_kernel_id, core, reader_runtime_args);
-    }
-
-    auto override_runtime_arguments_callback =
-        [reader_kernel_id,
-         writer_kernel_id,
-         num_cores,
-         cb_q_output,
-         cores,
-         element_size,
-         sub_tile_line_bytes,
-         face_h,
-         tile_w](
-            const void* operation,
-            tt::tt_metal::Program& program,
-            const std::vector<Tensor>& input_tensors,
-            const std::vector<std::optional<const Tensor>>& optional_input_tensors,
-            const std::vector<Tensor>& output_tensors) {
-            auto src_buffer = input_tensors.at(0).buffer();
-
-            auto dst_buffer_query = output_tensors.at(0).buffer();
-
-            UpdateDynamicCircularBufferAddress(program, cb_q_output, *dst_buffer_query);
-
-            uint32_t q_start_addr = input_tensors[0].buffer()->address();
-
-            auto& reader_args_by_core = GetRuntimeArgs(program, reader_kernel_id);
-            auto& writer_args_by_core = GetRuntimeArgs(program, writer_kernel_id);
-
-            for (uint32_t i = 0; i < num_cores; ++i) {
-                uint32_t in_tile_offset_by_batch =
-                    i < face_h ? i * sub_tile_line_bytes : (i + face_h) * sub_tile_line_bytes;
-                const auto& core = cores[i];
-                auto& runtime_args_reader = reader_args_by_core[core.x][core.y];
-                runtime_args_reader[0] = in_tile_offset_by_batch;
-                runtime_args_reader[1] = q_start_addr;
-
-                auto& runtime_args_writer = writer_args_by_core[core.x][core.y];
-                runtime_args_writer[0] = in_tile_offset_by_batch;
-                runtime_args_writer[1] = q_start_addr;
-            }
-        };
-
-    return {.program = std::move(program), .override_runtime_arguments_callback = override_runtime_arguments_callback};
-}
-}  // namespace ttnn::operations::experimental::transformer
+}  // namespace ttnn::experimental::prim

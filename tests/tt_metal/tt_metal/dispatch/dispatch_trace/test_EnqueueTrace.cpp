@@ -1,15 +1,15 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <fmt/base.h>
-#include <stdlib.h>
-#include <tt-metalium/command_queue.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <cstdlib>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt_stl/fmt.hpp>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -19,82 +19,153 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "command_queue_fixture.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/data_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/compute_hardware_config.hpp>
+#include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "dispatch_test_utils.hpp"
-#include "env_lib.hpp"
+#include "common/env_lib.hpp"
 #include "gtest/gtest.h"
 #include "hostdevcommon/kernel_structs.h"
 #include "trace/trace_buffer.hpp"
-#include <tt-metalium/kernel_types.hpp>
 #include "multi_command_queue_fixture.hpp"
 #include "random_program_fixture.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/common/scoped_timer.hpp"
-#include "umd/device/tt_core_coordinates.h"
+#include <tt-umd/types/core_coordinates.hpp>
 #include "distributed/mesh_trace.hpp"
+
+// Access to internal API: ProgramImpl::get_id
+#include "impl/program/program_impl.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 
 using std::vector;
 using namespace tt;
 
-Program create_simple_unary_program(Buffer& input, Buffer& output) {
-    Program program = CreateProgram();
-    IDevice* device = input.device();
-    CoreCoord worker = {0, 0};
-    auto reader_kernel = CreateKernel(
-        program,
-        "tt_metal/kernels/dataflow/reader_unary.cpp",
-        worker,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
-
-    auto writer_kernel = CreateKernel(
-        program,
-        "tt_metal/kernels/dataflow/writer_unary.cpp",
-        worker,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
-    auto sfpu_kernel = CreateKernel(
-        program,
-        "tt_metal/kernels/compute/eltwise_sfpu.cpp",
-        worker,
-        ComputeConfig{
-            .math_approx_mode = true,
-            .compile_args = {1, 1},
-            .defines = {{"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", "exp_tile_init(); exp_tile(0);"}}});
-
-    CircularBufferConfig input_cb_config = CircularBufferConfig(2048, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
-                                               .set_page_size(tt::CBIndex::c_0, 2048);
-
-    CoreRange core_range({0, 0});
-    CreateCircularBuffer(program, core_range, input_cb_config);
-    std::shared_ptr<RuntimeArgs> writer_runtime_args = std::make_shared<RuntimeArgs>();
-    std::shared_ptr<RuntimeArgs> reader_runtime_args = std::make_shared<RuntimeArgs>();
-
-    *writer_runtime_args = {
-        &output,
-        (uint32_t)0,
-        output.num_pages()
+Program create_simple_unary_program(distributed::MeshDevice& mesh_device, Buffer& input, Buffer& output) {
+    const NodeCoord node{0, 0};
+    const DFBSpecName input_dfb{"input_dfb"};
+    const DFBSpecName output_dfb{"output_dfb"};
+    const KernelSpecName reader{"reader"};
+    const KernelSpecName writer{"writer"};
+    const KernelSpecName compute{"compute"};
+    const uint32_t tile_size = tt::tile_size(tt::DataFormat::Float16_b);
+    const uint32_t num_tiles = input.num_pages();
+    const DataMovementHardwareConfig::DataMovement2XXConfig explicit_sync_config{
+        .disable_dfb_implicit_sync_for_all = true,
     };
 
-    *reader_runtime_args = {
-        &input,
-        (uint32_t)0,
-        input.num_pages()
+    const KernelSpec reader_spec{
+        .unique_id = reader,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {{
+            .dfb_spec_name = input_dfb,
+            .accessor_name = "out",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+            .access_pattern = DFBAccessPattern::STRIDED,
+        }},
+        .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "bank_id", "num_tiles"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1,
+                        .noc = NOC::RISCV_1_default,
+                    },
+                .config_2xx = explicit_sync_config,
+            },
     };
+    const KernelSpec writer_spec{
+        .unique_id = writer,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {{
+            .dfb_spec_name = output_dfb,
+            .accessor_name = "in",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+            .access_pattern = DFBAccessPattern::STRIDED,
+        }},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::RISCV_0_default,
+                    },
+                .config_2xx = explicit_sync_config,
+            },
+    };
+    const KernelSpec compute_spec{
+        .unique_id = compute,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_sfpu_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options =
+            {.defines = {{"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", "exp_tile_init(); exp_tile(0);"}}},
+        .dfb_bindings =
+            {{
+                 .dfb_spec_name = input_dfb,
+                 .accessor_name = "in",
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = output_dfb,
+                 .accessor_name = "out",
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
+             }},
+        .compile_time_args = {{"per_core_block_cnt", num_tiles}, {"per_core_block_size", 1u}},
+        .hw_config = ComputeHardwareConfig{.sfpu_precision_mode = Precision::Approximate},
+    };
+    const ProgramSpec spec{
+        .name = "simple_unary",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers =
+            {DataflowBufferSpec{
+                 .unique_id = input_dfb,
+                 .entry_size = tile_size,
+                 .num_entries = num_tiles,
+                 .data_format_metadata = tt::DataFormat::Float16_b,
+             },
+             DataflowBufferSpec{
+                 .unique_id = output_dfb,
+                 .entry_size = tile_size,
+                 .num_entries = num_tiles,
+                 .data_format_metadata = tt::DataFormat::Float16_b,
+             }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {reader, writer, compute}, .target_nodes = node}},
+    };
+    Program program = Program(mesh_device, spec);
 
-    SetRuntimeArgs(device, detail::GetKernel(program, writer_kernel), worker, writer_runtime_args);
-    SetRuntimeArgs(device, detail::GetKernel(program, reader_kernel), worker, reader_runtime_args);
-
-    CircularBufferConfig output_cb_config = CircularBufferConfig(2048, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}})
-                                                .set_page_size(tt::CBIndex::c_16, 2048);
-
-    CreateCircularBuffer(program, core_range, output_cb_config);
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = reader,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"src_addr", static_cast<uint32_t>(input.address())}, {"bank_id", 0u}, {"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = writer,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst_addr", static_cast<uint32_t>(output.address())},
+                 {"bank_id", 0u},
+                 {"num_tiles", output.num_pages()}}),
+        },
+    };
+    program.set_program_run_args(run_args);
     return program;
 }
 
@@ -119,9 +190,9 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTrace) {
 
     // Create program and add to workload
     distributed::MeshWorkload workload;
-    Program simple_program =
-        create_simple_unary_program(*input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
-    distributed::AddProgramToMeshWorkload(workload, std::move(simple_program), device_range_);
+    Program simple_program = create_simple_unary_program(
+        *this->device_, *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+    workload.add_program(device_range_, std::move(simple_program));
 
     vector<uint32_t> input_data(input->get_device_buffer(zero_coord_)->size() / sizeof(uint32_t), 0);
     for (uint32_t i = 0; i < input_data.size(); i++) {
@@ -143,18 +214,18 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTrace) {
 
     distributed::EnqueueWriteMeshBuffer(data_movement_queue, input, input_data, true);
 
-    auto tid = distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+    auto tid = this->device_->begin_mesh_trace(mesh_command_queue);
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-    distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), tid);
+    this->device_->end_mesh_trace(mesh_command_queue, tid);
 
-    distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), tid, true);
+    this->device_->replay_mesh_trace(mesh_command_queue, tid, true);
     distributed::ReadShard(data_movement_queue, trace_output_data, output, distributed::MeshCoordinate{0, 0}, true);
     // distributed::EnqueueReadMeshBuffer(data_movement_queue, trace_output_data, output, true);
     EXPECT_TRUE(eager_output_data == trace_output_data);
 
     // Done
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), tid);  //?
+    this->device_->release_mesh_trace(tid);  //?
 }
 
 TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceLoops) {
@@ -170,9 +241,9 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceLoop
 
     // Create program and add to workload
     distributed::MeshWorkload workload;
-    Program simple_program =
-        create_simple_unary_program(*input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
-    distributed::AddProgramToMeshWorkload(workload, std::move(simple_program), device_range_);
+    Program simple_program = create_simple_unary_program(
+        *this->device_, *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+    workload.add_program(device_range_, std::move(simple_program));
 
     vector<uint32_t> input_data(input->get_device_buffer(zero_coord_)->size() / sizeof(uint32_t), 0);
     for (uint32_t i = 0; i < input_data.size(); i++) {
@@ -198,13 +269,13 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceLoop
         distributed::EnqueueWriteMeshBuffer(data_movement_queue, input, input_data, true);
 
         if (not trace_captured) {
-            trace_id = distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+            trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), trace_id);
+            this->device_->end_mesh_trace(mesh_command_queue, trace_id);
             trace_captured = true;
         }
 
-        distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), trace_id, false);
+        this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
         distributed::ReadShard(data_movement_queue, trace_outputs[i], output, distributed::MeshCoordinate{0, 0}, true);
 
         // Expect same output across all loops
@@ -213,7 +284,7 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceLoop
 
     // Done
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceBenchmark) {
@@ -234,9 +305,9 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceBenc
 
     // Create program and add to workload
     distributed::MeshWorkload workload;
-    Program simple_program =
-        create_simple_unary_program(*input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
-    distributed::AddProgramToMeshWorkload(workload, std::move(simple_program), device_range_);
+    Program simple_program = create_simple_unary_program(
+        *this->device_, *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+    workload.add_program(device_range_, std::move(simple_program));
 
     vector<uint32_t> input_data(input->get_device_buffer(zero_coord_)->size() / sizeof(uint32_t), 0);
     for (uint32_t i = 0; i < input_data.size(); i++) {
@@ -282,15 +353,15 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceBenc
     }
 
     // Capture trace on a trace queue
-    auto tid = distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+    auto tid = this->device_->begin_mesh_trace(mesh_command_queue);
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-    distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), tid);
+    this->device_->end_mesh_trace(mesh_command_queue, tid);
 
     // Trace mode execution
     for (auto i = 0; i < num_loops; i++) {
         tt::ScopedTimer timer("Trace loop " + std::to_string(i));
         distributed::EnqueueWriteMeshBuffer(mesh_command_queue, input, input_data, kNonBlocking);
-        distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), tid, kNonBlocking);
+        this->device_->replay_mesh_trace(mesh_command_queue, tid, kNonBlocking);
         distributed::ReadShard(
             mesh_command_queue, trace_outputs[i], output, distributed::MeshCoordinate{0, 0}, kNonBlocking);
     }
@@ -300,13 +371,13 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceBenc
     for (auto i = 0; i < num_loops; i++) {
         EXPECT_TRUE(trace_outputs[i] == trace_outputs[0]);
     }
-    distributed::ReleaseTrace(this->device_.get(), tid);
+    this->device_->release_mesh_trace(tid);
 }
 
 TEST_F(UnitMeshCQTraceFixture, TensixInstantiateTraceSanity) {
     CreateDevices(2048);
     auto mesh_device = this->devices_[0];
-    auto& mesh_command_queue = mesh_device->mesh_command_queue();
+    auto& mesh_command_queue = mesh_device->mesh_command_queue(0);
 
     distributed::ReplicatedBufferConfig replicated_config{.size = 2048};
     distributed::DeviceLocalBufferConfig device_config{.page_size = 2048, .buffer_type = BufferType::DRAM};
@@ -320,36 +391,36 @@ TEST_F(UnitMeshCQTraceFixture, TensixInstantiateTraceSanity) {
 
     // Create program and add to workload
     distributed::MeshWorkload workload;
-    Program simple_program =
-        create_simple_unary_program(*input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
-    distributed::AddProgramToMeshWorkload(workload, std::move(simple_program), device_range_);
+    Program simple_program = create_simple_unary_program(
+        *mesh_device, *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+    workload.add_program(device_range_, std::move(simple_program));
 
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload, true);
-    auto tid = distributed::BeginTraceCapture(mesh_device.get(), mesh_command_queue.id());
+    auto tid = mesh_device->begin_mesh_trace(mesh_command_queue);
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload, kNonBlocking);
-    distributed::EndTraceCapture(mesh_device.get(), mesh_command_queue.id(), tid);
+    mesh_device->end_mesh_trace(mesh_command_queue, tid);
 
     // Instantiate a trace on a device bound command queue
     auto trace_inst = mesh_device->get_mesh_trace(tid);
     vector<uint32_t> data_fd, data_bd;
 
-    // Backdoor read the trace buffer - using the actual device buffer
-    auto device_buffer = trace_inst->mesh_buffer->get_device_buffer(distributed::MeshCoordinate{0, 0});
-    detail::ReadFromBuffer(*device_buffer, data_bd);
+    // Backdoor read the trace buffer
+    slow_dispatch::ReadFromBuffer(*trace_inst->mesh_buffer, data_bd);
 
     // Frontdoor read the trace buffer
-    data_fd.resize(device_buffer->size() / sizeof(uint32_t));
-    EnqueueReadBuffer(mesh_device->get_devices()[0]->command_queue(), *device_buffer, data_fd.data(), kBlocking);
+    data_fd.resize(data_bd.size());
+    distributed::ReadShard(
+        mesh_command_queue, data_fd, trace_inst->mesh_buffer, distributed::MeshCoordinate{0, 0}, kBlocking);
     EXPECT_EQ(data_fd, data_bd);
 
     log_trace(LogTest, "Trace buffer content: {}", data_fd);
-    distributed::ReleaseTrace(mesh_device.get(), tid);
+    mesh_device->release_mesh_trace(tid);
 }
 
 TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramTraceCapture) {
     CreateDevices(2048);
     auto mesh_device = this->devices_[0];
-    auto& mesh_command_queue = mesh_device->mesh_command_queue();
+    auto& mesh_command_queue = mesh_device->mesh_command_queue(0);
 
     distributed::ReplicatedBufferConfig replicated_config{.size = 2048};
     distributed::DeviceLocalBufferConfig device_config{.page_size = 2048, .buffer_type = BufferType::DRAM};
@@ -358,9 +429,9 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramTraceCapture) {
 
     // Create program and add to workload
     distributed::MeshWorkload workload;
-    Program simple_program =
-        create_simple_unary_program(*input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
-    distributed::AddProgramToMeshWorkload(workload, std::move(simple_program), device_range_);
+    Program simple_program = create_simple_unary_program(
+        *mesh_device, *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+    workload.add_program(device_range_, std::move(simple_program));
 
     vector<uint32_t> input_data(input->get_device_buffer(zero_coord_)->size() / sizeof(uint32_t), 0);
     for (uint32_t i = 0; i < input_data.size(); i++) {
@@ -378,34 +449,34 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramTraceCapture) {
 
     distributed::EnqueueWriteMeshBuffer(mesh_command_queue, input, input_data, true);
 
-    auto tid = distributed::BeginTraceCapture(mesh_device.get(), mesh_command_queue.id());
+    auto tid = mesh_device->begin_mesh_trace(mesh_command_queue);
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-    distributed::EndTraceCapture(mesh_device.get(), mesh_command_queue.id(), tid);
+    mesh_device->end_mesh_trace(mesh_command_queue, tid);
 
     // Create and Enqueue a Program with a live trace to ensure that a warning is generated
     auto input_temp = distributed::MeshBuffer::create(replicated_config, device_config, mesh_device.get());
     auto output_temp = distributed::MeshBuffer::create(replicated_config, device_config, mesh_device.get());
     distributed::MeshWorkload temp_workload;
     Program simple_program_temp = create_simple_unary_program(
-        *input_temp->get_device_buffer(zero_coord_), *output_temp->get_device_buffer(zero_coord_));
-    distributed::AddProgramToMeshWorkload(temp_workload, std::move(simple_program_temp), device_range_);
+        *mesh_device, *input_temp->get_device_buffer(zero_coord_), *output_temp->get_device_buffer(zero_coord_));
+    temp_workload.add_program(device_range_, std::move(simple_program_temp));
     distributed::EnqueueMeshWorkload(mesh_command_queue, temp_workload, true);
 
     // Run trace that can clobber the temporary buffers created above
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-    distributed::ReplayTrace(mesh_device.get(), mesh_command_queue.id(), tid, true);
+    mesh_device->replay_mesh_trace(mesh_command_queue, tid, true);
     distributed::ReadShard(mesh_command_queue, trace_output_data, output, distributed::MeshCoordinate{0, 0}, true);
     EXPECT_TRUE(eager_output_data == trace_output_data);
 
     // Done
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(mesh_device.get(), tid);
+    mesh_device->release_mesh_trace(tid);
 }
 
 TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramDeviceCapture) {
     CreateDevices(2048);
     auto mesh_device = this->devices_[0];
-    auto& mesh_command_queue = mesh_device->mesh_command_queue();
+    auto& mesh_command_queue = mesh_device->mesh_command_queue(0);
 
     distributed::ReplicatedBufferConfig replicated_config{.size = 2048};
     distributed::DeviceLocalBufferConfig device_config{.page_size = 2048, .buffer_type = BufferType::DRAM};
@@ -428,8 +499,8 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramDeviceCapture) {
     // EAGER MODE EXECUTION
     if (has_eager) {
         Program simple_program = create_simple_unary_program(
-            *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
-        distributed::AddProgramToMeshWorkload(workload, std::move(simple_program), device_range_);
+            *mesh_device, *input->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+        workload.add_program(device_range_, std::move(simple_program));
 
         distributed::EnqueueWriteMeshBuffer(mesh_command_queue, input, input_data, true);
         distributed::EnqueueMeshWorkload(mesh_command_queue, workload, true);
@@ -444,12 +515,12 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramDeviceCapture) {
 
         if (!has_trace) {
             // Program must be cached first
-            tid = distributed::BeginTraceCapture(mesh_device.get(), mesh_command_queue.id());
+            tid = mesh_device->begin_mesh_trace(mesh_command_queue);
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            distributed::EndTraceCapture(mesh_device.get(), mesh_command_queue.id(), tid);
+            mesh_device->end_mesh_trace(mesh_command_queue, tid);
             has_trace = true;
         }
-        distributed::ReplayTrace(mesh_device.get(), mesh_command_queue.id(), tid, true);
+        mesh_device->replay_mesh_trace(mesh_command_queue, tid, true);
 
         distributed::ReadShard(mesh_command_queue, trace_output_data, output, distributed::MeshCoordinate{0, 0}, true);
         if (has_eager) {
@@ -459,14 +530,14 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueProgramDeviceCapture) {
 
     // Done
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(mesh_device.get(), tid);
+    mesh_device->release_mesh_trace(tid);
 }
 
 TEST_F(UnitMeshCQTraceFixture, TensixEnqueueTwoProgramTrace) {
     CreateDevices(6144);
     // Get command queue from device for this test, since its running in async mode
     auto mesh_device = this->devices_[0];
-    auto& mesh_command_queue = mesh_device->mesh_command_queue();
+    auto& mesh_command_queue = mesh_device->mesh_command_queue(0);
 
     distributed::ReplicatedBufferConfig replicated_config{.size = 2048};
     distributed::DeviceLocalBufferConfig device_config{.page_size = 2048, .buffer_type = BufferType::DRAM};
@@ -477,13 +548,13 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueTwoProgramTrace) {
     // Create two programs and add to workload
     distributed::MeshWorkload workload0;
     distributed::MeshWorkload workload1;
-    Program op0 =
-        create_simple_unary_program(*input->get_device_buffer(zero_coord_), *interm->get_device_buffer(zero_coord_));
-    Program op1 =
-        create_simple_unary_program(*interm->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+    Program op0 = create_simple_unary_program(
+        *mesh_device, *input->get_device_buffer(zero_coord_), *interm->get_device_buffer(zero_coord_));
+    Program op1 = create_simple_unary_program(
+        *mesh_device, *interm->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
 
-    distributed::AddProgramToMeshWorkload(workload0, std::move(op0), device_range_);
-    distributed::AddProgramToMeshWorkload(workload1, std::move(op1), device_range_);
+    workload0.add_program(device_range_, std::move(op0));
+    workload1.add_program(device_range_, std::move(op1));
 
     vector<uint32_t> input_data(input->get_device_buffer(zero_coord_)->size() / sizeof(uint32_t), 0);
     for (uint32_t i = 0; i < input_data.size(); i++) {
@@ -531,21 +602,21 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueTwoProgramTrace) {
     }
 
     // Capture trace on a trace queue
-    auto tid = distributed::BeginTraceCapture(mesh_device.get(), mesh_command_queue.id());
+    auto tid = mesh_device->begin_mesh_trace(mesh_command_queue);
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload0, kNonBlocking);
     distributed::EnqueueMeshWorkload(mesh_command_queue, workload1, kNonBlocking);
-    distributed::EndTraceCapture(mesh_device.get(), mesh_command_queue.id(), tid);
+    mesh_device->end_mesh_trace(mesh_command_queue, tid);
 
     // Trace mode execution
     for (auto i = 0; i < num_loops; i++) {
         ScopedTimer timer("Trace loop " + std::to_string(i));
         distributed::EnqueueWriteMeshBuffer(mesh_command_queue, input, input_data, kNonBlocking);
-        distributed::ReplayTrace(mesh_device.get(), mesh_command_queue.id(), tid, kNonBlocking);
+        mesh_device->replay_mesh_trace(mesh_command_queue, tid, kNonBlocking);
         distributed::ReadShard(
             mesh_command_queue, trace_outputs[i], output, distributed::MeshCoordinate{0, 0}, kNonBlocking);
     }
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(mesh_device.get(), tid);
+    mesh_device->release_mesh_trace(tid);
 
     // Expect same output across all loops
     for (auto i = 0; i < num_loops; i++) {
@@ -554,17 +625,18 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueTwoProgramTrace) {
 }
 
 TEST_F(UnitMeshCQTraceFixture, TensixEnqueueMultiProgramTraceBenchmark) {
-    CreateDevices(6144);
+    uint32_t num_loops = parse_env<int>("TT_METAL_TRACE_LOOPS", 4);
+    uint32_t num_programs = parse_env<int>("TT_METAL_TRACE_PROGRAMS", 4);
+    constexpr uint32_t trace_bytes_per_program = 2048;
+    CreateDevices(num_programs * trace_bytes_per_program + kMaxTraceBufPageSize);
     auto mesh_device = this->devices_[0];
-    auto& mesh_command_queue = mesh_device->mesh_command_queue();
+    auto& mesh_command_queue = mesh_device->mesh_command_queue(0);
 
     distributed::ReplicatedBufferConfig replicated_config{.size = 2048};
     distributed::DeviceLocalBufferConfig device_config{.page_size = 2048, .buffer_type = BufferType::DRAM};
     auto input = distributed::MeshBuffer::create(replicated_config, device_config, mesh_device.get());
     auto output = distributed::MeshBuffer::create(replicated_config, device_config, mesh_device.get());
 
-    uint32_t num_loops = parse_env<int>("TT_METAL_TRACE_LOOPS", 4);
-    uint32_t num_programs = parse_env<int>("TT_METAL_TRACE_PROGRAMS", 4);
     vector<std::shared_ptr<distributed::MeshBuffer>> interm_buffers;
 
     vector<uint32_t> input_data(input->get_device_buffer(zero_coord_)->size() / sizeof(uint32_t), 0);
@@ -577,19 +649,24 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueMultiProgramTraceBenchmark) {
     for (int i = 0; i < num_programs; i++) {
         interm_buffers.push_back(distributed::MeshBuffer::create(replicated_config, device_config, mesh_device.get()));
         distributed::MeshWorkload workload;
-        Program program;
+        Program program = CreateProgram(*mesh_device);
         if (i == 0) {
             program = create_simple_unary_program(
-                *input->get_device_buffer(zero_coord_), *interm_buffers[i]->get_device_buffer(zero_coord_));
+                *mesh_device,
+                *input->get_device_buffer(zero_coord_),
+                *interm_buffers[i]->get_device_buffer(zero_coord_));
         } else if (i == (num_programs - 1)) {
             program = create_simple_unary_program(
-                *interm_buffers[i - 1]->get_device_buffer(zero_coord_), *output->get_device_buffer(zero_coord_));
+                *mesh_device,
+                *interm_buffers[i - 1]->get_device_buffer(zero_coord_),
+                *output->get_device_buffer(zero_coord_));
         } else {
             program = create_simple_unary_program(
+                *mesh_device,
                 *interm_buffers[i - 1]->get_device_buffer(zero_coord_),
                 *interm_buffers[i]->get_device_buffer(zero_coord_));
         }
-        distributed::AddProgramToMeshWorkload(workload, std::move(program), device_range_);
+        workload.add_program(device_range_, std::move(program));
         workloads.push_back(std::move(workload));
     }
 
@@ -624,82 +701,84 @@ TEST_F(UnitMeshCQTraceFixture, TensixEnqueueMultiProgramTraceBenchmark) {
     }
 
     // Capture trace on a trace queue
-    auto tid = distributed::BeginTraceCapture(mesh_device.get(), mesh_command_queue.id());
+    auto tid = mesh_device->begin_mesh_trace(mesh_command_queue);
     for (uint32_t i = 0; i < num_programs; i++) {
         distributed::EnqueueMeshWorkload(mesh_command_queue, workloads[i], kNonBlocking);
     }
-    distributed::EndTraceCapture(mesh_device.get(), mesh_command_queue.id(), tid);
+    mesh_device->end_mesh_trace(mesh_command_queue, tid);
 
     // Trace mode execution
     for (auto i = 0; i < num_loops; i++) {
         ScopedTimer timer("Trace loop " + std::to_string(i));
         distributed::EnqueueWriteMeshBuffer(mesh_command_queue, input, input_data, kNonBlocking);
-        distributed::ReplayTrace(mesh_device.get(), mesh_command_queue.id(), tid, kNonBlocking);
+        mesh_device->replay_mesh_trace(mesh_command_queue, tid, kNonBlocking);
         distributed::ReadShard(
             mesh_command_queue, trace_outputs[i], output, distributed::MeshCoordinate{0, 0}, kNonBlocking);
     }
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(mesh_device.get(), tid);
+    mesh_device->release_mesh_trace(tid);
 }
 
 }  // end namespace basic_tests
 
 TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestSimpleProgramsTrace) {
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
-        this->create_kernel(program, CoreType::WORKER, true);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(CoreType::WORKER, true));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestSimpleProgramsTrace) {
-    if (!does_device_have_active_eth_cores(this->device_->get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device " << this->device_->get_devices()[0]->id()
-                     << " does not have any active ethernet cores";
+    if (not this->slow_dispatch_) {
+        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
+    }
+    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
+        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
     }
 
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
+        Program program = CreateProgram(*this->device_);
         this->create_kernel(program, CoreType::ETH, true);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, std::move(program));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestSimpleProgramsTrace) {
-    if (!does_device_have_active_eth_cores(this->device_->get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device " << this->device_->get_devices()[0]->id()
-                     << " does not have any active ethernet cores";
+    if (not this->slow_dispatch_) {
+        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
+    }
+    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
+        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
     }
 
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
+        Program program = CreateProgram(*this->device_);
 
         bool eth_kernel_added_to_program = false;
         if (rand() % 2 == 0) {
@@ -710,77 +789,79 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestSimpleProgramsTrace
             this->create_kernel(program, CoreType::WORKER, true);
         }
 
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, std::move(program));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
-TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestProgramsTrace) {
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+TEST_F(UnitMeshRandomProgramTraceFixture, NIGHTLY_TensixTestProgramsTrace) {
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
-        this->create_kernel(program, CoreType::WORKER);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(CoreType::WORKER));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestProgramsTrace) {
-    if (!does_device_have_active_eth_cores(this->device_->get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device " << this->device_->get_devices()[0]->id()
-                     << " does not have any active ethernet cores";
+    if (not this->slow_dispatch_) {
+        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
+    }
+    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
+        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
     }
 
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
+        Program program = CreateProgram(*this->device_);
         // Large eth kernels currently don't fit in the ring buffer, so we're reducing the max number of RTAs
         // and the max kernel size to ensure that the kernel can fit in the ring buffer
         KernelProperties kernel_properties;
         kernel_properties.max_kernel_size_bytes = MAX_KERNEL_SIZE_BYTES / 2;
         kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS / 4;
         this->create_kernel(program, CoreType::ETH, false, kernel_properties);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, std::move(program));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTrace) {
-    if (!does_device_have_active_eth_cores(this->device_->get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device " << this->device_->get_devices()[0]->id()
-                     << " does not have any active ethernet cores";
+    if (not this->slow_dispatch_) {
+        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
+    }
+    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
+        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
     }
 
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
+        Program program = CreateProgram(*this->device_);
 
         bool eth_kernel_added_to_program = false;
         if (rand() % 2 == 0) {
@@ -800,25 +881,23 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTrace) {
         }
         program.set_runtime_id(i);
 
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, std::move(program));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
-TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestAlternatingLargeAndSmallProgramsTrace) {
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+TEST_F(UnitMeshRandomProgramTraceFixture, NIGHTLY_TensixTestAlternatingLargeAndSmallProgramsTrace) {
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
-
         KernelProperties kernel_properties;
         if (i % 2 == 0) {
             kernel_properties = this->get_large_kernel_properties();
@@ -826,26 +905,24 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestAlternatingLargeAndSmallProg
             kernel_properties = this->get_small_kernel_properties();
         }
 
-        this->create_kernel(program, CoreType::WORKER, false, kernel_properties);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(
+            device_range_, this->create_program_with_kernel(CoreType::WORKER, false, kernel_properties));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
-TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestLargeProgramFollowedBySmallProgramsTrace) {
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+TEST_F(UnitMeshRandomProgramTraceFixture, NIGHTLY_TensixTestLargeProgramFollowedBySmallProgramsTrace) {
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
-
         KernelProperties kernel_properties;
         if (i == 0) {
             kernel_properties = this->get_large_kernel_properties();
@@ -853,26 +930,24 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestLargeProgramFollowedBySmallP
             kernel_properties = this->get_small_kernel_properties();
         }
 
-        this->create_kernel(program, CoreType::WORKER, false, kernel_properties);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(
+            device_range_, this->create_program_with_kernel(CoreType::WORKER, false, kernel_properties));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestLargeProgramInBetweenFiveSmallProgramsTrace) {
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     for (uint32_t i = 0; i < NUM_WORKLOADS; i++) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
-
         KernelProperties kernel_properties;
         if (i % 6 == 0) {
             kernel_properties = this->get_large_kernel_properties();
@@ -880,19 +955,19 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestLargeProgramInBetweenFiveSma
             kernel_properties = this->get_small_kernel_properties();
         }
 
-        this->create_kernel(program, CoreType::WORKER, false, kernel_properties);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(
+            device_range_, this->create_program_with_kernel(CoreType::WORKER, false, kernel_properties));
         distributed::EnqueueMeshWorkload(mesh_command_queue, this->workloads[i], false);
     }
 
     const distributed::MeshTraceId trace_id = this->trace_programs();
 
     distributed::Finish(mesh_command_queue);
-    distributed::ReleaseTrace(this->device_.get(), trace_id);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestProgramsTraceAndNoTrace) {
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     std::vector<distributed::MeshTraceId> trace_ids;
     std::unordered_map<uint64_t, distributed::MeshTraceId> program_ids_to_trace_ids;
@@ -901,46 +976,45 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixTestProgramsTraceAndNoTrace) {
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
-        this->create_kernel(program, CoreType::WORKER);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, this->create_program_with_kernel(CoreType::WORKER));
         tt::tt_metal::distributed::MeshWorkload& workload = this->workloads[i];
         const bool use_trace = (rand() % 2) == 0;
         if (use_trace) {
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            const distributed::MeshTraceId trace_id =
-                distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+            const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), trace_id);
+            this->device_->end_mesh_trace(mesh_command_queue, trace_id);
             trace_ids.push_back(trace_id);
-            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].get_id(), trace_id);
+            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].impl().get_id(), trace_id);
         }
     }
     distributed::Finish(mesh_command_queue);
 
     for (auto& workload : this->workloads) {
-        const uint64_t program_id = workload.get_programs()[device_range_].get_id();
+        const uint64_t program_id = workload.get_programs()[device_range_].impl().get_id();
         const bool use_trace = program_ids_to_trace_ids.contains(program_id);
         if (use_trace) {
             const distributed::MeshTraceId trace_id = program_ids_to_trace_ids[program_id];
-            distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), trace_id, false);
+            this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
         }
         distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
     }
 
     distributed::Finish(mesh_command_queue);
     for (const distributed::MeshTraceId trace_id : trace_ids) {
-        distributed::ReleaseTrace(this->device_.get(), trace_id);
+        this->device_->release_mesh_trace(trace_id);
     }
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestProgramsTraceAndNoTrace) {
-    if (!does_device_have_active_eth_cores(this->device_->get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device " << this->device_->get_devices()[0]->id()
-                     << " does not have any active ethernet cores";
+    if (not this->slow_dispatch_) {
+        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
+    }
+    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
+        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
     }
 
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     std::vector<distributed::MeshTraceId> trace_ids;
     std::unordered_map<uint64_t, distributed::MeshTraceId> program_ids_to_trace_ids;
@@ -949,53 +1023,54 @@ TEST_F(UnitMeshRandomProgramTraceFixture, ActiveEthTestProgramsTraceAndNoTrace) 
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
+        Program program = CreateProgram(*this->device_);
         // Large eth kernels currently don't fit in the ring buffer, so we're reducing the max number of RTAs
         // and the max kernel size to ensure that the kernel can fit in the ring buffer
         KernelProperties kernel_properties;
         kernel_properties.max_kernel_size_bytes = MAX_KERNEL_SIZE_BYTES / 2;
         kernel_properties.max_num_rt_args = MAX_NUM_RUNTIME_ARGS / 4;
         this->create_kernel(program, CoreType::ETH, false, kernel_properties);
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, std::move(program));
         tt::tt_metal::distributed::MeshWorkload& workload = this->workloads[i];
 
         const bool use_trace = (rand() % 2) == 0;
         if (use_trace) {
             ;
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            const distributed::MeshTraceId trace_id =
-                distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+            const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), trace_id);
+            this->device_->end_mesh_trace(mesh_command_queue, trace_id);
             trace_ids.push_back(trace_id);
-            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].get_id(), trace_id);
+            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].impl().get_id(), trace_id);
         }
     }
     distributed::Finish(mesh_command_queue);
 
     for (auto& workload : this->workloads) {
-        const uint64_t program_id = workload.get_programs()[device_range_].get_id();
+        const uint64_t program_id = workload.get_programs()[device_range_].impl().get_id();
         const bool use_trace = program_ids_to_trace_ids.contains(program_id);
         if (use_trace) {
             const distributed::MeshTraceId trace_id = program_ids_to_trace_ids[program_id];
-            distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), trace_id, false);
+            this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
         }
         distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
     }
 
     distributed::Finish(mesh_command_queue);
     for (const distributed::MeshTraceId trace_id : trace_ids) {
-        distributed::ReleaseTrace(this->device_.get(), trace_id);
+        this->device_->release_mesh_trace(trace_id);
     }
 }
 
 TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTraceAndNoTrace) {
-    if (!does_device_have_active_eth_cores(this->device_->get_devices()[0])) {
-        GTEST_SKIP() << "Skipping test because device " << this->device_->get_devices()[0]->id()
-                     << " does not have any active ethernet cores";
+    if (not this->slow_dispatch_) {
+        GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
+    }
+    if (!does_device_have_active_eth_cores(this->device_->impl().get_devices()[0])) {
+        GTEST_SKIP() << "Skipping test because device does not have any active ethernet cores";
     }
 
-    auto& mesh_command_queue = this->device_->mesh_command_queue();
+    auto& mesh_command_queue = this->device_->mesh_command_queue(0);
 
     std::vector<distributed::MeshTraceId> trace_ids;
     std::unordered_map<uint64_t, distributed::MeshTraceId> program_ids_to_trace_ids;
@@ -1004,7 +1079,7 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTraceAndNoT
         if (i % 10 == 0) {
             log_info(tt::LogTest, "Creating Program {}", i);
         }
-        Program program = CreateProgram();
+        Program program = CreateProgram(*this->device_);
 
         bool eth_kernel_added_to_program = false;
         if (rand() % 2 == 0) {
@@ -1023,37 +1098,176 @@ TEST_F(UnitMeshRandomProgramTraceFixture, TensixActiveEthTestProgramsTraceAndNoT
             this->create_kernel(program, CoreType::WORKER, false, kernel_properties);
         }
 
-        distributed::AddProgramToMeshWorkload(this->workloads[i], std::move(program), device_range_);
+        this->workloads[i].add_program(device_range_, std::move(program));
         tt::tt_metal::distributed::MeshWorkload& workload = this->workloads[i];
 
         const bool use_trace = (rand() % 2) == 0;
         if (use_trace) {
             ;
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            const distributed::MeshTraceId trace_id =
-                distributed::BeginTraceCapture(this->device_.get(), mesh_command_queue.id());
+            const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
             distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
-            distributed::EndTraceCapture(this->device_.get(), mesh_command_queue.id(), trace_id);
+            this->device_->end_mesh_trace(mesh_command_queue, trace_id);
             trace_ids.push_back(trace_id);
-            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].get_id(), trace_id);
+            program_ids_to_trace_ids.emplace(workload.get_programs()[device_range_].impl().get_id(), trace_id);
         }
     }
     distributed::Finish(mesh_command_queue);
 
     for (auto& workload : this->workloads) {
-        const uint64_t program_id = workload.get_programs()[device_range_].get_id();
+        const uint64_t program_id = workload.get_programs()[device_range_].impl().get_id();
         const bool use_trace = program_ids_to_trace_ids.contains(program_id);
         if (use_trace) {
             const distributed::MeshTraceId trace_id = program_ids_to_trace_ids[program_id];
-            distributed::ReplayTrace(this->device_.get(), mesh_command_queue.id(), trace_id, false);
+            this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
         }
         distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
     }
 
     distributed::Finish(mesh_command_queue);
     for (const distributed::MeshTraceId trace_id : trace_ids) {
-        distributed::ReleaseTrace(this->device_.get(), trace_id);
+        this->device_->release_mesh_trace(trace_id);
     }
+}
+
+// Enqueues the same DFB program twice inside a single trace with different DFB
+// configs between the two uses.  After replay, reads the config values each
+// execution wrote to L1 and verifies they match the configs that were active at
+// capture time.
+TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueDFBProgramTrace) {
+    constexpr uint32_t entry_size_a = 1024;
+    constexpr uint32_t num_entries_a = 16;
+    constexpr uint32_t entry_size_b = 512;
+    constexpr uint32_t num_entries_b = 32;
+    static_assert(entry_size_a * num_entries_a == entry_size_b * num_entries_b, "total DFB size must be equal");
+    constexpr uint32_t dfb_total_size = entry_size_a * num_entries_a;
+
+    CreateDevice(dfb_total_size * 4);
+
+    const NodeCoord node{0, 0};
+    constexpr uint32_t extent_record_bytes = 8 * sizeof(uint32_t);
+    constexpr uint32_t extent_record_words = extent_record_bytes / sizeof(uint32_t);
+    const uint32_t l1_alignment = this->device_->allocator()->get_alignment(BufferType::L1);
+    const uint32_t records_bytes = tt::align(4 * extent_record_bytes, l1_alignment);
+    const uint32_t producer_record_address_a = static_cast<uint32_t>(this->device_->l1_size_per_core()) - records_bytes;
+    const uint32_t consumer_record_address_a = producer_record_address_a + extent_record_bytes;
+    const uint32_t producer_record_address_b = consumer_record_address_a + extent_record_bytes;
+    const uint32_t consumer_record_address_b = producer_record_address_b + extent_record_bytes;
+
+    const DFBSpecName dfb{"dfb"};
+    const KernelSpecName producer{"producer"};
+    const KernelSpecName consumer{"consumer"};
+    const ProgramSpec spec{
+        .name = "dfb_run_overrides_in_trace",
+        .kernels =
+            {KernelSpec{
+                 .unique_id = producer,
+                 .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_extent_probe_dm.cpp",
+                 .num_threads = 1,
+                 .dfb_bindings =
+                     {{.dfb_spec_name = dfb,
+                       .accessor_name = "out",
+                       .endpoint_type = DFBEndpointType::PRODUCER,
+                       .access_pattern = DFBAccessPattern::STRIDED}},
+                 .compile_time_args = {{"num_tc_snapshots", 1u}, {"rotate_tc", 0u}, {"credits_to_post", 0u}},
+                 .runtime_arg_schema = {.runtime_arg_names = {"result_l1_addr"}},
+                 .hw_config =
+                     DataMovementHardwareConfig{
+                         .config_1xx =
+                             DataMovementHardwareConfig::DataMovement1XXConfig{
+                                 .processor = DataMovementProcessor::RISCV_0,
+                                 .noc = NOC::RISCV_0_default,
+                             },
+                         .config_2xx =
+                             DataMovementHardwareConfig::DataMovement2XXConfig{
+                                 .disable_dfb_implicit_sync_for = {dfb},
+                             },
+                     },
+             },
+             KernelSpec{
+                 .unique_id = consumer,
+                 .source = "tests/tt_metal/tt_metal/test_kernels/compute/dfb_extent_probe_compute.cpp",
+                 .num_threads = 1,
+                 .dfb_bindings =
+                     {{.dfb_spec_name = dfb,
+                       .accessor_name = "in",
+                       .endpoint_type = DFBEndpointType::CONSUMER,
+                       .access_pattern = DFBAccessPattern::STRIDED}},
+                 .compile_time_args =
+                     {{"num_tc_snapshots", 1u},
+                      {"rotate_tc", 0u},
+                      {"drain_producer_rotate_credits", 0u},
+                      {"drain_last_tc_credit", 0u},
+                      {"num_producers", 1u}},
+                 .runtime_arg_schema = {.runtime_arg_names = {"result_l1_addr"}},
+                 .hw_config = ComputeHardwareConfig{},
+             }},
+        .dataflow_buffers = {DataflowBufferSpec{
+            .unique_id = dfb,
+            .entry_size = entry_size_a,
+            .num_entries = num_entries_a,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {producer, consumer}, .target_nodes = node}},
+    };
+
+    distributed::MeshWorkload workload;
+    workload.add_program(device_range_, Program(*this->device_, spec));
+    Program& program = workload.get_programs().at(device_range_);
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = producer,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", producer_record_address_a}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = consumer,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", consumer_record_address_a}}),
+        },
+    };
+    program.set_program_run_args(run_args);
+
+    distributed::MeshCommandQueue& mesh_command_queue = this->device_->mesh_command_queue(0);
+    distributed::EnqueueMeshWorkload(mesh_command_queue, workload, true);
+    {
+        vector<uint32_t> records;
+        slow_dispatch::ReadFromL1(*this->device_, node, producer_record_address_a, 2 * extent_record_bytes, records);
+        EXPECT_EQ(records[0], entry_size_a) << "eager: producer entry_size mismatch";
+        EXPECT_EQ(records[extent_record_words], entry_size_a) << "eager: consumer entry_size mismatch";
+    }
+
+    const distributed::MeshTraceId trace_id = this->device_->begin_mesh_trace(mesh_command_queue);
+    distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
+    run_args.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = producer,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", producer_record_address_b}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = consumer,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_l1_addr", consumer_record_address_b}}),
+        },
+    };
+    run_args.dfb_run_overrides = {{.dfb = dfb, .entry_size = entry_size_b, .num_entries = num_entries_b}};
+    program.set_program_run_args(run_args);
+    distributed::EnqueueMeshWorkload(mesh_command_queue, workload, false);
+    this->device_->end_mesh_trace(mesh_command_queue, trace_id);
+
+    vector<uint32_t> zeros(records_bytes / sizeof(uint32_t), 0);
+    slow_dispatch::WriteToL1(*this->device_, node, producer_record_address_a, zeros);
+
+    this->device_->replay_mesh_trace(mesh_command_queue, trace_id, true);
+
+    vector<uint32_t> records;
+    slow_dispatch::ReadFromL1(*this->device_, node, producer_record_address_a, 4 * extent_record_bytes, records);
+    EXPECT_EQ(records[0], entry_size_a) << "trace execution 1: producer entry_size mismatch";
+    EXPECT_EQ(records[extent_record_words], entry_size_a) << "trace execution 1: consumer entry_size mismatch";
+    EXPECT_EQ(records[2 * extent_record_words], entry_size_b) << "trace execution 2: producer entry_size mismatch";
+    EXPECT_EQ(records[3 * extent_record_words], entry_size_b) << "trace execution 2: consumer entry_size mismatch";
+
+    distributed::Finish(mesh_command_queue);
+    this->device_->release_mesh_trace(trace_id);
 }
 
 }  // namespace tt::tt_metal

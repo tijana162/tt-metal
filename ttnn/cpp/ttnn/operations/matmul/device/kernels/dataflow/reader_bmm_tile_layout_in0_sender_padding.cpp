@@ -1,70 +1,107 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// reader_bmm_tile_layout_in0_sender_padding_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this
+// file serves the consumers still on the legacy API. Until the last of them migrates and this
+// file is retired, changes here likely belong in the fork too.
+
 #include <stdint.h>
 
-#include "dataflow_api.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
-#include "pad_tile.hpp"
-
+#include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 void kernel_main() {
-    uint32_t rt_args_idx = 0;
-    // in0 tensor args
-    const uint32_t in0_tensor_addr = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t in0_tensor_start_tile_id = get_arg_val<uint32_t>(rt_args_idx++);
-    // in0 mcast args
-    const uint32_t in0_mcast_dest_noc_start_x = get_arg_val<uint32_t>(rt_args_idx++);
-    const uint32_t in0_mcast_dest_noc_start_y = get_arg_val<uint32_t>(rt_args_idx++);
-    const uint32_t in0_mcast_dest_noc_end_x = get_arg_val<uint32_t>(rt_args_idx++);
-    const uint32_t in0_mcast_dest_noc_end_y = get_arg_val<uint32_t>(rt_args_idx++);
-
-    // padding args
-    const uint32_t last_block_h = get_arg_val<uint32_t>(rt_args_idx++);
-    // sparsity args
-    const uint32_t sparsity_addr = get_arg_val<uint32_t>(rt_args_idx++);
-
     // COMPILE TIME ARGS
-    // interleaved accessor args
-    constexpr bool in0_is_dram = get_compile_time_arg_val(0) == 1;
-
     // in0 tensor args
-    constexpr uint32_t in0_tensor_stride_w = get_compile_time_arg_val(1);
-    constexpr uint32_t in0_tensor_stride_h = get_compile_time_arg_val(2);
-    constexpr uint32_t in0_tensor_next_inner_dim_block_stride = get_compile_time_arg_val(3);
-    constexpr uint32_t in0_tensor_next_h_dim_block_stride = get_compile_time_arg_val(4);
+    constexpr uint32_t in0_tensor_stride_w = get_compile_time_arg_val(0);
+    constexpr uint32_t in0_tensor_stride_h = get_compile_time_arg_val(1);
+    constexpr uint32_t in0_tensor_next_inner_dim_block_stride = get_compile_time_arg_val(2);
+    constexpr uint32_t in0_tensor_next_h_dim_block_stride = get_compile_time_arg_val(3);
     // in0 block args
-    constexpr uint32_t in0_block_w = get_compile_time_arg_val(5);
-    constexpr uint32_t in0_block_h = get_compile_time_arg_val(6);
-    constexpr uint32_t in0_block_num_tiles = get_compile_time_arg_val(7);
-    constexpr uint32_t in0_last_ktile_w = get_compile_time_arg_val(8);
+    constexpr uint32_t in0_block_w = get_compile_time_arg_val(4);
+    constexpr uint32_t in0_block_h = get_compile_time_arg_val(5);
+    constexpr uint32_t in0_block_num_tiles = get_compile_time_arg_val(6);
+    constexpr uint32_t in0_last_ktile_w = get_compile_time_arg_val(7);
+    constexpr uint32_t in0_last_ktile_h = get_compile_time_arg_val(8);
 
-    constexpr bool extract_shard_sub_blocks = (bool)get_compile_time_arg_val(9);
+    constexpr bool extract_shard_sub_blocks = static_cast<bool>(get_compile_time_arg_val(9));
     constexpr uint32_t shard_width_in_tiles = get_compile_time_arg_val(10);
     constexpr uint32_t shard_height_in_tiles = get_compile_time_arg_val(11);
     // in0/in1 common args
     constexpr uint32_t num_blocks_inner_dim = get_compile_time_arg_val(12);
     constexpr uint32_t num_blocks_w_dim = get_compile_time_arg_val(13);
     constexpr uint32_t num_blocks_h_dim = get_compile_time_arg_val(14);
-    // in0 mcast args
-    uint32_t in0_mcast_sender_semaphore_addr = get_semaphore(get_compile_time_arg_val(15));
-    uint32_t in0_mcast_receiver_semaphore_addr = get_semaphore(get_compile_time_arg_val(16));
-    constexpr uint32_t in0_mcast_num_dests = get_compile_time_arg_val(17);
-    constexpr uint32_t in0_mcast_num_cores = get_compile_time_arg_val(18);
     // batch args
-    constexpr uint32_t MtKt = get_compile_time_arg_val(19);  // if 0
-    constexpr uint32_t batch = get_compile_time_arg_val(20);
+    constexpr uint32_t MtKt = get_compile_time_arg_val(15);  // if 0
+    constexpr uint32_t in0_B = get_compile_time_arg_val(16);
+    constexpr uint32_t in1_B = get_compile_time_arg_val(17);
+    constexpr bool in0_reuse_in_CB = get_compile_time_arg_val(18) == 1;
 
     // sparsity args
-    constexpr uint32_t batchB = get_compile_time_arg_val(21);
-    constexpr bool sparsity_is_dram = (bool)get_compile_time_arg_val(22);
-    constexpr uint32_t sparsity_log2_of_pagesize = get_compile_time_arg_val(23);
 
-    constexpr bool fuse_op = (bool)get_compile_time_arg_val(24);
+    constexpr uint32_t batchB = get_compile_time_arg_val(19);
+    constexpr uint32_t sparsity_pagesize = get_compile_time_arg_val(20);
+    // Boolean that is set when input A is sparse. If set, both input A and B are assumed to be sparse.
+    // Based on the sparsity tensor, the corresponding batch in input A and B are skipped.
+    constexpr bool bcast_A = static_cast<bool>(get_compile_time_arg_val(21));
+    // This boolean is set when the number of batches is only known at runtime, typically based on a sparsity tensor.
+    constexpr bool get_batch_from_reader = static_cast<bool>(get_compile_time_arg_val(22));
+
+    constexpr bool fuse_op = static_cast<bool>(get_compile_time_arg_val(23));
+
+    constexpr auto in0_args = TensorAccessorArgs<24>();
+
+    constexpr auto sparsity_args = TensorAccessorArgs<decltype(in0_args)::next_compile_time_args_offset()>();
+
+    // Number of valid (non-zero sparsity) batches the receiver and compute kernels are configured to
+    // process. When nnz is supplied (get_batch_from_reader == false), those kernels loop exactly
+    // num_batch_compute times, while this sender only multicasts once per non-zero sparsity entry, i.e.
+    // count_nonzero(sparsity) times. The op silently requires count_nonzero(sparsity) == num_batch_compute;
+    // if they disagree, the receivers wait on multicasts that never come (or the sender waits on receivers
+    // that already finished) and the device deadlocks. count_nonzero(sparsity) is data-dependent and only
+    // known here at runtime, so we validate it on-device by counting the multicasts we actually issue and
+    // asserting the contract holds -- surfacing a loud assert (under watcher) instead of a silent hang.
+    // See https://github.com/tenstorrent/tt-metal/issues/45943.
+    [[maybe_unused]] constexpr uint32_t num_batch_compute =
+        get_compile_time_arg_val(decltype(sparsity_args)::next_compile_time_args_offset());
+    uint32_t rt_args_idx = 0;
+    // in0 tensor args
+    const uint32_t in0_tensor_addr = get_arg_val<uint32_t>(static_cast<int>(rt_args_idx++));
+    uint32_t in0_tensor_start_tile_id = get_arg_val<uint32_t>(static_cast<int>(rt_args_idx++));
+    // padding args
+    const uint32_t last_block_h = get_arg_val<uint32_t>(static_cast<int>(rt_args_idx++));
+    // sparsity args
+    const uint32_t sparsity_addr = get_arg_val<uint32_t>(static_cast<int>(rt_args_idx++));
+
+    // 0 is used to specify "INVALID" state, i.e. when the multicasted data has not been received by the receiver.
+    // 0x1 is used to specify "VALID" state, i.e. when the batch is valid.
+    // 0x2 is used to specify "IGNORE_BATCH" state, i.e. when the batch is not valid.
+    constexpr uint32_t IGNORE_BATCH = 0x2;
 
     // When sparsity is disabled, we just loop once
     constexpr uint32_t batchB_lim = batchB == 0 ? 1u : batchB;
+
+    // Indexed/gather mode: iterate only the num_active selected sparse groups (the ids the caller
+    // passed in the `indices` operand). Every iterated batch is valid -- no sparsity scan, no skip,
+    // no validity multicast -- so this sender never has to look at the id list itself: A is either
+    // broadcast (bcast_A) or already compact and advanced sequentially per iteration (!bcast_A).
+    // Every factory that builds this kernel passes "num_active"; only the sparse matmul factory ever
+    // sets it non-zero. 0 means not indexed, i.e. the unchanged dense sparsity-scan path.
+    constexpr uint32_t num_active = get_named_compile_time_arg_val("num_active");
+    constexpr bool use_indices = num_active > 0;
+    constexpr uint32_t batch_loop_lim = use_indices ? num_active : batchB_lim;
 
     MatmulOpReceiver fused_op_receiver;
     if constexpr (fuse_op) {
@@ -75,10 +112,22 @@ void kernel_main() {
             in0_block_w /* tiles_per_block (in the same dimension as tensor slice) */
         );
     }
-
-    constexpr uint32_t cb_id_in0 = 0;
-    constexpr uint32_t in0_single_tile_size_bytes = get_tile_size(cb_id_in0);
+    constexpr uint32_t dfb_id_in0 = get_named_compile_time_arg_val("cb_in0");
+    constexpr uint32_t in0_single_tile_size_bytes = get_tile_size(dfb_id_in0);
+    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
+    // interleaved in0 CB pages are sized to match (see the program factory). The NOC reads the
+    // unpadded tile of data into each padded slot, and tiles are laid out / multicast at the padded
+    // stride. No-op when already aligned. The sharded path keeps the natural (unpadded) stride.
+    constexpr uint32_t in0_aligned_tile_size_bytes =
+        (in0_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+#ifdef IN0_SHARDED
     constexpr uint32_t in0_block_size_bytes = in0_block_num_tiles * in0_single_tile_size_bytes;
+#else
+    constexpr uint32_t in0_block_size_bytes = in0_block_num_tiles * in0_aligned_tile_size_bytes;
+#endif
+
+    const Noc noc;
+    DataflowBuffer dfb_in0(dfb_id_in0);
 
 #ifdef IN0_SHARDED
     // In case we need to send multiple blocks per shard, in0 sharded cb is cb2 and we extract the sub-blocks to cb0
@@ -90,92 +139,118 @@ void kernel_main() {
 
     uint32_t noc_shard_read_start_addr = 0;
     if constexpr (extract_shard_sub_blocks) {
-        constexpr uint32_t cb_id_in2 = 2;  // in0 sharded cb if extract_shard_sub_blocks
-        noc_shard_read_start_addr = get_read_ptr(cb_id_in2);
-    } else {
-        cb_reserve_back(cb_id_in0, shard_num_tiles);
-        cb_push_back(cb_id_in0, shard_num_tiles);
+        constexpr uint32_t dfb_id_in2 =
+            get_named_compile_time_arg_val("cb_in0_sharded");  // in0 sharded cb if extract_shard_sub_blocks
+        const DataflowBuffer dfb_in2(dfb_id_in2);
+        noc_shard_read_start_addr = dfb_in2.get_read_ptr();
     }
+
 #else
-    constexpr DataFormat in0_data_format = get_dataformat(cb_id_in0);
-    constexpr const uint32_t in0_tile_hw = get_tile_hw(cb_id_in0);
-    const InterleavedAddrGenFast<in0_is_dram, in0_tile_hw> s0 = {
-        .bank_base_address = in0_tensor_addr, .page_size = in0_single_tile_size_bytes, .data_format = in0_data_format};
-#endif
+    const auto s0 = TensorAccessor(in0_args, in0_tensor_addr);
+#endif  // IN0_SHARDED
 
     // sparsity accessor
-    constexpr uint32_t cb_id_sparsity = tt::CBIndex::c_6;
-    const InterleavedPow2AddrGenFast<sparsity_is_dram> s_sparsity = {
-        .bank_base_address = sparsity_addr, .log_base_2_of_page_size = sparsity_log2_of_pagesize};
+    constexpr uint32_t dfb_id_sparsity = get_named_compile_time_arg_val("cb_sparsity");
+    DataflowBuffer dfb_sparsity(dfb_id_sparsity);
+    const auto s_sparsity = TensorAccessor(sparsity_args, sparsity_addr);
 
-#ifndef SKIP_MCAST
-    // Set ur local VALID value, to be mcasted to destinations flag address after the data has been mcasted
-    volatile tt_l1_ptr uint32_t* in0_mcast_receiver_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in0_mcast_receiver_semaphore_addr);
-    *(in0_mcast_receiver_semaphore_addr_ptr) = VALID;
-    // local address that will be atomically incremented by mcast receivers, to know when all receivers are ready
-    // to receive the mcast
-    volatile tt_l1_ptr uint32_t* in0_mcast_sender_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in0_mcast_sender_semaphore_addr);
+    // Multicast arguments follow the operation-owned argument setup.
+    constexpr dataflow_kernel_lib::McastArgs<
+        get_named_compile_time_arg_val("in0_mcast_ct_offset"),
+        get_named_compile_time_arg_val("in0_mcast_rt_offset")>
+        in0_mcast_args;
 
-    const uint64_t in0_mcast_receiver_semaphore_noc_addr = get_noc_multicast_addr(
-        in0_mcast_dest_noc_start_x,
-        in0_mcast_dest_noc_start_y,
-        in0_mcast_dest_noc_end_x,
-        in0_mcast_dest_noc_end_y,
-        in0_mcast_receiver_semaphore_addr);
-
-    const uint64_t in0_multicast_data_noc = get_noc_multicast_addr(
-        in0_mcast_dest_noc_start_x, in0_mcast_dest_noc_start_y, in0_mcast_dest_noc_end_x, in0_mcast_dest_noc_end_y, 0);
-
+    auto in0_pipe = in0_mcast_args.optional_sender(noc);
 #ifdef IN0_SHARDED
-    uint32_t in0_start_address = get_write_ptr(cb_id_in0);
-#endif
-#endif
+    uint32_t in0_start_address = dfb_in0.get_write_ptr();
+#endif  // IN0_SHARDED
 
     uint32_t l1_write_addr_sparsity = 0;
-    if constexpr (batchB > 0) {
-        cb_reserve_back(cb_id_sparsity, 1);
-        l1_write_addr_sparsity = get_write_ptr(cb_id_sparsity);
+    if constexpr (batchB > 0 && !use_indices) {
+        dfb_sparsity.reserve_back(1);
+        l1_write_addr_sparsity = dfb_sparsity.get_write_ptr();
     }
 
-    for (uint32_t b = 0; b < batch; ++b) {
-        if constexpr (batchB > 0) {
-            noc_async_read_page(b, s_sparsity, l1_write_addr_sparsity);
-            noc_async_read_barrier();
+    // Counts the in0 multicasts actually issued (one per non-zero sparsity entry). Used to validate
+    // count_nonzero(sparsity) == num_batch_compute when nnz is supplied (see num_batch_compute above).
+    [[maybe_unused]] uint32_t num_valid_batches = 0;
+
+    // Broadcast-A reuse (in0_B == 1, in1_B > 1): the in0 buffer holds one per-core copy of A
+    // (per_core_M * K tiles, i.e. num_blocks_h_dim * num_blocks_inner_dim blocks), but compute consumes
+    // num_blocks_h_dim * num_blocks_w_dim * num_blocks_inner_dim blocks per batch. Batch 0 leaves the
+    // buffer in exactly the order compute re-reads it only when one outer block count is 1: with
+    // h == 1 each W block is the same K pass again, and with w == 1 the buffer is the whole M x K image
+    // filled once. Then the extra batches just replay pointer credits. With both > 1 later W blocks
+    // overwrite earlier M blocks, so the extra batches re-read A from DRAM instead.
+    // See https://github.com/tenstorrent/tt-metal/issues/57183.
+    constexpr bool in0_replay_in_buffer = in0_reuse_in_CB && (num_blocks_h_dim == 1 || num_blocks_w_dim == 1);
+    constexpr bool in0_reread_per_batch = in0_reuse_in_CB && !in0_replay_in_buffer;
+    constexpr uint32_t in0_num_batches_read = in0_reread_per_batch ? in1_B : in0_B;
+
+    for (uint32_t b = 0; b < in0_num_batches_read; ++b) {
+        [[maybe_unused]] const uint32_t in0_batch_start_tile_id = in0_tensor_start_tile_id;
+        if constexpr (batchB > 0 && !use_indices) {
+            noc.async_read(s_sparsity, dfb_sparsity, sparsity_pagesize, {.page_id = b}, {.offset_bytes = 0});
+            noc.async_read_barrier();
         }
 
-        for (uint32_t bB = 0; bB < batchB_lim; ++bB) {
-            if constexpr (batchB > 0) {
-                if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_write_addr_sparsity)[bB] == 0) {
+        for (uint32_t bB = 0; bB < batch_loop_lim; ++bB) {
+            if constexpr (batchB > 0 && !use_indices) {
+                volatile auto is_batch_valid =
+                    ((reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_write_addr_sparsity))[bB]) != 0;
+
+                if constexpr (get_batch_from_reader) {
+                    if constexpr (in0_mcast_args.active) {
+                        in0_pipe->send_signal(is_batch_valid ? VALID : IGNORE_BATCH);
+                    }
+
+                    // We need to pass the value to compute cores regardless of the value of is_batch_valid
+                    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, static_cast<uint32_t>(is_batch_valid));
+                    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, static_cast<uint32_t>(is_batch_valid));
+                    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, static_cast<uint32_t>(is_batch_valid));
+                }
+
+                if (!is_batch_valid) {
+                    if constexpr (!bcast_A) {
+                        in0_tensor_start_tile_id += MtKt;
+                    }
                     continue;
+                }
+
+                // This is a valid (non-zero) batch that we are about to multicast. When nnz was supplied,
+                // catch count_nonzero(sparsity) > num_batch_compute here, before the sender blocks below
+                // waiting on receivers that have already finished their num_batch_compute iterations.
+                if constexpr (!get_batch_from_reader) {
+                    ++num_valid_batches;
+                    ASSERT(num_valid_batches <= num_batch_compute);
                 }
             }
 
 #ifdef IN0_SHARDED
             uint32_t in0_tensor_current_h_dim_block_start_addr = noc_shard_read_start_addr;
-#endif
+#endif  // IN0_SHARDED
             uint32_t in0_tensor_current_h_dim_block_tile_id = in0_tensor_start_tile_id;
             for (uint32_t bh = 0; bh < num_blocks_h_dim; ++bh) {
                 for (uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
 #ifdef IN0_SHARDED
                     uint32_t in0_tensor_current_inner_dim_block_start_addr = in0_tensor_current_h_dim_block_start_addr;
-#endif
+#endif  // IN0_SHARDED
                     uint32_t in0_tensor_current_inner_dim_block_start_tile_id = in0_tensor_current_h_dim_block_tile_id;
                     for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
                         if constexpr (fuse_op) {
                             fused_op_receiver.update_current_block_start_tile_id(
                                 block, in0_tensor_current_inner_dim_block_start_tile_id, in0_tensor_start_tile_id);
                         }
-#ifndef IN0_SHARDED
-                        // Operand 0
-                        cb_reserve_back(cb_id_in0, in0_block_num_tiles);
-                        uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
 
-#ifndef SKIP_MCAST
+                        // Operand 0
+                        // Common for sharded and interleaved paths
+                        dfb_in0.reserve_back(in0_block_num_tiles);
+#ifndef IN0_SHARDED
+
+                        uint32_t in0_write_offset = 0;
+
                         uint32_t in0_start_address =
-                            l1_write_addr_in0;  // copy start address of block, to be used for mcasting
-#endif
+                            dfb_in0.get_write_ptr();  // copy start address of block, to be used for mcasting
 
                         // Copy in0 block into CB, as the default kernel
                         uint32_t in0_tensor_row_start_tile_id = in0_tensor_current_inner_dim_block_start_tile_id;
@@ -183,18 +258,33 @@ void kernel_main() {
                             uint32_t in0_tensor_tile_id = in0_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in0_block_w; ++w) {
                                 if (bh < num_blocks_h_dim - 1 || h < last_block_h) {
-                                    noc_async_read_tile(in0_tensor_tile_id, s0, l1_write_addr_in0);
+                                    noc.async_read(
+                                        s0,
+                                        dfb_in0,
+                                        in0_single_tile_size_bytes,
+                                        {.page_id = in0_tensor_tile_id},
+                                        {.offset_bytes = in0_write_offset});
                                 }
 
                                 // Zero out padded regions for the very last tile
                                 if constexpr (in0_last_ktile_w > 0) {
                                     if ((block == num_blocks_inner_dim - 1) && (w == in0_block_w - 1)) {
-                                        noc_async_read_barrier();
-                                        pad_last_ktile<in0_data_format, in0_last_ktile_w>(l1_write_addr_in0);
+                                        noc.async_read_barrier();
+                                        constexpr DataFormat in0_data_format = get_dataformat(dfb_id_in0);
+                                        pad_last_ktile<in0_data_format, in0_last_ktile_w>(
+                                            dfb_in0.get_write_ptr() + in0_write_offset);
+                                    }
+                                }
+                                if constexpr (in0_last_ktile_h > 0) {
+                                    if ((block == num_blocks_inner_dim - 1) && (w == in0_block_w - 1)) {
+                                        noc.async_read_barrier();
+                                        constexpr DataFormat in0_data_format = get_dataformat(dfb_id_in0);
+                                        pad_last_transposed_ktile<in0_data_format, in0_last_ktile_h>(
+                                            dfb_in0.get_write_ptr() + in0_write_offset);
                                     }
                                 }
 
-                                l1_write_addr_in0 += in0_single_tile_size_bytes;
+                                in0_write_offset += in0_aligned_tile_size_bytes;
                                 in0_tensor_tile_id += in0_tensor_stride_w;
                             }
                             in0_tensor_row_start_tile_id += in0_tensor_stride_h;
@@ -202,83 +292,114 @@ void kernel_main() {
                         in0_tensor_current_inner_dim_block_start_tile_id += in0_tensor_next_inner_dim_block_stride;
 
                         // Barrier! make sure the reads are done
-                        noc_async_read_barrier();
+                        noc.async_read_barrier();
 #else
                         if constexpr (extract_shard_sub_blocks) {
-                            // Operand 0
-                            cb_reserve_back(cb_id_in0, in0_block_num_tiles);
-                            uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
+                            uint32_t l1_write_addr_in0 = dfb_in0.get_write_ptr();
 
-#ifndef SKIP_MCAST
                             in0_start_address =
                                 l1_write_addr_in0;  // copy start address of block, to be used for mcasting
-#endif
 
-                            uint64_t noc_shard_read_addr = get_noc_addr(in0_tensor_current_inner_dim_block_start_addr);
+                            const UnicastEndpoint self_ep;
+                            uint32_t noc_shard_read_l1_addr = in0_tensor_current_inner_dim_block_start_addr;
 
                             for (uint32_t i = 0; i < in0_block_h; i++) {
-                                noc_async_read(noc_shard_read_addr, l1_write_addr_in0, shard_read_width);
+                                noc.async_read(
+                                    self_ep,
+                                    CoreLocalMem<uint32_t>(l1_write_addr_in0),
+                                    shard_read_width,
+                                    {.noc_x = my_x[0], .noc_y = my_y[0], .addr = noc_shard_read_l1_addr},
+                                    {});
 
                                 l1_write_addr_in0 += shard_read_width;
-                                noc_shard_read_addr += shard_read_stride;
+                                noc_shard_read_l1_addr += shard_read_stride;
                             }
 
                             in0_tensor_current_inner_dim_block_start_addr += shard_read_width;
-                            noc_async_read_barrier();
+                            noc.async_read_barrier();
                         }
-#endif
 
-#ifndef SKIP_MCAST
-                        // wait until all in0 mcast destinations have atomically incremented the in0 semaphore_addr
-                        // (i.e. its value should be in0_mcast_num_dests), then reset the semaphore_addr value back to
-                        // zero for the next block
-                        noc_semaphore_wait(in0_mcast_sender_semaphore_addr_ptr, in0_mcast_num_dests);
-                        noc_semaphore_set(in0_mcast_sender_semaphore_addr_ptr, 0);
-
-                        // Now we have the block in the CB address, we can mcast to dests!
-                        uint64_t in0_multicast_data_addr = in0_multicast_data_noc | in0_start_address;
-
-                        // num_dests must not include source, since we are NOT really doing a local copy!
-                        noc_async_write_multicast(
-                            in0_start_address,
-                            in0_multicast_data_addr,
-                            in0_block_size_bytes,
-                            in0_mcast_num_cores,
-                            true);
-
-                        // Note: no need for write barrier, since these two multicasts are done on the same noc id, same
-                        // vc, same cmd_buf Also, this only works because we are setting VCs statically (using
-                        // NOC_CMD_STATIC_VC).
-#ifdef ARCH_BLACKHOLE
-                        // On Blackhole the flush is needed because NoC latency is higherthan L1 <-> RISCV
-                        // latency which means data could be changed before write is issued.
-                        noc_async_writes_flushed();
-#endif
-
-                        // We should also multicast the flag to destinations
-                        // num_dests must not include source, since we are NOT really doing a local copy!
-                        noc_semaphore_set_multicast(
-                            in0_mcast_receiver_semaphore_addr,
-                            in0_mcast_receiver_semaphore_noc_addr,
-                            in0_mcast_num_cores);
-#endif
-
-#ifndef IN0_SHARDED
-                        cb_push_back(cb_id_in0, in0_block_num_tiles);
-#else
-                        if constexpr (extract_shard_sub_blocks) {
-                            cb_push_back(cb_id_in0, in0_block_num_tiles);
+                        {
+                            constexpr DataFormat in0_data_format = get_dataformat(dfb_id_in0);
+                            const uint32_t in0_pad_base_addr = dfb_in0.get_write_ptr();
+                            if constexpr (in0_last_ktile_w > 0) {
+                                if (block == num_blocks_inner_dim - 1) {
+                                    for (uint32_t h = 0; h < in0_block_h; ++h) {
+                                        auto ptr = in0_pad_base_addr +
+                                                   ((h * in0_block_w + in0_block_w - 1) * in0_single_tile_size_bytes);
+                                        pad_last_ktile<in0_data_format, in0_last_ktile_w>(ptr);
+                                    }
+                                }
+                            }
+                            if constexpr (in0_last_ktile_h > 0) {
+                                if (block == num_blocks_inner_dim - 1) {
+                                    for (uint32_t w = 0; w < in0_block_w; ++w) {
+                                        auto ptr = in0_pad_base_addr +
+                                                   (((in0_block_h - 1) * in0_block_w + w) * in0_single_tile_size_bytes);
+                                        pad_last_transposed_ktile<in0_data_format, in0_last_ktile_h>(ptr);
+                                    }
+                                }
+                            }
                         }
-#endif
+#endif  // IN0_SHARDED
+
+                        if constexpr (in0_mcast_args.active) {
+                            in0_pipe->send(in0_start_address, in0_start_address, in0_block_size_bytes);
+                        }
+
+                        // Common for sharded and interleaved paths
+                        dfb_in0.push_back(in0_block_num_tiles);
                     }
                 }
 #ifdef IN0_SHARDED
                 in0_tensor_current_h_dim_block_start_addr += in0_tensor_next_h_dim_block_stride_bytes;
-#endif
+#endif  // IN0_SHARDED
                 in0_tensor_current_h_dim_block_tile_id += in0_tensor_next_h_dim_block_stride;
             }
+
+            if constexpr (!bcast_A) {
+                in0_tensor_start_tile_id += MtKt;
+            }
         }
-        in0_tensor_start_tile_id += MtKt;
+
+        if constexpr (bcast_A) {
+            in0_tensor_start_tile_id += MtKt;
+        }
+
+        // this is an optimization for the case when in0 is [1, 1, M, K] and in1 is [1, H, K, N], i.e. when in0_B ==
+        // 1 and in1_B > 1 in this case we originally had to replicate the in0 block for each batch, but with this
+        // optimization we just read the tensor slice once into each core's L1 and keep it there for all weight
+        // batches since the needed in0 data is already in L1 after batch 0, we can just move read pointer for this
+        // CB so compute kernel thinks it has new data
+        if constexpr (in0_replay_in_buffer) {
+            for (uint32_t fake_batch = 0; fake_batch < in1_B - in0_B; ++fake_batch) {
+                for (uint32_t blk = 0; blk < num_blocks_h_dim * num_blocks_w_dim * num_blocks_inner_dim; ++blk) {
+                    dfb_in0.reserve_back(in0_block_num_tiles);
+                    dfb_in0.push_back(in0_block_num_tiles);
+                }
+            }
+        }
+        if constexpr (in0_reread_per_batch) {
+            // Every weight batch reads the same A slice.
+            in0_tensor_start_tile_id = in0_batch_start_tile_id;
+        }
     }
-    noc_async_write_barrier();
+    noc.async_write_barrier();
+
+    // When nnz was supplied, the receiver and compute kernels loop exactly num_batch_compute times.
+    // If we issued fewer multicasts than that (count_nonzero(sparsity) < num_batch_compute), those
+    // kernels are now waiting on multicasts that will never arrive and the device would deadlock.
+    // Fail loudly instead. See https://github.com/tenstorrent/tt-metal/issues/45943.
+    // (Indexed/gather mode never counts: it multicasts exactly num_batch_compute == num_active times
+    // by construction, since every iterated group is active.)
+    if constexpr (!get_batch_from_reader && batchB > 0 && !use_indices) {
+        ASSERT(num_valid_batches == num_batch_compute);
+    }
+
+    // For completeness, we empty the sparsity CB if it was reserved earlier
+    if constexpr (batchB > 0 && !use_indices) {
+        dfb_sparsity.push_back(1);
+        dfb_sparsity.wait_front(1);
+        dfb_sparsity.pop_front(1);
+    }
 }

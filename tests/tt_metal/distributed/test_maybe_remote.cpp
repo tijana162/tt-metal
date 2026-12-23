@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -9,16 +9,13 @@
 #include <vector>
 #include <sstream>
 
-#include <tt-metalium/maybe_remote.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/vocabulary/maybe_remote.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 namespace tt::tt_metal::distributed {
 namespace {
 
 using ::testing::ElementsAre;
-using ::testing::Eq;
-using ::testing::Optional;
-using ::testing::UnorderedElementsAre;
 
 struct TestType {
     int value;

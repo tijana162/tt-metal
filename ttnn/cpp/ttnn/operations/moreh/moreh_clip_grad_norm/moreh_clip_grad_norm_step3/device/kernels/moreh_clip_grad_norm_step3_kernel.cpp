@@ -1,45 +1,30 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/deprecated/tt_dnn/kernels/compute/moreh_common.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#include "experimental/kernel_args.h"
 
-namespace NAMESPACE {
-void MAIN {
-    int i{0};
-    const auto num_tiles = get_arg_val<uint32_t>(i++);
+namespace ckl = compute_kernel_lib;
 
-    std::uint8_t input_id{0};
-    const auto cb_x = input_id++;                  // input
-    const auto cb_clip_coef_clamped = input_id++;  // clip_coef_clamped
+void kernel_main() {
+    const auto num_tiles = get_arg(args::num_tiles);
 
-    std::uint8_t output_id{16};
-    const auto cb_y = output_id++;  // output
+    DataflowBuffer cb_x_obj(dfb::x);
+    DataflowBuffer cb_clip_coef_clamped_obj(dfb::clip_coef_clamped);
+    DataflowBuffer cb_y_obj(dfb::y);
 
-    constexpr uint32_t onetile = 1;
-    constexpr uint32_t dst0 = 0;
+    compute_kernel_hw_startup(dfb::x, dfb::clip_coef_clamped, dfb::y);
 
-    binary_op_init_common(cb_x, cb_clip_coef_clamped, cb_y);
-
-    cb_wait_front(cb_clip_coef_clamped, onetile);  // comes from the reader
-
-    // Compute cb_y
-    for (uint32_t tile_idx = 0; tile_idx < num_tiles; tile_idx++) {
-        tile_regs_acquire();
-        cb_wait_front(cb_x, onetile);  // comes from the reader
-        cb_reserve_back(cb_y, onetile);
-
-        mul_tiles_bcast_scalar_init_short(cb_x, cb_clip_coef_clamped);
-        mul_tiles_bcast_scalar(cb_x, cb_clip_coef_clamped, 0, 0, dst0);
-        cb_pop_front(cb_x, onetile);
-        tile_regs_commit();
-
-        tile_regs_wait();
-        pack_tile(dst0, cb_y);
-        cb_push_back(cb_y, onetile);
-        tile_regs_release();
-    }
-
-    cb_pop_front(cb_clip_coef_clamped, onetile);
-}  // void MAIN
-}  // namespace NAMESPACE
+    ckl::mul<
+        ckl::input(dfb::x, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled),
+        ckl::input(
+            dfb::clip_coef_clamped,
+            ckl::BroadcastDim::Scalar,
+            ckl::WaitPolicy::Upfront,
+            ckl::PopPolicy::AtEnd,
+            ckl::DataFormatReconfig::Disabled),
+        ckl::output(dfb::y, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>(
+        ckl::IterationShape::tiles(num_tiles), cb_x_obj, cb_clip_coef_clamped_obj, cb_y_obj);
+}

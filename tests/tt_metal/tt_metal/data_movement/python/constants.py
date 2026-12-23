@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -12,19 +12,10 @@ NOC_WIDTHS = {
     # Add other architectures as needed
 }
 
-# Test category-specific attributes
-# These attributes are dynamically extracted from the test metadata
-# and are used to enrich the aggregated statistics for each test category.
-TEST_TYPE_ATTRIBUTES = {
-    "multicast_schemes": {
-        "test_ids": [100, 101],
-        "attributes": {
-            "NoC Index": "noc_index",
-            "Multicast Scheme Type": "multicast_scheme_number",
-            "Subordinate Grid Size X": "sub_grid_size_x",
-            "Subordinate Grid Size Y": "sub_grid_size_y",
-        },
-    },
+# NOC clock frequencies in GHz (fallback for tests that don't log the real clock)
+NOC_FREQ_GHZ = {
+    "wormhole_b0": 1.0,
+    "blackhole": 1.35,
 }
 
 # Plot configuration

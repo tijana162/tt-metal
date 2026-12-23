@@ -15,6 +15,7 @@ of the device at the time of the hang. Watcher functionality includes:
 - Logged "waypoints" indicate which piece of code last executed on each RISC V
 - Sanitized NOC transactions prevent transactions with invalid coordinates or addresses from being submitted to the
   hardware and stops the offending RISC V via a soft hang
+- Circular buffer out-of-bounds detection for NOC transactions that touch an active CB
 - Memory corruption detection at address 0 of L1
 - Kernel paths and names of the currently executing kernel
 - Flags which indicate which RISC Vs are executing in the current kernel
@@ -26,9 +27,14 @@ Enable the Watcher by setting the following environment variables:
 
 .. code-block::
 
-   export TT_METAL_WATCHER=120        # the number of seconds between Watcher updates (longer is less invasive)
-   export TT_METAL_WATCHER_APPEND=1   # optional: append to the end of the existing log file (vs creating a new file)
-   export TT_METAL_WATCHER_DUMP_ALL=1 # optional: dump all state including unsafe state
+   export TT_METAL_WATCHER=120            # the number of seconds between Watcher updates (longer is less invasive)
+   export TT_METAL_WATCHER_APPEND=1       # optional: append to the end of the existing log file (vs creating a new file)
+   export TT_METAL_WATCHER_DUMP_ALL=1     # optional: dump all state including unsafe state
+   export TT_METAL_WATCHER_TEXT_START=1   # optional: log per-RISC kernel text start addresses (worker cores only)
+   export TT_METAL_WATCHER_SKIP_LOGGING=1 # optional: write the log to /dev/null instead of the log file
+
+A ``TT_METAL_WATCHER`` value that contains ``ms`` (for example ``TT_METAL_WATCHER=500ms``) is in milliseconds; any
+other value is in seconds.
 
 Note that ``TT_METAL_WATCHER_DUMP_ALL`` dumps state that can lead to a hang when a kernel is running.  Only set this if
 needed and use a time interval large enough to ensure the kernel is stopped when the Watcher polls.
@@ -46,6 +52,12 @@ Watcher features can be disabled individually using the following environment va
    export TT_METAL_WATCHER_DISABLE_NOC_SANITIZE=1
    export TT_METAL_WATCHER_DISABLE_WAYPOINT=1
    export TT_METAL_WATCHER_DISABLE_STACK_USAGE=1
+   export TT_METAL_WATCHER_DISABLE_ETH_LINK_STATUS=1
+   export TT_METAL_WATCHER_DISABLE_CB_SANITIZE=1
+
+   # These two are parsed, but no kernel code checks them yet, so they have no effect today
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_READ_ONLY_L1=1
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_WRITE_ONLY_L1=1
 
    # This feature is opt-in, set the env var to enable it
    export TT_METAL_WATCHER_ENABLE_NOC_SANITIZE_LINKED_TRANSACTION=1
@@ -56,6 +68,9 @@ Watcher features can be disabled individually using the following environment va
    # If the above doesn't work, and dispatch kernels (cq_prefetch.cpp, cq_dispatch.cpp) are still too large, compile out
    # debug tools on dispatch kernels.
    export TT_METAL_WATCHER_DISABLE_DISPATCH=1
+
+   # Similarly, if ethernet kernels are too large, compile out debug tools on ethernet cores.
+   export TT_METAL_WATCHER_DISABLE_ETH=1
 
    # If you need to see the physical coordinates in the watcher log (note that physical coordinates are not expected
    # to be used in host-side code).
@@ -184,14 +199,22 @@ The resulting message will be printed on the command line (and watcher log):
 Ring Buffer
 -----------
 A small ring buffer is available on each core, accessible via the `WATCHER_RING_BUFFER_PUSH()` macro.
-This ring buffer has 31 `uint32_t` elements, and when more than the max amounts of elements
-are pushed into the buffer, the oldest are overwritten. When the watcher is disabled, the ring
-buffer is still present, but any writes to it are compiled out. An example of pushing data to the
-ring buffer, and the resulting log is shown below.
+Each entry holds one `uint32_t`, and once the buffer is full the oldest entries are overwritten. When
+the watcher is disabled, the ring buffer is still present, but any writes to it are compiled out. An
+example of pushing data to the ring buffer, and the resulting log is shown below.
 
-Important: the ring buffer does not have any synchronization for writes between difference RISCs on
-the same core. Calling `WATCHER_RING_BUFFER_PUSH()` from different RISCs in the same core at the same time
-is undefined behaviour.
+The implementation and capacity depend on the architecture:
+
+- **Wormhole (SPSC), 32 entries**: a single-producer ring buffer with no synchronization between
+  RISCs. Calling `WATCHER_RING_BUFFER_PUSH()` from different RISCs on the same core at the same time
+  is undefined behaviour.
+- **Blackhole (MPSC), 32 entries**: lock-free, using a RISC-V atomic on the head counter.
+- **Quasar (MPSC), 128 entries**: lock-free, using NEO cluster semaphore 31, which is reserved for
+  the watcher and must not be used by kernels.
+
+Both MPSC variants are safe to call concurrently from every RISC on the same core, and tag each
+entry with the pushing processor's name as a prefix in the log; the naming itself differs by
+architecture (see below).
 
 .. code-block::
 
@@ -204,18 +227,35 @@ is undefined behaviour.
     }
 
 The contents of the ring buffer for each core (if values have been written) will be shown in the
-watcher log:
+watcher log. On Wormhole (SPSC), writing 40 entries drops the oldest 8, printed newest-first:
 
 .. code-block::
 
-    # The ring buffer has a size of 32 elements, therefore writing 40 entries into the buffer will
-    # result in the oldest 8 entries being dropped. Entries are printed starting with the most recent.
-    Core (x=1,y=1):    R,R,R,R,R rmsg:D0G|BNT smsg:GGGG k_ids:1|0|0
-        debug_ring_buffer(latest_written_idx=8)=
+    Core (x=1,y=1):
+        debug_ring_buffer=
         [0x00000028,0x00000027,0x00000026,0x00000025,0x00000024,0x00000023,0x00000022,0x00000021,
          0x00000020,0x0000001f,0x0000001e,0x0000001d,0x0000001c,0x0000001b,0x0000001a,0x00000019,
          0x00000018,0x00000017,0x00000016,0x00000015,0x00000014,0x00000013,0x00000012,0x00000011,
          0x00000010,0x0000000f,0x0000000e,0x0000000d,0x0000000c,0x0000000b,0x0000000a,0x00000009]
+
+On Blackhole and Quasar (MPSC), each entry carries the pushing processor's name. The naming differs by
+architecture: Blackhole uses `BRISC`/`NCRISC`/`TRISC0-2`, while Quasar's 8 data-movement processors are
+named `DM0`-`DM7` and its 16 compute processors are named `Neo0TRISC0`-`Neo3TRISC3` (cluster-qualified).
+On Quasar, `DM0` and `DM1` are reserved for the runtime, so user kernels only ever appear as `DM2`-`DM7`.
+
+.. code-block::
+
+    # Blackhole
+    Core (x=1,y=1):
+        debug_ring_buffer=
+        [[BRISC]0x00000028,[TRISC0]0x00000027,[BRISC]0x00000026,[NCRISC]0x00000025,[TRISC1]0x00000024,
+         ...]
+
+    # Quasar
+    Core (x=1,y=1):
+        debug_ring_buffer=
+        [[DM2]0x00000028,[Neo0TRISC0]0x00000027,[DM5]0x00000026,[DM3]0x00000025,[Neo2TRISC1]0x00000024,
+         ...]
 
 Stack Usage Measurement
 -----------------------
@@ -234,19 +274,86 @@ per RISC in the log. If a stack overflow is detected, the core will hang and an 
 Debug Delays
 ------------
 Watcher can insert NOC transaction delays for debugging purposes. These delays can be specified by
-transaction type and location. Environment variable ``TT_METAL_WATCHER_DELAY`` specifies the number
+transaction type and location. Environment variable ``TT_METAL_WATCHER_DEBUG_DELAY`` specifies the number
 of clock cycles to wait for. Similarly to DPRINT, the delay can be set for all cores, or a
-or a subset by setting environment variable ``TT_METAL_*_DEBUG_DELAY_CORES``: x,y OR (x1,y1),(x2,y2),(x3,y3) OR (x1,y1)-(x2,y2) OR all.
+subset by setting environment variable ``TT_METAL_*_DEBUG_DELAY_CORES``: x,y OR (x1,y1),(x2,y2),(x3,y3) OR (x1,y1)-(x2,y2) OR all.
 The * can be one of: READ, WRITE or ATOMIC indicating whether the delays will be inserted before read, write or atomic NOC
 transactions. Finally, the delay can be set for a specific RISCs (BRISC, NCRISC, TRISC0, TRISC1, TRISC2) through the
 environment variable ``TT_METAL_*_DEBUG_DELAY_RISCVS``: (one of: BR,NC,TR0,TR1,TR2); if not set, the delay
 is applied to all RISCs.
-Note that `TT_METAL_WATCHER` must be set and ``TT_METAL_WATCHER_DISABLE_NOC_SANITIZE`` must not be
+Note that ``TT_METAL_WATCHER`` must be set and ``TT_METAL_WATCHER_DISABLE_NOC_SANITIZE`` must not be
 set for the delays to be applied.
 
-For example, the following command will run test_eltwise_binary with a delay of 10 iterations added to both READ and WRITE
+For example, the following command will run the EltwiseBinaryAdd unit test with a delay of 10 iterations added to both READ and WRITE
 transactions on BRISC core at location 0,0:
 
 .. code-block::
 
-    TT_METAL_WATCHER=1 TT_METAL_WATCHER_DEBUG_DELAY=10 TT_METAL_READ_DEBUG_DELAY_CORES=0,0 TT_METAL_WRITE_DEBUG_DELAY_CORES=0,0 TT_METAL_READ_DEBUG_DELAY_RISCVS=BR TT_METAL_WRITE_DEBUG_DELAY_RISCVS=BR ./build/test/tt_metal/test_eltwise_binary
+    TT_METAL_WATCHER=1 TT_METAL_WATCHER_DEBUG_DELAY=10 TT_METAL_READ_DEBUG_DELAY_CORES=0,0 TT_METAL_WRITE_DEBUG_DELAY_CORES=0,0 TT_METAL_READ_DEBUG_DELAY_RISCVS=BR TT_METAL_WRITE_DEBUG_DELAY_RISCVS=BR ./build/test/tt_metal/unit_tests_legacy --gtest_filter=*EltwiseBinaryAdd
+
+Eth Link
+--------
+Before issuing an ethernet transaction, Watcher can check that the link is up.
+
+.. code-block:: c++
+
+    #include "debug/eth_link_status.h"  // Required in all kernels checking eth link status
+
+    FORCE_INLINE void eth_send_packet(uint32_t q_num, uint32_t src_word_addr, uint32_t dest_word_addr, uint32_t num_words) {
+        WATCHER_CHECK_ETH_LINK_STATUS();
+        while (eth_txq_is_busy(q_num));
+        eth_txq_reg_write(q_num, ETH_TXQ_TRANSFER_START_ADDR, src_word_addr << 4);
+        eth_txq_reg_write(q_num, ETH_TXQ_DEST_ADDR, dest_word_addr << 4);
+        eth_txq_reg_write(q_num, ETH_TXQ_TRANSFER_SIZE_BYTES, num_words << 4);
+        eth_txq_reg_write(q_num, ETH_TXQ_CMD, ETH_TXQ_CMD_START_DATA);
+    }
+
+If the link is down, the kernel will hang and a message with the logical, virtual and noc0 coordinates of the ethernet core attempting the transaction will be printed:
+
+.. code-block::
+
+    Device 0 acteth core(x= 0,y= 4) virtual(x=24,y=25): Watcher detected that active eth link on virtual core (x=24,y=25) (noc0 core: CoreCoord: (3, 1, ETH, NOC0)) went down after training.
+
+Circular Buffer Out-of-Bounds
+-----------------------------
+When NOC sanitization is enabled, the Watcher also checks that NOC read and write transactions which
+touch an active circular buffer stay within that buffer's allocated region. This catches cases where a
+kernel issues a NOC transfer that starts inside a CB but extends past its end, which can silently corrupt
+adjacent L1 memory.
+
+This check runs on BRISC and NCRISC only. It is enabled by default when the Watcher is on and can be
+disabled independently:
+
+.. code-block::
+
+   export TT_METAL_WATCHER_DISABLE_CB_SANITIZE=1
+
+If a violation is detected, the offending RISC V is stopped and an error is reported. Example output:
+
+.. code-block::
+
+    Device 0 worker core(x= 1,y= 0) virtual(x= 2,y= 2): NCRISC using noc0
+    tried to unicast read 112 bytes to local L1[0x17bce0] from Tensix core
+    w/ virtual coords (x=7,y=2) L1[addr=0x0017bf40]
+    (NOC transaction overflows a circular buffer).
+
+HW Exceptions (Quasar only)
+---------------------------
+When a HW exception occurs, the core will hang. When the watcher is enabled, the core will hang and an error will be reported on host.
+The error message will include a code for the cause of the exception:
+
+- 0: misaligned PC
+- 1: PC address fault
+- 2: Illegal instruction
+- 3: `ebreak` or HW breakpoint
+- 4: misaligned load
+- 5: Load access fault
+- 6: misaligned store
+- 7: Store access fault
+
+The error message will also include the PC value when the exception happened and the faulting address or instruction.
+
+.. code-block::
+
+    Device 0 worker core(x= 0,y= 0) virtual(x= 0,y= 1): DM7 hardware fault occurred at PC 0x9934.
+    Cause: 0x4, faulting address or instruction: 0x00000002

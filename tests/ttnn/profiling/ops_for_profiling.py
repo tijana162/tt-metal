@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+# SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -154,19 +154,19 @@ def clamp_max_bw(x, y):
 
 
 def gelu_bw_none(x, y):
-    ttnn.gelu_bw(x, y, approximate="none")
+    ttnn.gelu_bw(x, y, variant=ttnn.GeluVariant.Accurate)
 
 
 def gelu_bw_tanh(x, y):
-    ttnn.gelu_bw(x, y, approximate="tanh")
+    ttnn.gelu_bw(x, y, variant=ttnn.GeluVariant.Tanh)
 
 
 def bias_gelu_unary_bw_none(x, y):
-    ttnn.bias_gelu_bw(x, y, bias=3.1, approximate="none")
+    ttnn.bias_gelu_bw(x, y, bias=3.1, variant=ttnn.GeluVariant.Accurate)
 
 
 def bias_gelu_unary_bw_tanh(x, y):
-    ttnn.bias_gelu_bw(x, y, bias=3.1, approximate="tanh")
+    ttnn.bias_gelu_bw(x, y, bias=3.1, variant=ttnn.GeluVariant.Tanh)
 
 
 def softplus_bw(x, y):
@@ -355,7 +355,7 @@ def softshrink_bw(x, y):
 
 
 def unary_div_bw(x, y):
-    ttnn.div_bw(x, y, 3.0, round_mode=None)
+    ttnn.div_bw(x, y, 3.0, rounding_mode=None)
 
 
 all_binary_ops = [
@@ -1102,7 +1102,7 @@ def hardshrink(x):
 
 
 def elu(x):
-    ttnn.elu(x, 2)
+    ttnn.elu(x, alpha=2)
 
 
 def heaviside(x):
@@ -1297,8 +1297,8 @@ def erf_slow(x):
     ttnn.erf(x, fast_and_approximate_mode=False)
 
 
-def erfc_slow(x):
-    ttnn.erfc(x, fast_and_approximate_mode=False)
+def erfc_default(x):
+    ttnn.erfc(x)
 
 
 def rsqrt_slow(x):
@@ -1349,22 +1349,6 @@ def reglu_1(x):
 
 def swiglu_1(x):
     ttnn.swiglu(x, -1)
-
-
-def glu_2(x):
-    ttnn.glu(x, -2)
-
-
-def geglu_2(x):
-    ttnn.geglu(x, -2)
-
-
-def reglu_2(x):
-    ttnn.reglu(x, -2)
-
-
-def swiglu_2(x):
-    ttnn.swiglu(x, -2)
 
 
 def repeat(x):
@@ -2063,11 +2047,7 @@ all_unary_ops = [
     },
     {
         "op": ttnn.erfc,
-        "name": "ttnn.erfc_fast_and_approx_True",
-    },
-    {
-        "op": erfc_slow,
-        "name": "ttnn.erfc_fast_and_approx_False",
+        "name": "ttnn.erfc",
     },
     {
         "op": ttnn.rsqrt,
@@ -2124,22 +2104,6 @@ all_unary_ops = [
     {
         "op": swiglu_1,
         "name": "ttnn.swiglu_dim_3",
-    },
-    {
-        "op": glu_2,
-        "name": "ttnn.glu_dim_2",
-    },
-    {
-        "op": geglu_2,
-        "name": "ttnn.geglu_dim_2",
-    },
-    {
-        "op": reglu_2,
-        "name": "ttnn.reglu_dim_2",
-    },
-    {
-        "op": swiglu_2,
-        "name": "ttnn.swiglu_dim_2",
     },
     {
         "op": repeat,
@@ -2401,11 +2365,11 @@ def where_bw(x, y, z):
 
 
 def bias_gelu_bw_none(x, y, z):
-    ttnn.bias_gelu_bw(x, y, z, approximate="none")
+    ttnn.bias_gelu_bw(x, y, z, variant=ttnn.GeluVariant.Accurate)
 
 
 def bias_gelu_bw_tanh(x, y, z):
-    ttnn.bias_gelu_bw(x, y, z, approximate="tanh")
+    ttnn.bias_gelu_bw(x, y, z, variant=ttnn.GeluVariant.Tanh)
 
 
 def lerp_bw_1(x, y, z):
@@ -2457,7 +2421,7 @@ def subalpha_bw(x, y, z):
 
 
 def div_bw(x, y, z):
-    ttnn.div_bw(x, y, z, round_mode=None)
+    ttnn.div_bw(x, y, z, rounding_mode=None)
 
 
 def add_bw(x, y, z):

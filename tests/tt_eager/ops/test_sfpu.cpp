@@ -1,18 +1,17 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
-#include <ctype.h>
-#include <errno.h>
+#include <cctype>
+#include <cerrno>
 #include <fmt/base.h>
-#include <magic_enum/magic_enum.hpp>
-#include <stdlib.h>
+#include <enchantum/enchantum.hpp>
+#include <cstdlib>
 #include <sys/types.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -27,27 +26,26 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/assert.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/data_types.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/kernel_structs.h"
-#include <tt-metalium/kernel_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "tests_common/sfpu_helper/sfpu_helper.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "impl/data_format/bfloat16_utils.hpp"
 
-namespace tt {
-namespace tt_metal {
+namespace tt::tt_metal {
 class IDevice;
-}  // namespace tt_metal
-}  // namespace tt
+}  // namespace tt::tt_metal
 
 using std::vector;
 
@@ -68,7 +66,7 @@ void update_sfpu_op_to_hlk_op() {
         } else if (unary_op_name == "RECIPROCAL") {
             unary_op_name = "RECIP";
         }
-        auto unary_op_type = magic_enum::enum_cast<UnaryOpType>(unary_op_name).value();
+        auto unary_op_type = enchantum::cast<UnaryOpType>(unary_op_name).value();
         if (ttnn::operations::unary::utils::is_parametrized_type(unary_op_type)) {
             if (unary_op_type == UnaryOpType::EXP) {
                 sfpu_op_to_hlk_op_name[sfpu_op_name] =
@@ -102,9 +100,9 @@ bool run_sfpu_test(const std::string& sfpu_name, int tile_factor = 1, bool use_D
         ////////////////////////////////////////////////////////////////////////////
         //                      Application Setup
         ////////////////////////////////////////////////////////////////////////////
-        tt_metal::Program program = tt_metal::CreateProgram();
+        tt_metal::Program program = tt_metal::CreateProgram(*device);
 
-        CoreCoord core = {0, 0};
+        tt::tt_metal::CoreCoord core = {0, 0};
 
         uint32_t single_tile_size = 2 * 1024;
         uint32_t num_tiles = 1;
@@ -135,7 +133,7 @@ bool run_sfpu_test(const std::string& sfpu_name, int tile_factor = 1, bool use_D
             tt_metal::CircularBufferConfig(
                 num_input_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
                 .set_page_size(src0_cb_index, single_tile_size);
-        auto cb_src0 = tt_metal::CreateCircularBuffer(program, core, src_cb_config);
+        tt_metal::CreateCircularBuffer(program, core, src_cb_config);
 
         // no need for c_in2 buffer since scaler=0 in the reader kernel
 
@@ -145,23 +143,31 @@ bool run_sfpu_test(const std::string& sfpu_name, int tile_factor = 1, bool use_D
             tt_metal::CircularBufferConfig(
                 num_output_tiles * single_tile_size, {{ouput_cb_index, tt::DataFormat::Float16_b}})
                 .set_page_size(ouput_cb_index, single_tile_size);
-        auto cb_output = tt_metal::CreateCircularBuffer(program, core, output_cb_config);
+        tt_metal::CreateCircularBuffer(program, core, output_cb_config);
 
+        std::vector<uint32_t> reader_compile_time_args;
+        tt::tt_metal::TensorAccessorArgs(src_dram_buffer).append_to(reader_compile_time_args);
         auto unary_reader_kernel = tt_metal::CreateKernel(
             program,
             multibank ? "tests/tt_eager/kernels/dataflow/reader_unary_8bank.cpp"
                       : "tests/tt_eager/kernels/dataflow/reader_unary_push_4.cpp",
             core,
             tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
+                .processor = tt_metal::DataMovementProcessor::RISCV_1,
+                .noc = tt_metal::NOC::RISCV_1_default,
+                .compile_args = reader_compile_time_args});
 
+        std::vector<uint32_t> writer_compile_time_args;
+        tt::tt_metal::TensorAccessorArgs(dst_dram_buffer).append_to(writer_compile_time_args);
         auto unary_writer_kernel = tt_metal::CreateKernel(
             program,
             multibank ? "tests/tt_eager/kernels/dataflow/writer_unary_8bank.cpp"
-                      : "tt_metal/kernels/dataflow/writer_unary.cpp",
+                      : "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
             core,
             tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+                .processor = tt_metal::DataMovementProcessor::RISCV_0,
+                .noc = tt_metal::NOC::RISCV_0_default,
+                .compile_args = writer_compile_time_args});
 
         std::vector<uint32_t> compute_kernel_args = {
             (uint)num_tiles,
@@ -172,7 +178,7 @@ bool run_sfpu_test(const std::string& sfpu_name, int tile_factor = 1, bool use_D
 
         // defines macro expands per SFPU ops
         std::map<std::string, std::string> hlk_op_name = sfpu_op_to_hlk_op_name.at(sfpu_name);
-        auto eltwise_unary_kernel = tt_metal::CreateKernel(
+        tt_metal::CreateKernel(
             program,
             hlk_kernel_name,
             core,
@@ -249,7 +255,7 @@ bool run_unit_test(std::string op_name, int tile_factor, bool use_DRAM) {
 }
 
 int main(int argc, char** argv) {
-    auto slow_dispatch_mode = getenv("TT_METAL_SLOW_DISPATCH_MODE");
+    auto* slow_dispatch_mode = getenv("TT_METAL_SLOW_DISPATCH_MODE");
     TT_FATAL(slow_dispatch_mode, "This test only supports TT_METAL_SLOW_DISPATCH_MODE");
 
     bool pass = true;
@@ -296,8 +302,8 @@ int main(int argc, char** argv) {
             log_info(LogTest, "Help: {}", ss.str().c_str());
             exit(0);
         }
-        for (uint32_t idx = 0; idx < operators.size(); idx++) {
-            pass &= run_unit_test(operators[idx], arg_tile_factor, arg_use_DRAM);
+        for (const auto& op_name : operators) {
+            pass &= run_unit_test(op_name, arg_tile_factor, arg_use_DRAM);
         }
     }
 

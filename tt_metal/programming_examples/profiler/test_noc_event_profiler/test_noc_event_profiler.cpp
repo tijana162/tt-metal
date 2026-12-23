@@ -1,12 +1,15 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
+// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tt_metal_profiler.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt::tt_metal;
 
@@ -26,63 +29,91 @@ int main() {
 
     try {
         constexpr int device_id = 0;
-        IDevice* device = CreateDevice(device_id);
-        CommandQueue& cq = device->command_queue();
-        Program program = CreateProgram();
+        std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
+        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
+        distributed::MeshWorkload workload;
+        distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
-        constexpr CoreCoord core = {0, 0};
+        const NodeCoord node{0, 0};
+        const KernelSpecName DRAM_COPY_KERNEL{"loopback_dram_copy"};
 
         // See kernel cpp code for details on which noc calls are captured
-        KernelHandle dram_copy_kernel_id = CreateKernel(
-            program,
-            "tt_metal/programming_examples/profiler/test_noc_event_profiler/kernels/loopback_dram_copy.cpp",
-            core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        const KernelSpec dram_copy_kernel{
+            .unique_id = DRAM_COPY_KERNEL,
+            .source = "tt_metal/programming_examples/profiler/test_noc_event_profiler/kernels/loopback_dram_copy.cpp",
+            .num_threads = 1,
+            // config_1xx pins the kernel to BRISC on Wormhole/Blackhole; Quasar ignores it and uses the defaults
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_0,
+                            .noc = NOC::RISCV_0_default,
+                        },
+                },
+            // With no named args, vararg i is get_arg_val<uint32_t>(i), so the kernel reads its args unchanged
+            .advanced_options = tt::tt_metal::experimental::KernelAdvancedOptions{.num_runtime_varargs = 6},
+        };
+
+        WorkUnitSpec wu{
+            .name = "noc_event_profiler",
+            .kernels = {DRAM_COPY_KERNEL},
+            .target_nodes = node,
+        };
+        ProgramSpec spec{
+            .name = "noc_event_profiler",
+            .kernels = {dram_copy_kernel},
+            .work_units = {wu},
+        };
+        Program program(*mesh_device, spec);
 
         // boilerplate setup for reading and writing multiple tiles from DRAM
         constexpr uint32_t single_tile_size = 2 * (32 * 32);
         constexpr uint32_t num_tiles = 5;
         constexpr uint32_t dram_buffer_size = single_tile_size * num_tiles;
 
-        tt::tt_metal::InterleavedBufferConfig dram_config{
-            .device = device,
-            .size = dram_buffer_size,
-            .page_size = dram_buffer_size,
-            .buffer_type = tt::tt_metal::BufferType::DRAM};
-        tt::tt_metal::InterleavedBufferConfig l1_config{
-            .device = device,
-            .size = dram_buffer_size,
-            .page_size = dram_buffer_size,
-            .buffer_type = tt::tt_metal::BufferType::L1};
+        distributed::DeviceLocalBufferConfig dram_config{
+            .page_size = dram_buffer_size, .buffer_type = tt::tt_metal::BufferType::DRAM};
+        distributed::DeviceLocalBufferConfig l1_config{
+            .page_size = dram_buffer_size, .buffer_type = tt::tt_metal::BufferType::L1};
+        distributed::ReplicatedBufferConfig buffer_config{.size = dram_buffer_size};
 
-        auto l1_buffer = CreateBuffer(l1_config);
+        auto l1_buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
 
-        auto input_dram_buffer = CreateBuffer(dram_config);
+        auto input_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-        auto output_dram_buffer = CreateBuffer(dram_config);
+        auto output_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
         // Since all interleaved buffers have size == page_size, they are entirely contained in the first DRAM bank
         const uint32_t input_bank_id = 0;
         const uint32_t output_bank_id = 0;
 
-        const std::vector<uint32_t> runtime_args = {
-            l1_buffer->address(),
-            input_dram_buffer->address(),
-            input_bank_id,
-            output_dram_buffer->address(),
-            output_bank_id,
-            l1_buffer->size()};
-        SetRuntimeArgs(program, dram_copy_kernel_id, core, runtime_args);
+        ProgramRunArgs params;
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+            .kernel = DRAM_COPY_KERNEL,
+            .advanced_options =
+                tt::tt_metal::experimental::AdvancedKernelRunArgs{
+                    .runtime_varargs =
+                        {{node,
+                          {static_cast<uint32_t>(l1_buffer->address()),
+                           static_cast<uint32_t>(input_dram_buffer->address()),
+                           input_bank_id,
+                           static_cast<uint32_t>(output_dram_buffer->address()),
+                           output_bank_id,
+                           static_cast<uint32_t>(l1_buffer->size())}}}},
+        });
+        program.set_program_run_args(params);
 
-        EnqueueProgram(cq, program, false);
-        Finish(cq);
+        workload.add_program(device_range, std::move(program));
+        distributed::EnqueueMeshWorkload(cq, workload, false);
+        distributed::Finish(cq);
 
-        // It is necessary to explictly read profile results at the end of the
+        // It is necessary to explicitly read profile results at the end of the
         // program to get noc traces for standalone tt_metal programs.  For
         // ttnn, this is called _automatically_
-        detail::ReadDeviceProfilerResults(device);
+        ReadMeshDeviceProfilerResults(*mesh_device);
 
-        pass &= CloseDevice(device);
+        pass &= mesh_device->close();
 
     } catch (const std::exception& e) {
         fmt::print(stderr, "Test failed with exception!\n");
